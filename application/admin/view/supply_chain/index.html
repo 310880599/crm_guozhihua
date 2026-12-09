@@ -149,6 +149,20 @@
     .sc-top-list li:nth-child(3) .sc-top-rank { background: #f5e3d3; color: #99632e; }
     .sc-top-list li .sc-top-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #333; }
     .sc-top-list li .sc-top-qty { color: #4285f4; font-weight: 600; flex-shrink: 0; }
+
+    /* ---- 中间独立排序工具栏（仅供应商排行模式） ---- */
+    .sc-mid-sort-bar {
+        flex-shrink: 0;
+        padding: 6px 12px;
+        background: #fff;
+        border-bottom: 1px solid #e9ecef;
+        display: none;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+    }
+    .sc-mid-sort-bar label { margin: 0; white-space: nowrap; color: #555; font-size: 12px; }
+    .sc-mid-sort-bar .form-select { font-size: 12px; width: auto; min-width: 96px; }
 </style>
 
 <div id="scWorkbench">
@@ -213,6 +227,16 @@
                 <span class="sc-col-title" id="scMidTitle">供应商排行</span>
                 <span class="sc-col-subtitle" id="scMidSubtitle"></span>
             </div>
+            <div class="sc-mid-sort-bar" id="scMidSortBar">
+                <label>排序：</label>
+                <select id="scMidSortField" class="form-select form-select-sm"></select>
+                <select id="scMidSortOrder" class="form-select form-select-sm">
+                    <option value="desc" selected>降序</option>
+                    <option value="asc">升序</option>
+                </select>
+                <button type="button" class="btn btn-primary btn-sm" id="scMidQueryBtn"><i class="bi bi-search"></i> 查询</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="scMidResetBtn"><i class="bi bi-arrow-counterclockwise"></i> 重置</button>
+            </div>
             <div class="sc-col-body" id="scMidBody"></div>
             <div class="sc-col-summary" id="scMidSummary"></div>
         </div>
@@ -276,6 +300,16 @@
         ]
     };
 
+    // 供应商模式下中间产品排行独立排序（与顶部左栏排序解耦）
+    var MID_SORT_FIELDS = [
+        {value: 'profit', label: '利润'},
+        {value: 'qty', label: '销量'},
+        {value: 'total_price', label: '销售额'},
+        {value: 'purchase_price', label: '采购成本'}
+    ];
+    var MID_DEFAULT_SORT_FIELD = 'profit';
+    var MID_DEFAULT_SORT_ORDER = 'desc';
+
     var LEFT_LIMIT = 50;
 
     // =========================================================
@@ -289,6 +323,12 @@
         keyword: '',
         sortField: 'qty',
         sortOrder: 'desc',
+        // 中间产品排行——已生效（真正发请求用）；仅供应商模式生效
+        midSortField: MID_DEFAULT_SORT_FIELD,
+        midSortOrder: MID_DEFAULT_SORT_ORDER,
+        // 中间产品排行——UI 草稿（仅下拉展示；点查询前不触发重载）
+        midSortFieldDraft: MID_DEFAULT_SORT_FIELD,
+        midSortOrderDraft: MID_DEFAULT_SORT_ORDER,
         page: 1,
         leftTotal: 0,
         leftList: [],
@@ -350,6 +390,22 @@
     }
 
     function isProductMode() { return state.mode === 'product'; }
+
+    function normalizeMidSortField(field) {
+        var val = String(field || '').trim();
+        for (var i = 0; i < MID_SORT_FIELDS.length; i++) {
+            if (MID_SORT_FIELDS[i].value === val) return val;
+        }
+        return MID_DEFAULT_SORT_FIELD;
+    }
+
+    function normalizeMidSortOrder(order) {
+        return String(order || '').trim().toLowerCase() === 'asc' ? 'asc' : MID_DEFAULT_SORT_ORDER;
+    }
+
+    function hasValidMidSelection() {
+        return !!(state.selectedId && !state.selectedIsUnclassified);
+    }
 
     /** 左栏行选择键：产品模式=product_name；供应商模式=supplier_id；未分类为空串 */
     function getLeftRowKey(item) {
@@ -459,9 +515,16 @@
     }
 
     function buildDrillDownParams(field, value) {
+        // 产品排行模式下钻供应商：固定销量降序；供应商排行模式下钻产品：使用中间已生效排序
+        var sortField = 'qty';
+        var sortOrder = 'desc';
+        if (!isProductMode()) {
+            sortField = normalizeMidSortField(state.midSortField);
+            sortOrder = normalizeMidSortOrder(state.midSortOrder);
+        }
         var params = $.extend({}, buildTimeParams(), {
-            sort_field: 'qty',
-            sort_order: 'desc',
+            sort_field: sortField,
+            sort_order: sortOrder,
             page: 1,
             limit: 0
         });
@@ -486,6 +549,78 @@
 
     function updateKeywordPlaceholder() {
         $('#scKeywordInput').attr('placeholder', isProductMode() ? '请输入产品名称' : '请输入供应商名称');
+    }
+
+    function syncMidSortBarVisibility() {
+        $('#scMidSortBar').css('display', isProductMode() ? 'none' : 'flex');
+    }
+
+    function syncMidSortDraftToUI() {
+        state.midSortFieldDraft = normalizeMidSortField(state.midSortFieldDraft);
+        state.midSortOrderDraft = normalizeMidSortOrder(state.midSortOrderDraft);
+        if (!$('#scMidSortField option').length) {
+            var html = '';
+            $.each(MID_SORT_FIELDS, function (i, f) {
+                html += '<option value="' + f.value + '">' + f.label + '</option>';
+            });
+            $('#scMidSortField').html(html);
+        }
+        $('#scMidSortField').val(state.midSortFieldDraft);
+        $('#scMidSortOrder').val(state.midSortOrderDraft);
+    }
+
+    function resetMidSortStateToDefault() {
+        state.midSortField = MID_DEFAULT_SORT_FIELD;
+        state.midSortOrder = MID_DEFAULT_SORT_ORDER;
+        state.midSortFieldDraft = MID_DEFAULT_SORT_FIELD;
+        state.midSortOrderDraft = MID_DEFAULT_SORT_ORDER;
+        syncMidSortDraftToUI();
+    }
+
+    function applyMidQuery() {
+        if (isProductMode()) return;
+
+        var field = normalizeMidSortField($('#scMidSortField').val());
+        var order = normalizeMidSortOrder($('#scMidSortOrder').val());
+        state.midSortFieldDraft = field;
+        state.midSortOrderDraft = order;
+        state.midSortField = field;
+        state.midSortOrder = order;
+        syncMidSortDraftToUI();
+
+        if (!hasValidMidSelection()) {
+            layer.msg('请选择左侧有效供应商', {icon: 0});
+            return;
+        }
+        loadMidDrillDown();
+    }
+
+    function resetMidSort() {
+        if (isProductMode()) return;
+        resetMidSortStateToDefault();
+        if (!hasValidMidSelection()) return;
+        loadMidDrillDown();
+    }
+
+    function getMidTopProductsMeta() {
+        var field = normalizeMidSortField(state.midSortField);
+        var order = normalizeMidSortOrder(state.midSortOrder);
+        var titleMap = {
+            'profit|desc': '主要产品（利润前三）',
+            'profit|asc': '产品利润最低三项',
+            'qty|desc': '主要产品（销量前三）',
+            'qty|asc': '产品销量最低三项',
+            'total_price|desc': '主要产品（销售额前三）',
+            'total_price|asc': '产品销售额最低三项',
+            'purchase_price|desc': '主要产品（采购成本前三）',
+            'purchase_price|asc': '产品采购成本最低三项'
+        };
+        return {
+            field: field,
+            order: order,
+            title: titleMap[field + '|' + order] || '主要产品（利润前三）',
+            isMoney: field !== 'qty'
+        };
     }
 
     // =========================================================
@@ -537,6 +672,8 @@
         var seq = ++state.requestSeq.mid;
         renderLoading($('#scMidBody'), isProductMode() ? '正在加载供应商数据...' : '正在加载产品数据...');
         $('#scMidSummary').html('');
+        // 中间请求发起时同步清空右侧旧详情/旧排名，避免短暂展示上一选中行数据或新旧标题错位
+        renderLoading($('#scRightBody'), '加载中...');
 
         var url, field;
         if (isProductMode()) { url = API.productSupplierDetail; field = 'product_name'; }
@@ -561,7 +698,7 @@
             state.midList = [];
             state.midSummary = {};
             renderErrorState($('#scMidBody'), msg);
-            renderRightPane();
+            renderErrorState($('#scRightBody'), msg);
             layer.msg(msg, {icon: 2});
             return null;
         }, function (xhr, status) {
@@ -570,7 +707,7 @@
             state.midList = [];
             state.midSummary = {};
             renderErrorState($('#scMidBody'), msg);
-            renderRightPane();
+            renderErrorState($('#scRightBody'), msg);
             layer.msg(msg, {icon: 2, time: 4000});
             return null;
         });
@@ -797,14 +934,24 @@
         html += buildDetailRow('利润', '￥' + formatMoney(summary.profit || 0), true);
         html += buildDetailRow(countLabel, formatQty(countValue));
 
-        html += '<div class="sc-detail-sub-title">' + (isProductMode() ? '主要供应商' : '主要产品') + '</div>';
+        var topMeta = isProductMode() ? null : getMidTopProductsMeta();
+        var subTitle = isProductMode() ? '主要供应商' : topMeta.title;
+        html += '<div class="sc-detail-sub-title">' + escapeHtml(subTitle) + '</div>';
         if (state.midList.length) {
             html += '<ul class="sc-top-list">';
             $.each(state.midList.slice(0, 3), function (i, item) {
                 var itemName = isProductMode() ? (item.supplier_name || '') : (item.product_name || '');
+                var displayVal;
+                if (isProductMode()) {
+                    displayVal = formatQty(item.qty || 0);
+                } else if (topMeta.isMoney) {
+                    displayVal = '￥' + formatMoney(item[topMeta.field] || 0);
+                } else {
+                    displayVal = formatQty(item[topMeta.field] || 0);
+                }
                 html += '<li><span class="sc-top-rank">' + (i + 1) + '</span>'
                     + '<span class="sc-top-name">' + escapeHtml(itemName) + '</span>'
-                    + '<span class="sc-top-qty">' + formatQty(item.qty || 0) + '</span></li>';
+                    + '<span class="sc-top-qty">' + displayVal + '</span></li>';
             });
             html += '</ul>';
         } else {
@@ -828,6 +975,8 @@
         highlightSelectedLeftRow();
 
         if (isUnclassified) {
+            // 未分类不下钻：必须先作废进行中的中间请求，防止旧结果覆盖未分类提示
+            state.requestSeq.mid++;
             renderMidUnclassifiedNotice();
             renderRightPane();
             return;
@@ -898,6 +1047,8 @@
 
         state.page = 1;
         clearSelection();
+        syncMidSortBarVisibility();
+        // 切换模式不清空 midSort*，会话内切回供应商排行时保留此前已生效中间排序
 
         loadLeftRank().then(function (res) {
             if (res) { autoSelectFirstValidRow(); }
@@ -909,7 +1060,7 @@
     // =========================================================
     function applyQuery() {
         var timeParams = readTimeParamsFromUI();
-        if (!timeParams) return;
+        if (!timeParams) return; // 校验失败时不清空现有正常结果
 
         state.timebucket = timeParams.timebucket;
         state.at_time = timeParams.at_time;
@@ -919,8 +1070,12 @@
         state.sortOrder = ($('#scSortOrder').val() || 'desc').trim();
         state.page = 1;
 
+        // 筛选状态已变更：在发起左侧新请求前立即作废旧中间请求，并清除与旧选中不一致的中/右数据
+        clearSelection();
+
         loadLeftRank().then(function (res) {
             if (res) { autoSelectFirstValidRow(); }
+            // 左侧失败时：clearSelection 已清空中/右，避免残留与新筛选条件不一致的旧数据
         });
     }
 
@@ -942,6 +1097,14 @@
         state.page = 1;
 
         renderSortFieldOptions();
+
+        // 供应商模式下：先恢复中间利润降序（仅状态/UI，不发 Ajax），再走左栏重载+自动选中
+        if (!isProductMode()) {
+            resetMidSortStateToDefault();
+        }
+
+        // 与顶部查询一致：提前作废旧中间请求，避免筛选已变而旧 mid 回写
+        clearSelection();
 
         loadLeftRank().then(function (res) {
             if (res) { autoSelectFirstValidRow(); }
@@ -966,6 +1129,15 @@
         $('#scQueryBtn').on('click', applyQuery);
         $('#scResetBtn').on('click', resetFilters);
         $('#scKeywordInput').on('keydown', function (e) { if (e.key === 'Enter') applyQuery(); });
+
+        $('#scMidQueryBtn').on('click', applyMidQuery);
+        $('#scMidResetBtn').on('click', resetMidSort);
+        $('#scMidSortField').on('change', function () {
+            state.midSortFieldDraft = normalizeMidSortField($(this).val());
+        });
+        $('#scMidSortOrder').on('change', function () {
+            state.midSortOrderDraft = normalizeMidSortOrder($(this).val());
+        });
 
         $('#scLeftBody').on('click', 'tr.sc-row', function () {
             var key = $(this).attr('data-key') || '';
@@ -1003,6 +1175,8 @@
         renderMonthQuickSelect();
         renderSortFieldOptions();
         updateKeywordPlaceholder();
+        syncMidSortDraftToUI();
+        syncMidSortBarVisibility();
         renderMidIdlePane();
         renderRightIdlePane();
         bindEvents();
