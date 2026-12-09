@@ -3,6 +3,7 @@
 namespace app\admin\controller;
 
 use app\admin\service\SupplyChainService;
+use think\Db;
 use think\facade\Request;
 
 /**
@@ -16,9 +17,13 @@ use think\facade\Request;
  * 本模块不设置独立 group_id / username 白名单。
  * 统一交由 Common::initialize() 和 CRM 现有 auth_rule/auth_group 权限体系控制。
  * 用户能否看到/访问"供应链管理 → 供应链分析"，由后台现有权限管理配置决定。
+ * 供应商排行导出额外按 P2 主动校验 SupplyChain/index 页面访问权限。
  */
 class SupplyChain extends Common
 {
+    /** XLSX 工作表最大行数（含表头），超出时明确失败，禁止静默截断。 */
+    const SUPPLIER_RANK_XLSX_MAX_ROWS = 1048576;
+
     public function initialize()
     {
         parent::initialize();
@@ -201,6 +206,125 @@ class SupplyChain extends Common
         }
     }
 
+    /**
+     * 导出供应商排行榜全量数据为真正的 XLSX 文件。
+     *
+     * 与 getSupplierRankData() 职责分离：本方法返回文件流或 JSON 错误，不改变原分页 JSON 接口。
+     * 权限（P2）：复用供应链分析页面访问权限（动态查询 SupplyChain/index 节点，不写死 ID）。
+     */
+    public function exportSupplierRank()
+    {
+        $startedAt = microtime(true);
+        $tmpFile = null;
+
+        try {
+            // 权限校验必须发生在全量统计与 Excel 生成之前
+            if (!$this->canExportSupplierRank()) {
+                return json([
+                    'code' => 403,
+                    'msg' => '您没有供应链分析导出权限。',
+                ]);
+            }
+
+            if (
+                !class_exists('\PhpOffice\PhpSpreadsheet\Spreadsheet')
+                || !class_exists('\PhpOffice\PhpSpreadsheet\Writer\Xlsx')
+            ) {
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：系统缺少 PhpSpreadsheet 依赖，请先安装后再导出',
+                ]);
+            }
+
+            $params = $this->collectCommonParams();
+            // 服务端强制取消分页，导出完整排序结果
+            $params['page'] = 1;
+            $params['limit'] = 0;
+
+            $statStartedAt = microtime(true);
+            $service = new SupplyChainService();
+            $result = $service->getSupplierRank($params);
+            $statElapsedMs = (int)round((microtime(true) - $statStartedAt) * 1000);
+
+            $list = isset($result['list']) && is_array($result['list']) ? array_values($result['list']) : [];
+            $total = isset($result['total']) ? (int)$result['total'] : count($list);
+
+            if ($total <= 0 || empty($list)) {
+                return json([
+                    'code' => 404,
+                    'msg' => '当前筛选条件下暂无可导出的数据。',
+                ]);
+            }
+
+            // 含表头总行数不可超过 XLSX 格式上限；超出必须明确失败
+            if (($total + 1) > self::SUPPLIER_RANK_XLSX_MAX_ROWS) {
+                \think\facade\Log::error('[SupplyChain] exportSupplierRank row limit exceeded: total=' . $total);
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：数据行数超出 Excel 可支持范围，请缩小筛选条件后重试。',
+                ]);
+            }
+
+            $buildStartedAt = microtime(true);
+            $spreadsheet = $this->buildSupplierRankSpreadsheet($list);
+            $tmpFile = $this->createSecureTempFilePath('scsr_');
+            if ($tmpFile === '') {
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet);
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：无法创建临时文件。',
+                ]);
+            }
+
+            $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
+            $writer->save($tmpFile);
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet, $writer);
+
+            $buildElapsedMs = (int)round((microtime(true) - $buildStartedAt) * 1000);
+            $fileSize = is_file($tmpFile) ? (int)filesize($tmpFile) : 0;
+            if ($fileSize <= 0) {
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：生成文件为空。',
+                ]);
+            }
+
+            $peakMemory = function_exists('memory_get_peak_usage') ? memory_get_peak_usage(true) : 0;
+            $totalElapsedMs = (int)round((microtime(true) - $startedAt) * 1000);
+            \think\facade\Log::info(sprintf(
+                '[SupplyChain] exportSupplierRank ok rows=%d total=%d stat_ms=%d build_ms=%d total_ms=%d size=%d peak_mem=%d',
+                count($list),
+                $total,
+                $statElapsedMs,
+                $buildElapsedMs,
+                $totalElapsedMs,
+                $fileSize,
+                $peakMemory
+            ));
+
+            $this->outputSupplierRankXlsxFile($tmpFile);
+            // outputSupplierRankXlsxFile 成功路径会在 exit 前自行删除临时文件；
+            // 若未退出则由下方 finally 兜底清理。
+            return null;
+        } catch (\Throwable $e) {
+            \think\facade\Log::error('[SupplyChain] exportSupplierRank failed: ' . $e->getMessage());
+            // 已开始输出文件流或响应头已发送时，禁止再拼接 JSON 污染下载内容
+            if (headers_sent()) {
+                exit;
+            }
+            return json([
+                'code' => 500,
+                'msg' => '导出失败，请稍后重试。',
+            ]);
+        } finally {
+            if (is_string($tmpFile) && $tmpFile !== '' && is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+        }
+    }
+
     // =========================================================
     // 内部工具方法
     // =========================================================
@@ -220,5 +344,317 @@ class SupplyChain extends Common
             'page' => (int)Request::param('page', 1),
             'limit' => (int)Request::param('limit', 0),
         ];
+    }
+
+    /**
+     * P2：拥有供应链分析页面访问权限方可导出。
+     * 动态查询 auth_rule.href = SupplyChain/index，禁止写死节点 ID。
+     * 节点不存在、权限组异常时对非超管拒绝导出（不降级放行）。
+     */
+    private function canExportSupplierRank(): bool
+    {
+        $adminId = (int)session('aid');
+        if ($adminId === 1) {
+            return true;
+        }
+        if ($adminId <= 0) {
+            return false;
+        }
+
+        try {
+            $pageRuleId = $this->resolveSupplyChainIndexRuleId();
+            if ($pageRuleId <= 0) {
+                return false;
+            }
+
+            $rules = Db::table(config('database.prefix') . 'admin')->alias('a')
+                ->join(config('database.prefix') . 'auth_group ag', 'a.group_id = ag.group_id', 'left')
+                ->where('a.admin_id', $adminId)
+                ->value('ag.rules');
+
+            if (!is_string($rules) || trim($rules) === '') {
+                return false;
+            }
+
+            $ruleList = array_values(array_filter(array_map('trim', explode(',', $rules)), function ($item) {
+                return $item !== '';
+            }));
+
+            return in_array((string)$pageRuleId, $ruleList, true);
+        } catch (\Throwable $e) {
+            \think\facade\Log::error('[SupplyChain] canExportSupplierRank failed: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * 动态解析供应链分析页面对应的 auth_rule.id（兼容大小写 href 存储差异）。
+     */
+    private function resolveSupplyChainIndexRuleId(): int
+    {
+        $hrefCandidates = [
+            'SupplyChain/index',
+            'supplychain/index',
+        ];
+
+        foreach ($hrefCandidates as $href) {
+            $ruleId = (int)db('auth_rule')->where('href', $href)->value('id');
+            if ($ruleId > 0) {
+                return $ruleId;
+            }
+        }
+
+        return 0;
+    }
+
+    /**
+     * 根据全量供应商排行列表构建 Spreadsheet（单工作表）。
+     *
+     * @param array $list
+     * @return \PhpOffice\PhpSpreadsheet\Spreadsheet
+     */
+    private function buildSupplierRankSpreadsheet(array $list)
+    {
+        $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setTitle('供应商排行');
+
+        $headers = ['排名', '供应商名称', '产品数', '销量', '销售额', '利润'];
+        foreach ($headers as $colIndex => $title) {
+            $col = $colIndex + 1;
+            $sheet->setCellValueByColumnAndRow($col, 1, $title);
+        }
+
+        $headerStyle = $sheet->getStyle('A1:F1');
+        $headerStyle->getFont()->setBold(true);
+        $headerStyle->getFill()
+            ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
+            ->getStartColor()->setRGB('F2F2F2');
+        $headerStyle->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER)
+            ->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
+
+        $rowIndex = 2;
+        $rank = 1;
+        foreach ($list as $item) {
+            $supplierName = trim((string)($item['supplier_name'] ?? ''));
+            if ($supplierName === '') {
+                $supplierName = '未分类供应商';
+            }
+
+            $productCount = (int)($item['product_count'] ?? 0);
+            $qty = $this->toExportFloat($item['qty'] ?? 0);
+            $totalPrice = $this->toExportFloat($item['total_price'] ?? 0);
+            $profit = $this->toExportFloat($item['profit'] ?? 0);
+
+            $sheet->setCellValueExplicit(
+                'A' . $rowIndex,
+                $rank,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+            // 供应商名称强制文本，防止 = + - @ 被 Excel 当公式执行
+            $sheet->setCellValueExplicit(
+                'B' . $rowIndex,
+                $supplierName,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING
+            );
+            $sheet->setCellValueExplicit(
+                'C' . $rowIndex,
+                $productCount,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+            $sheet->setCellValueExplicit(
+                'D' . $rowIndex,
+                $qty,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+            $sheet->setCellValueExplicit(
+                'E' . $rowIndex,
+                $totalPrice,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+            $sheet->setCellValueExplicit(
+                'F' . $rowIndex,
+                $profit,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+
+            $rowIndex++;
+            $rank++;
+        }
+
+        $lastDataRow = max(2, $rowIndex - 1);
+
+        $sheet->getStyle('A2:A' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+        $sheet->getStyle('C2:F' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+        $sheet->getStyle('B2:B' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_LEFT);
+
+        $sheet->getStyle('D2:D' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.####');
+        $sheet->getStyle('E2:F' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.00');
+
+        $sheet->freezePane('A2');
+        $sheet->setAutoFilter('A1:F' . $lastDataRow);
+
+        $sheet->getColumnDimension('A')->setWidth(8);
+        $sheet->getColumnDimension('B')->setWidth(28);
+        $sheet->getColumnDimension('C')->setWidth(10);
+        $sheet->getColumnDimension('D')->setWidth(14);
+        $sheet->getColumnDimension('E')->setWidth(16);
+        $sheet->getColumnDimension('F')->setWidth(16);
+
+        return $spreadsheet;
+    }
+
+    /**
+     * 将统计值转为可写入 Excel 的 float，保留原始精度；非法值按 0。
+     *
+     * @param mixed $value
+     * @return float
+     */
+    private function toExportFloat($value): float
+    {
+        if (is_int($value) || is_float($value)) {
+            return (float)$value;
+        }
+        if ($value === null || $value === '') {
+            return 0.0;
+        }
+        if (is_string($value)) {
+            $normalized = str_replace(',', '', trim($value));
+            if ($normalized === '' || !is_numeric($normalized)) {
+                return 0.0;
+            }
+            return (float)$normalized;
+        }
+        if (is_numeric($value)) {
+            return (float)$value;
+        }
+        return 0.0;
+    }
+
+    /**
+     * 在系统临时目录创建安全、唯一的临时文件路径（非 web 可访问目录）。
+     */
+    private function createSecureTempFilePath(string $prefix): string
+    {
+        $tmpDir = sys_get_temp_dir();
+        if (!is_string($tmpDir) || $tmpDir === '' || !is_dir($tmpDir) || !is_writable($tmpDir)) {
+            return '';
+        }
+
+        $tmpFile = tempnam($tmpDir, $prefix);
+        if ($tmpFile === false || !is_string($tmpFile) || $tmpFile === '') {
+            return '';
+        }
+
+        return $tmpFile;
+    }
+
+    /**
+     * 确认临时 XLSX 可读后，输出下载响应。
+     * 成功路径：关闭句柄 → 删除本次临时文件 → exit（避免 ThinkPHP 后续输出污染）。
+     * 注意：PHP 对嵌套调用中的 exit 不一定保证外层 finally 执行，故成功路径必须在 exit 前主动 unlink。
+     */
+    private function outputSupplierRankXlsxFile(string $tmpFile): void
+    {
+        if ($tmpFile === '' || !is_file($tmpFile) || !is_readable($tmpFile)) {
+            throw new \RuntimeException('导出临时文件不存在或不可读');
+        }
+
+        $fileSize = (int)@filesize($tmpFile);
+        if ($fileSize <= 0) {
+            throw new \RuntimeException('导出临时文件为空');
+        }
+
+        // 必须先成功打开文件句柄，再发送下载响应头，避免 fopen 失败时已变成 Excel 下载响应
+        $fp = @fopen($tmpFile, 'rb');
+        if ($fp === false) {
+            throw new \RuntimeException('无法读取导出临时文件');
+        }
+
+        // 仅针对本次临时文件注册 shutdown 兜底（用户中断连接等场景）
+        $this->registerSupplierRankTempFileCleanup($tmpFile);
+
+        $streamStarted = false;
+        try {
+            if (!$this->clearOutputBuffersSafely()) {
+                throw new \RuntimeException('无法清理输出缓冲，已终止导出以免损坏文件');
+            }
+
+            if (headers_sent($headerFile, $headerLine)) {
+                throw new \RuntimeException(
+                    '响应头已发送，无法开始文件下载'
+                    . ($headerFile ? (" @ {$headerFile}:{$headerLine}") : '')
+                );
+            }
+
+            $fileName = '供应商排行_' . date('Ymd_His') . '.xlsx';
+            $asciiFileName = 'supplier_rank_' . date('Ymd_His') . '.xlsx';
+            $encodedFileName = rawurlencode($fileName);
+
+            header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            header("Content-Disposition: attachment; filename=\"{$asciiFileName}\"; filename*=UTF-8''{$encodedFileName}");
+            // 敏感经营数据：禁止中间缓存与共享缓存
+            header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+            header('Pragma: no-cache');
+            header('Expires: 0');
+            header('Content-Length: ' . (string)$fileSize);
+
+            $streamStarted = true;
+            fpassthru($fp);
+        } finally {
+            if (is_resource($fp)) {
+                fclose($fp);
+            }
+            // 成功输出路径：在 exit 之前明确删除本次临时文件
+            if (is_string($tmpFile) && $tmpFile !== '' && is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+        }
+
+        // 已开始输出文件流后不得再返回框架响应；exit 终止后续输出
+        if ($streamStarted) {
+            exit;
+        }
+    }
+
+    /**
+     * 安全清理输出缓冲：限制轮次，遇不可移除缓冲时立即失败，避免死循环。
+     */
+    private function clearOutputBuffersSafely(): bool
+    {
+        $maxRounds = 32;
+        $rounds = 0;
+        while (ob_get_level() > 0 && $rounds < $maxRounds) {
+            $levelBefore = ob_get_level();
+            $cleaned = @ob_end_clean();
+            $rounds++;
+            if ($cleaned === false && ob_get_level() >= $levelBefore) {
+                return false;
+            }
+        }
+        return ob_get_level() === 0;
+    }
+
+    /**
+     * 为本次导出临时文件注册 shutdown 清理（仅删除传入路径，不触碰其它临时文件）。
+     */
+    private function registerSupplierRankTempFileCleanup(string $tmpFile): void
+    {
+        if ($tmpFile === '') {
+            return;
+        }
+        register_shutdown_function(static function () use ($tmpFile) {
+            if (is_string($tmpFile) && $tmpFile !== '' && is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+        });
     }
 }

@@ -106,8 +106,10 @@
         justify-content: space-between;
         gap: 8px;
     }
+    .sc-col-left .sc-col-header { align-items: center; }
     .sc-col-header .sc-col-title { font-weight: 600; color: #333; font-size: 14px; }
     .sc-col-header .sc-col-subtitle { font-size: 12px; color: #888; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
+    #scExportSupplierExcelBtn { flex-shrink: 0; white-space: nowrap; }
     .sc-col-body { flex: 1; overflow-y: auto; min-height: 0; }
     .sc-col-summary { flex-shrink: 0; padding: 8px 16px; border-top: 1px solid #e9ecef; background: #fafafa; font-size: 13px; color: #333; }
     .sc-col-pager { flex-shrink: 0; padding: 6px 16px; border-top: 1px solid #e9ecef; background: #fff; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; }
@@ -213,6 +215,12 @@
         <div class="sc-col sc-col-left">
             <div class="sc-col-header">
                 <span class="sc-col-title" id="scLeftTitle">产品排行</span>
+                <button type="button"
+                        class="btn btn-success btn-sm"
+                        id="scExportSupplierExcelBtn"
+                        style="display:none;">
+                    <i class="bi bi-file-earmark-excel"></i> 导出Excel
+                </button>
             </div>
             <div class="sc-col-body" id="scLeftBody"></div>
             <div class="sc-col-pager" id="scLeftPager" style="display:none;">
@@ -281,8 +289,14 @@
         productRank: '{:url("SupplyChain/getProductRankData")}',
         supplierRank: '{:url("SupplyChain/getSupplierRankData")}',
         productSupplierDetail: '{:url("SupplyChain/getProductSupplierDetailData")}',
-        supplierProducts: '{:url("SupplyChain/getSupplierProducts")}'
+        supplierProducts: '{:url("SupplyChain/getSupplierProducts")}',
+        exportSupplierRank: '{:url("SupplyChain/exportSupplierRank")}'
     };
+
+    // 全量统计 + 生成 XLSX 可能超过普通列表 30s；与列表超时区分，避免正常导出被提前中断
+    var EXPORT_FETCH_TIMEOUT_MS = 120000;
+    var EXPORT_BTN_DEFAULT_HTML = '<i class="bi bi-file-earmark-excel"></i> 导出Excel';
+    var EXPORT_BTN_LOADING_HTML = '<i class="bi bi-hourglass-split"></i> 导出中...';
 
     var SORT_FIELDS = {
         product: [
@@ -338,7 +352,11 @@
         selectedRow: null,            // 当前选中的左栏原始行
         midList: [],
         midSummary: {},
-        requestSeq: {left: 0, mid: 0}  // 防止旧请求覆盖新请求的渲染结果
+        requestSeq: {left: 0, mid: 0},  // 防止旧请求覆盖新请求的渲染结果
+        // 供应商排行 Excel 导出状态（独立于 mid 请求序列）
+        exporting: false,
+        leftLoading: false,
+        leftReady: false
     };
 
     var UNCLASSIFIED_PRODUCT_NAME = '未分类产品';
@@ -514,6 +532,39 @@
         });
     }
 
+    /** 导出参数快照：仅顶部已生效 state，不含分页 / 中间排序 / 选中供应商 */
+    function buildSupplierExportParams() {
+        return $.extend({}, buildTimeParams(), {
+            keyword: state.keyword || '',
+            sort_field: state.sortField || 'qty',
+            sort_order: state.sortOrder || 'desc'
+        });
+    }
+
+    function syncExportButtonState() {
+        var $btn = $('#scExportSupplierExcelBtn');
+        if (!$btn.length) return;
+
+        var show = !isProductMode();
+        $btn.css('display', show ? '' : 'none');
+
+        if (!show) {
+            if (!state.exporting) {
+                $btn.prop('disabled', true).html(EXPORT_BTN_DEFAULT_HTML);
+            }
+            return;
+        }
+
+        if (state.exporting) {
+            $btn.prop('disabled', true).html(EXPORT_BTN_LOADING_HTML);
+            return;
+        }
+
+        $btn.html(EXPORT_BTN_DEFAULT_HTML);
+        var canClick = !state.leftLoading && state.leftReady && (state.leftTotal > 0);
+        $btn.prop('disabled', !canClick);
+    }
+
     function buildDrillDownParams(field, value) {
         // 产品排行模式下钻供应商：固定销量降序；供应商排行模式下钻产品：使用中间已生效排序
         var sortField = 'qty';
@@ -628,6 +679,9 @@
     // =========================================================
     function loadLeftRank() {
         var seq = ++state.requestSeq.left;
+        state.leftLoading = true;
+        state.leftReady = false;
+        syncExportButtonState();
         renderLoading($('#scLeftBody'), isProductMode() ? '正在加载产品排行...' : '正在加载供应商排行...');
         $('#scLeftPager').css('display', 'none');
 
@@ -640,27 +694,35 @@
             data: buildLeftQueryParams()
         }).then(function (res) {
             if (seq !== state.requestSeq.left) return null; // 已被更新的请求覆盖，丢弃
+            state.leftLoading = false;
             if (res && res.code === 0) {
                 state.leftList = res.data || [];
                 state.leftTotal = res.count || 0;
+                state.leftReady = !isProductMode();
                 renderLeftPane();
                 renderSummaryCards(res.summary || {});
+                syncExportButtonState();
                 return res;
             }
             var msg = (res && res.msg) || '获取供应链统计数据失败';
             state.leftList = [];
             state.leftTotal = 0;
+            state.leftReady = false;
             renderErrorState($('#scLeftBody'), msg);
             renderSummaryCards({});
+            syncExportButtonState();
             layer.msg(msg, {icon: 2});
             return null;
         }, function (xhr, status) {
             if (seq !== state.requestSeq.left) return null;
+            state.leftLoading = false;
             var msg = buildAjaxErrorMessage(xhr, status, '获取供应链统计数据失败');
             state.leftList = [];
             state.leftTotal = 0;
+            state.leftReady = false;
             renderErrorState($('#scLeftBody'), msg);
             renderSummaryCards({});
+            syncExportButtonState();
             layer.msg(msg, {icon: 2, time: 4000});
             return null;
         });
@@ -1026,6 +1088,212 @@
     }
 
     // =========================================================
+    // 供应商排行 Excel 导出
+    // =========================================================
+    function pad2(num) {
+        num = parseInt(num, 10) || 0;
+        return num < 10 ? '0' + num : String(num);
+    }
+
+    function buildSupplierExportFallbackName() {
+        var now = new Date();
+        var ts = now.getFullYear()
+            + pad2(now.getMonth() + 1)
+            + pad2(now.getDate())
+            + '_'
+            + pad2(now.getHours())
+            + pad2(now.getMinutes())
+            + pad2(now.getSeconds());
+        return '供应商排行_' + ts + '.xlsx';
+    }
+
+    function parseSupplierExportFilename(disposition, fallbackName) {
+        var fallback = fallbackName || buildSupplierExportFallbackName();
+        if (!disposition) return fallback;
+        var utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+        if (utf8Match && utf8Match[1]) {
+            try {
+                return decodeURIComponent(utf8Match[1].trim());
+            } catch (e) {}
+        }
+        var normalMatch = disposition.match(/filename\s*=\s*"([^"]+)"/i)
+            || disposition.match(/filename\s*=\s*([^;]+)/i);
+        if (normalMatch && normalMatch[1]) {
+            return normalMatch[1].replace(/^["']|["']$/g, '').trim() || fallback;
+        }
+        return fallback;
+    }
+
+    function triggerSupplierExcelDownload(blob, filename) {
+        var objectUrl = window.URL.createObjectURL(blob);
+        var link = document.createElement('a');
+        link.style.display = 'none';
+        link.href = objectUrl;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        setTimeout(function () {
+            window.URL.revokeObjectURL(objectUrl);
+            if (link.parentNode) {
+                document.body.removeChild(link);
+            }
+        }, 0);
+    }
+
+    function looksLikeXlsxZip(blob) {
+        return blob.slice(0, 4).arrayBuffer().then(function (buf) {
+            var bytes = new Uint8Array(buf);
+            // XLSX 为 ZIP 包，签名 PK\x03\x04
+            return bytes.length >= 4
+                && bytes[0] === 0x50
+                && bytes[1] === 0x4B
+                && bytes[2] === 0x03
+                && bytes[3] === 0x04;
+        }).catch(function () {
+            return false;
+        });
+    }
+
+    function exportSupplierRankExcel() {
+        if (isProductMode()) {
+            layer.msg('请先切换到供应商排行模式', {icon: 0});
+            return;
+        }
+        if (state.exporting) return;
+        if (state.leftLoading) {
+            layer.msg('供应商排行加载中，请稍后再导出', {icon: 0});
+            return;
+        }
+        if (!state.leftReady || !(state.leftTotal > 0)) {
+            layer.msg('当前筛选条件下暂无可导出的数据。', {icon: 0});
+            return;
+        }
+
+        // 发起时固定参数快照；后续改筛选不影响已发出请求
+        var postData = buildSupplierExportParams();
+        var fallbackName = buildSupplierExportFallbackName();
+        var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+        var timeoutId = null;
+
+        state.exporting = true;
+        syncExportButtonState();
+        var loadingIndex = layer.msg('正在导出，请稍候...', {icon: 16, shade: 0.2, time: 0});
+
+        if (controller) {
+            timeoutId = setTimeout(function () {
+                try { controller.abort(); } catch (e) {}
+            }, EXPORT_FETCH_TIMEOUT_MS);
+        }
+
+        var fetchOpts = {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest'
+            },
+            body: $.param(postData),
+            credentials: 'same-origin'
+        };
+        if (controller) {
+            fetchOpts.signal = controller.signal;
+        }
+
+        fetch(API.exportSupplierRank, fetchOpts).then(function (response) {
+            var contentType = (response.headers.get('content-type') || '').toLowerCase();
+            var disposition = response.headers.get('content-disposition') || '';
+
+            if (contentType.indexOf('application/json') !== -1) {
+                return response.json().then(function (jsonRes) {
+                    throw new Error((jsonRes && jsonRes.msg) ? jsonRes.msg : '导出失败，请稍后重试');
+                });
+            }
+
+            if (contentType.indexOf('text/html') !== -1) {
+                throw new Error('导出失败：登录状态已失效或无权限，请重新登录后重试');
+            }
+
+            if (!response.ok) {
+                throw new Error('导出失败，请稍后重试');
+            }
+
+            // 允许的文件 Content-Type：正式 XLSX / octet-stream / zip（兼容网关改写）。
+            // 非上述类型也不在此直接失败：统一读 blob，后续靠 ZIP 签名与 JSON/HTML 文本识别兜底。
+            // 注意：ZIP 签名仅为基础校验，不能把任意 ZIP 当作完整验证过的 XLSX。
+            return response.blob().then(function (blob) {
+                return {blob: blob, disposition: disposition, contentType: contentType};
+            });
+        }).then(function (result) {
+            if (!result || !result.blob || result.blob.size <= 0) {
+                throw new Error('导出失败：生成文件为空');
+            }
+
+            // HTML 登录页/错误页误判防护（即使 Content-Type 异常）
+            var type = (result.blob.type || result.contentType || '').toLowerCase();
+            if (type.indexOf('text/html') !== -1) {
+                throw new Error('导出失败：登录状态已失效或无权限，请重新登录后重试');
+            }
+            if (type.indexOf('application/json') !== -1) {
+                return result.blob.slice(0, 2048).text().then(function (head) {
+                    try {
+                        var jsonRes = JSON.parse(String(head || '').trim());
+                        throw new Error((jsonRes && jsonRes.msg) ? jsonRes.msg : '导出失败，请稍后重试');
+                    } catch (parseErr) {
+                        if (parseErr && parseErr.message && parseErr.name !== 'SyntaxError') {
+                            throw parseErr;
+                        }
+                        throw new Error('导出失败，请稍后重试');
+                    }
+                });
+            }
+
+            return looksLikeXlsxZip(result.blob).then(function (ok) {
+                if (!ok) {
+                    // 可能是 JSON/HTML 被标成了其它类型：尝试按文本解析错误信息
+                    return result.blob.slice(0, 512).text().then(function (head) {
+                        var text = String(head || '').trim();
+                        if (text.charAt(0) === '{' || text.charAt(0) === '[') {
+                            try {
+                                var jsonRes = JSON.parse(text);
+                                throw new Error((jsonRes && jsonRes.msg) ? jsonRes.msg : '导出失败，请稍后重试');
+                            } catch (parseErr) {
+                                if (parseErr && parseErr.message && (
+                                    parseErr.message.indexOf('导出') !== -1
+                                    || parseErr.message.indexOf('权限') !== -1
+                                    || parseErr.message.indexOf('暂无') !== -1
+                                )) {
+                                    throw parseErr;
+                                }
+                            }
+                        }
+                        if (text.charAt(0) === '<' || /<html/i.test(text)) {
+                            throw new Error('导出失败：登录状态已失效或无权限，请重新登录后重试');
+                        }
+                        throw new Error('导出失败：响应不是有效的 Excel 文件');
+                    });
+                }
+                // Content-Type 已知为文件类型，或网关改写后仍通过 ZIP 基础签名；开始下载
+                var fileName = parseSupplierExportFilename(result.disposition, fallbackName);
+                triggerSupplierExcelDownload(result.blob, fileName);
+                layer.msg('Excel已生成，下载已开始', {icon: 1});
+            });
+        }).catch(function (err) {
+            var msg = '导出失败，请稍后重试';
+            if (err && err.name === 'AbortError') {
+                msg = '导出超时，请缩小筛选范围后重试或稍后再试';
+            } else if (err && err.message) {
+                msg = err.message;
+            }
+            layer.msg(msg, {icon: 2, time: 4000});
+        }).finally(function () {
+            if (timeoutId) clearTimeout(timeoutId);
+            layer.close(loadingIndex);
+            state.exporting = false;
+            // 按当前真实页面状态恢复，不能简单 disabled=false
+            syncExportButtonState();
+        });
+    }
+
+    // =========================================================
     // 模式切换
     // =========================================================
     function switchMode(mode) {
@@ -1046,8 +1314,10 @@
         renderSortFieldOptions();
 
         state.page = 1;
+        state.leftReady = false;
         clearSelection();
         syncMidSortBarVisibility();
+        syncExportButtonState();
         // 切换模式不清空 midSort*，会话内切回供应商排行时保留此前已生效中间排序
 
         loadLeftRank().then(function (res) {
@@ -1165,6 +1435,10 @@
             });
         });
 
+        $('#scExportSupplierExcelBtn').on('click', function () {
+            exportSupplierRankExcel();
+        });
+
         bindMonthQuickSelectEvents();
     }
 
@@ -1177,6 +1451,7 @@
         updateKeywordPlaceholder();
         syncMidSortDraftToUI();
         syncMidSortBarVisibility();
+        syncExportButtonState();
         renderMidIdlePane();
         renderRightIdlePane();
         bindEvents();
