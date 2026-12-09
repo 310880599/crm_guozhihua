@@ -218,7 +218,7 @@
                 <button type="button"
                         class="btn btn-success btn-sm"
                         id="scExportSupplierExcelBtn"
-                        style="display:none;">
+                        disabled>
                     <i class="bi bi-file-earmark-excel"></i> 导出Excel
                 </button>
             </div>
@@ -290,6 +290,7 @@
         supplierRank: '{:url("SupplyChain/getSupplierRankData")}',
         productSupplierDetail: '{:url("SupplyChain/getProductSupplierDetailData")}',
         supplierProducts: '{:url("SupplyChain/getSupplierProducts")}',
+        exportProductRank: '{:url("SupplyChain/exportProductRank")}',
         exportSupplierRank: '{:url("SupplyChain/exportSupplierRank")}'
     };
 
@@ -532,8 +533,8 @@
         });
     }
 
-    /** 导出参数快照：仅顶部已生效 state，不含分页 / 中间排序 / 选中供应商 */
-    function buildSupplierExportParams() {
+    /** 导出参数快照：仅顶部已生效 state，不含分页 / 中间排序 / 选中产品或供应商 */
+    function buildRankExportParams() {
         return $.extend({}, buildTimeParams(), {
             keyword: state.keyword || '',
             sort_field: state.sortField || 'qty',
@@ -544,16 +545,6 @@
     function syncExportButtonState() {
         var $btn = $('#scExportSupplierExcelBtn');
         if (!$btn.length) return;
-
-        var show = !isProductMode();
-        $btn.css('display', show ? '' : 'none');
-
-        if (!show) {
-            if (!state.exporting) {
-                $btn.prop('disabled', true).html(EXPORT_BTN_DEFAULT_HTML);
-            }
-            return;
-        }
 
         if (state.exporting) {
             $btn.prop('disabled', true).html(EXPORT_BTN_LOADING_HTML);
@@ -679,6 +670,7 @@
     // =========================================================
     function loadLeftRank() {
         var seq = ++state.requestSeq.left;
+        var reqMode = state.mode;
         state.leftLoading = true;
         state.leftReady = false;
         syncExportButtonState();
@@ -693,12 +685,12 @@
             timeout: 30000,
             data: buildLeftQueryParams()
         }).then(function (res) {
-            if (seq !== state.requestSeq.left) return null; // 已被更新的请求覆盖，丢弃
+            if (seq !== state.requestSeq.left || reqMode !== state.mode) return null; // 已被更新的请求或模式切换覆盖，丢弃
             state.leftLoading = false;
             if (res && res.code === 0) {
                 state.leftList = res.data || [];
                 state.leftTotal = res.count || 0;
-                state.leftReady = !isProductMode();
+                state.leftReady = true;
                 renderLeftPane();
                 renderSummaryCards(res.summary || {});
                 syncExportButtonState();
@@ -714,7 +706,7 @@
             layer.msg(msg, {icon: 2});
             return null;
         }, function (xhr, status) {
-            if (seq !== state.requestSeq.left) return null;
+            if (seq !== state.requestSeq.left || reqMode !== state.mode) return null;
             state.leftLoading = false;
             var msg = buildAjaxErrorMessage(xhr, status, '获取供应链统计数据失败');
             state.leftList = [];
@@ -1088,14 +1080,14 @@
     }
 
     // =========================================================
-    // 供应商排行 Excel 导出
+    // 排行榜 Excel 导出（产品排行 / 供应商排行共用）
     // =========================================================
     function pad2(num) {
         num = parseInt(num, 10) || 0;
         return num < 10 ? '0' + num : String(num);
     }
 
-    function buildSupplierExportFallbackName() {
+    function buildRankExportFallbackName(mode) {
         var now = new Date();
         var ts = now.getFullYear()
             + pad2(now.getMonth() + 1)
@@ -1104,11 +1096,12 @@
             + pad2(now.getHours())
             + pad2(now.getMinutes())
             + pad2(now.getSeconds());
-        return '供应商排行_' + ts + '.xlsx';
+        var prefix = mode === 'product' ? '产品排行_' : '供应商排行_';
+        return prefix + ts + '.xlsx';
     }
 
-    function parseSupplierExportFilename(disposition, fallbackName) {
-        var fallback = fallbackName || buildSupplierExportFallbackName();
+    function parseRankExportFilename(disposition, fallbackName) {
+        var fallback = fallbackName || buildRankExportFallbackName(state.mode);
         if (!disposition) return fallback;
         var utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
         if (utf8Match && utf8Match[1]) {
@@ -1124,7 +1117,7 @@
         return fallback;
     }
 
-    function triggerSupplierExcelDownload(blob, filename) {
+    function triggerRankExcelDownload(blob, filename) {
         var objectUrl = window.URL.createObjectURL(blob);
         var link = document.createElement('a');
         link.style.display = 'none';
@@ -1154,14 +1147,15 @@
         });
     }
 
-    function exportSupplierRankExcel() {
-        if (isProductMode()) {
-            layer.msg('请先切换到供应商排行模式', {icon: 0});
+    function exportRankExcel() {
+        var exportMode = state.mode;
+        if (exportMode !== 'product' && exportMode !== 'supplier') {
+            layer.msg('当前排行模式无效，无法导出', {icon: 2});
             return;
         }
         if (state.exporting) return;
         if (state.leftLoading) {
-            layer.msg('供应商排行加载中，请稍后再导出', {icon: 0});
+            layer.msg((exportMode === 'product' ? '产品排行' : '供应商排行') + '加载中，请稍后再导出', {icon: 0});
             return;
         }
         if (!state.leftReady || !(state.leftTotal > 0)) {
@@ -1169,9 +1163,12 @@
             return;
         }
 
-        // 发起时固定参数快照；后续改筛选不影响已发出请求
-        var postData = buildSupplierExportParams();
-        var fallbackName = buildSupplierExportFallbackName();
+        // 发起时固定模式、接口、参数及备用文件名快照；后续切换模式或改筛选不影响已发出请求
+        var exportUrl = exportMode === 'product'
+            ? API.exportProductRank
+            : API.exportSupplierRank;
+        var postData = buildRankExportParams();
+        var fallbackName = buildRankExportFallbackName(exportMode);
         var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
         var timeoutId = null;
 
@@ -1198,7 +1195,7 @@
             fetchOpts.signal = controller.signal;
         }
 
-        fetch(API.exportSupplierRank, fetchOpts).then(function (response) {
+        fetch(exportUrl, fetchOpts).then(function (response) {
             var contentType = (response.headers.get('content-type') || '').toLowerCase();
             var disposition = response.headers.get('content-disposition') || '';
 
@@ -1272,8 +1269,8 @@
                     });
                 }
                 // Content-Type 已知为文件类型，或网关改写后仍通过 ZIP 基础签名；开始下载
-                var fileName = parseSupplierExportFilename(result.disposition, fallbackName);
-                triggerSupplierExcelDownload(result.blob, fileName);
+                var fileName = parseRankExportFilename(result.disposition, fallbackName);
+                triggerRankExcelDownload(result.blob, fileName);
                 layer.msg('Excel已生成，下载已开始', {icon: 1});
             });
         }).catch(function (err) {
@@ -1436,7 +1433,7 @@
         });
 
         $('#scExportSupplierExcelBtn').on('click', function () {
-            exportSupplierRankExcel();
+            exportRankExcel();
         });
 
         bindMonthQuickSelectEvents();
