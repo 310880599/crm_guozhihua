@@ -5,6 +5,7 @@ namespace app\admin\service;
 use app\admin\model\CheckUserPermission;
 use think\Db;
 use think\exception\PDOException;
+use think\facade\Log;
 
 /**
  * 员工级检查订单本团队权限。
@@ -14,7 +15,8 @@ class CheckUserPermissionService
 {
     const PERMISSION_KEY = 'check_order_team';
     const PERMISSION_NAME = '检查本团队订单';
-    const CHECK_ORDER_RULE_ID = 344;
+    /** 检查订单菜单路由。节点 ID 按当前库 auth_rule.href 动态解析，不写死 344 或 341。 */
+    const CHECK_ORDER_RULE_HREF = 'Client/checkOrder';
 
     /** 检查订单跨团队白名单。与 CheckOrderService::getAllowedUsernames 保持同一份，不得在此扩大。 */
     const CROSS_TEAM_ADMIN_IDS = [1, 395, 391, 405, 407];
@@ -27,6 +29,14 @@ class CheckUserPermissionService
 
     /** @var array<int, bool> */
     private $groupRuleCache = [];
+
+    /**
+     * 同一次请求、同一个服务实例内的检查订单节点 ID。
+     * null 表示尚未查询；0 表示节点无效；正整数为当前库中的节点 ID。
+     *
+     * @var int|null
+     */
+    private $checkOrderRuleIdCache = null;
 
     /** @var array<string, string[]> */
     private $teamUsernameCache = [];
@@ -478,6 +488,82 @@ class CheckUserPermissionService
         return is_array($row) && !empty($row) ? $row : null;
     }
 
+    /**
+     * 当前库中 Client/checkOrder 的 auth_rule.id。
+     * 与 Common::initialize() 一样只按 href 定位，不按 status、menustatus、authopen 过滤。
+     * 未找到、重复节点或查询异常时返回 0，调用方不得据此授予扩展权限。
+     */
+    private function getCheckOrderRuleId(): int
+    {
+        if ($this->checkOrderRuleIdCache !== null) {
+            return $this->checkOrderRuleIdCache;
+        }
+        $ruleId = 0;
+        try {
+            $rows = Db::name('auth_rule')
+                ->whereRaw('LOWER(href) = ?', [strtolower(self::CHECK_ORDER_RULE_HREF)])
+                ->field('id,href')
+                ->select();
+            $ruleId = $this->resolveUniqueCheckOrderRuleId(is_array($rows) ? $rows : []);
+        } catch (\Throwable $e) {
+            Log::error('[CheckUserPermission] auth_rule lookup failed: ' . $e->getMessage());
+            $ruleId = 0;
+        }
+        $this->checkOrderRuleIdCache = $ruleId;
+        return $ruleId;
+    }
+
+    /**
+     * 只接受与检查订单路由完全一致（忽略大小写）的一个正整数节点。
+     *
+     * @param array<int, mixed> $rows
+     */
+    private function resolveUniqueCheckOrderRuleId(array $rows): int
+    {
+        $expected = strtolower(self::CHECK_ORDER_RULE_HREF);
+        $ids = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            // auth_rule.href 是 CHAR，取出后可能带尾部空格。只去掉尾部空格，与 SQL 等值比较一致。
+            $href = rtrim((string)($row['href'] ?? ''));
+            if (strtolower($href) !== $expected) {
+                continue;
+            }
+            $id = (int)($row['id'] ?? 0);
+            if ($id <= 0) {
+                continue;
+            }
+            $ids[$id] = $id;
+        }
+        if (count($ids) === 1) {
+            return (int)reset($ids);
+        }
+        if (count($ids) > 1) {
+            Log::error(
+                '[CheckUserPermission] multiple auth_rule rows for '
+                . self::CHECK_ORDER_RULE_HREF
+                . ', ids=' . implode(',', $ids)
+            );
+        }
+        return 0;
+    }
+
+    /**
+     * 按逗号拆分后精确匹配节点 ID，避免 341 命中 1341。
+     *
+     * @param mixed $rules
+     */
+    private function rulesContainCheckOrderId($rules, int $ruleId): bool
+    {
+        if ($ruleId <= 0 || !is_string($rules) || $rules === '') {
+            return false;
+        }
+        $ids = array_map('trim', explode(',', $rules));
+        return in_array((string)$ruleId, $ids, true);
+    }
+
     private function groupHasCheckOrderRule(int $groupId): bool
     {
         if ($groupId <= 0) {
@@ -486,12 +572,19 @@ class CheckUserPermissionService
         if (array_key_exists($groupId, $this->groupRuleCache)) {
             return $this->groupRuleCache[$groupId];
         }
-        $rules = Db::name('auth_group')->where('group_id', $groupId)->value('rules');
-        $matched = false;
-        if (is_string($rules) && $rules !== '') {
-            $ids = array_map('trim', explode(',', $rules));
-            $matched = in_array((string)self::CHECK_ORDER_RULE_ID, $ids, true);
+        $ruleId = $this->getCheckOrderRuleId();
+        if ($ruleId <= 0) {
+            $this->groupRuleCache[$groupId] = false;
+            return false;
         }
+        try {
+            $rules = Db::name('auth_group')->where('group_id', $groupId)->value('rules');
+        } catch (\Throwable $e) {
+            Log::error('[CheckUserPermission] auth_group lookup failed: ' . $e->getMessage());
+            $this->groupRuleCache[$groupId] = false;
+            return false;
+        }
+        $matched = $this->rulesContainCheckOrderId($rules, $ruleId);
         $this->groupRuleCache[$groupId] = $matched;
         return $matched;
     }
@@ -501,16 +594,26 @@ class CheckUserPermissionService
      */
     private function groupIdsWithCheckOrderRule(): array
     {
-        $rows = Db::name('auth_group')->field('group_id,rules')->select();
+        $ruleId = $this->getCheckOrderRuleId();
+        if ($ruleId <= 0) {
+            return [];
+        }
+        try {
+            $rows = Db::name('auth_group')->field('group_id,rules')->select();
+        } catch (\Throwable $e) {
+            Log::error('[CheckUserPermission] auth_group list failed: ' . $e->getMessage());
+            return [];
+        }
         $ids = [];
         foreach ((array)$rows as $row) {
-            $groupId = (int)($row['group_id'] ?? 0);
-            $rules = (string)($row['rules'] ?? '');
-            if ($groupId <= 0 || $rules === '') {
+            if (!is_array($row)) {
                 continue;
             }
-            $ruleIds = array_map('trim', explode(',', $rules));
-            if (in_array((string)self::CHECK_ORDER_RULE_ID, $ruleIds, true)) {
+            $groupId = (int)($row['group_id'] ?? 0);
+            if ($groupId <= 0) {
+                continue;
+            }
+            if ($this->rulesContainCheckOrderId($row['rules'] ?? '', $ruleId)) {
                 $ids[] = $groupId;
                 $this->groupRuleCache[$groupId] = true;
             } else {
