@@ -27,6 +27,9 @@ class CheckOrderService
 
     /** 单日诊断日志文件大小上限（字节） */
     const PERF_DIAG_MAX_FILE_BYTES = 20971520;
+
+    /** @var CheckUserPermissionService|null */
+    private $checkUserPermissionService;
     /**
      * 检查订单页 GET 所需 assign 数据（不含 customer_type 常量，由 Controller 赋值）
      *
@@ -74,6 +77,9 @@ class CheckOrderService
 
         $visibleUsers = array_values(array_unique(array_filter(array_map('trim', $visibleUsers))));
         $currentUsername = trim($currentUsername);
+        if (empty($visibleUsers) && $currentUsername === '') {
+            return $this->emptyGridResponse();
+        }
         if (empty($visibleUsers) && $currentUsername !== '') {
             $visibleUsers = [$currentUsername];
         }
@@ -575,6 +581,14 @@ class CheckOrderService
             }
         }
 
+        $teamOrderLeads = $this->mapTeamAuthorizedOrderLeads($orders, $operatorId, $contactMap);
+        foreach ($teamOrderLeads as $teamLeadsId) {
+            if ($teamLeadsId > 0) {
+                $allowedLeadsIds[] = $teamLeadsId;
+            }
+        }
+        $allowedLeadsIds = array_values(array_unique($allowedLeadsIds));
+
         $latestMap = $followService->batchGetLatestValidComments($allowedLeadsIds);
 
         foreach ($orders as &$order) {
@@ -602,7 +616,9 @@ class CheckOrderService
                 continue;
             }
 
-            if (empty($canReadCache[$leadsId])) {
+            $orderId = (int)($order['id'] ?? 0);
+            $teamLeadsId = (int)($teamOrderLeads[$orderId] ?? 0);
+            if (empty($canReadCache[$leadsId]) && $teamLeadsId !== $leadsId) {
                 $order['follow_status'] = 'forbidden';
                 $order['last_up_records'] = '无权限查看';
                 $order['follow_leads_id'] = 0;
@@ -701,6 +717,59 @@ class CheckOrderService
             [1, 395, 391, 405, 407],
             $adminContext
         );
+    }
+
+    /**
+     * 检查订单专用可见用户名。原有跨团队和角色团队权限优先，不读取新表。
+     * 仅当前两级都不命中时，才使用已开启的 check_order_team。
+     *
+     * @param array $adminContext
+     * @return string[]
+     */
+    public function getCheckOrderVisibleUsernames(array $adminContext = []): array
+    {
+        $adminId = (int)($adminContext['admin_id'] ?? 0);
+        $username = trim((string)($adminContext['username'] ?? ''));
+        if ($adminId <= 0 && $username === '') {
+            return [];
+        }
+
+        $original = $this->getAllowedUsernames($adminContext);
+        if (in_array($adminId, [1, 395, 391, 405, 407], true)) {
+            return $original;
+        }
+
+        $groupId = 0;
+        $teamName = '';
+        if ($adminId > 0) {
+            try {
+                $admin = Db::name('admin')
+                    ->where('admin_id', $adminId)
+                    ->field('group_id,team_name')
+                    ->find();
+            } catch (\Throwable $e) {
+                return $original;
+            }
+            if (is_array($admin) && !empty($admin)) {
+                $groupId = (int)($admin['group_id'] ?? 0);
+                $teamName = trim((string)($admin['team_name'] ?? ''));
+            }
+        }
+        if (in_array($groupId, [17, 18], true) && $teamName !== '') {
+            return $original;
+        }
+
+        try {
+            $extended = $this->checkUserPermissions()->getEffectiveTeamUsernames($adminId);
+        } catch (\Throwable $e) {
+            return $original;
+        }
+        if (!is_array($extended) || empty($extended)) {
+            return $original;
+        }
+
+        $extended = array_values(array_unique(array_filter(array_map('trim', $extended))));
+        return empty($extended) ? $original : $extended;
     }
 
     /**
@@ -828,7 +897,9 @@ class CheckOrderService
             'team_name' => (string)($operatorInfo['team_name'] ?? ''),
         ];
 
-        if (!$followService->canReadClientFollow($client, $operatorId, $operatorName, $adminContext)) {
+        $canOriginal = $operatorId > 0
+            && $followService->canReadClientFollow($client, $operatorId, $operatorName, $adminContext);
+        if (!$canOriginal && !$this->orderPrUserInEffectiveTeam($operatorId, $prUser)) {
             return ['code' => 1, 'msg' => '无权查看客户跟进', 'data' => []];
         }
 
@@ -839,5 +910,162 @@ class CheckOrderService
                 'leads_id' => $leadsId,
             ],
         ];
+    }
+
+    /**
+     * 全部跟进弹窗的订单绑定只读。订单、客户关联和扩展授权必须同时成立。
+     */
+    public function allowsTeamOrderFollowRead(int $adminId, int $orderId, int $expectedLeadsId): bool
+    {
+        if ($adminId <= 0 || $orderId <= 0 || $expectedLeadsId <= 0) {
+            return false;
+        }
+        try {
+            $teamNames = $this->checkUserPermissions()->getEffectiveTeamUsernames($adminId);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if (!is_array($teamNames) || empty($teamNames)) {
+            return false;
+        }
+
+        $order = Db::table('crm_client_order')
+            ->where('id', $orderId)
+            ->where('check_status', 2)
+            ->field('id,contact,pr_user')
+            ->find();
+        if (empty($order)) {
+            return false;
+        }
+        $prUser = trim((string)($order['pr_user'] ?? ''));
+        if ($prUser === '' || !in_array($prUser, $teamNames, true)) {
+            return false;
+        }
+        $match = OrderService::resolveUniqueLeadsIdByContact($order['contact'] ?? '');
+        return !empty($match['ok']) && (int)($match['leads_id'] ?? 0) === $expectedLeadsId;
+    }
+
+    /**
+     * 仅扩展权限打开全部跟进时，只返回弹窗实际展示的客户字段。
+     *
+     * @param array $client
+     * @return array{id:int,kh_name:string,product_name:string,main_phone:string,aux_phone:string}
+     */
+    public function buildRestrictedFollowDialogClient(array $client): array
+    {
+        $leadsId = (int)($client['id'] ?? 0);
+        $productName = trim((string)($client['product_name'] ?? ''));
+        if ($productName !== '' && preg_match('/^\d+$/', $productName)) {
+            $storedName = Db::table('crm_products')->where('id', (int)$productName)->value('product_name');
+            if (is_string($storedName) && trim($storedName) !== '') {
+                $productName = trim($storedName);
+            }
+        }
+
+        $mainPhone = '';
+        $auxPhone = '';
+        if ($leadsId > 0) {
+            $contacts = Db::table('crm_contacts')
+                ->where('is_delete', 0)
+                ->where('leads_id', $leadsId)
+                ->where('contact_type', 'in', [1, 3])
+                ->order('id', 'asc')
+                ->field('contact_type,contact_value')
+                ->select();
+            foreach ((array)$contacts as $contact) {
+                $type = (int)($contact['contact_type'] ?? 0);
+                $value = trim((string)($contact['contact_value'] ?? ''));
+                if ($type === 1 && $mainPhone === '') {
+                    $mainPhone = $value;
+                } elseif ($type === 3 && $auxPhone === '') {
+                    $auxPhone = $value;
+                }
+            }
+        }
+
+        return [
+            'id' => $leadsId,
+            'kh_name' => trim((string)($client['kh_name'] ?? '')),
+            'product_name' => $productName,
+            'main_phone' => $mainPhone,
+            'aux_phone' => $auxPhone,
+        ];
+    }
+
+    private function checkUserPermissions(): CheckUserPermissionService
+    {
+        if ($this->checkUserPermissionService === null) {
+            $this->checkUserPermissionService = new CheckUserPermissionService();
+        }
+        return $this->checkUserPermissionService;
+    }
+
+    private function orderPrUserInEffectiveTeam(int $operatorId, string $prUser): bool
+    {
+        $prUser = trim($prUser);
+        if ($operatorId <= 0 || $prUser === '') {
+            return false;
+        }
+        try {
+            $teamNames = $this->checkUserPermissions()->getEffectiveTeamUsernames($operatorId);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        return is_array($teamNames) && in_array($prUser, $teamNames, true);
+    }
+
+    /**
+     * 重新按订单主键确认：审核通过，且负责人属于服务端计算出的团队范围。
+     *
+     * @param array $orders
+     * @param array $contactMap
+     * @return array<int, int> order_id => leads_id
+     */
+    private function mapTeamAuthorizedOrderLeads(array $orders, int $operatorId, array $contactMap): array
+    {
+        if ($operatorId <= 0 || empty($orders)) {
+            return [];
+        }
+        try {
+            $teamNames = $this->checkUserPermissions()->getEffectiveTeamUsernames($operatorId);
+        } catch (\Throwable $e) {
+            return [];
+        }
+        if (!is_array($teamNames) || empty($teamNames)) {
+            return [];
+        }
+
+        $orderIds = [];
+        foreach ($orders as $order) {
+            $orderId = (int)($order['id'] ?? 0);
+            if ($orderId > 0) {
+                $orderIds[] = $orderId;
+            }
+        }
+        if (empty($orderIds)) {
+            return [];
+        }
+
+        $rows = Db::table('crm_client_order')
+            ->where('id', 'in', $orderIds)
+            ->where('check_status', 2)
+            ->where('pr_user', 'in', $teamNames)
+            ->field('id,contact,pr_user')
+            ->select();
+
+        $map = [];
+        foreach ((array)$rows as $row) {
+            $orderId = (int)($row['id'] ?? 0);
+            $contact = trim((string)($row['contact'] ?? ''));
+            if ($orderId <= 0 || $contact === '') {
+                continue;
+            }
+            $match = $contactMap[$contact] ?? OrderService::resolveUniqueLeadsIdByContact($contact);
+            $leadsId = (int)($match['leads_id'] ?? 0);
+            if (!empty($match['ok']) && $leadsId > 0) {
+                $map[$orderId] = $leadsId;
+            }
+        }
+        return $map;
     }
 }

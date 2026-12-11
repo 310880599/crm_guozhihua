@@ -14,6 +14,7 @@ use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use think\facade\Cache;
 use app\admin\model\Admin;
 use app\admin\service\CheckOrderService;
+use app\admin\service\CheckUserPermissionService;
 use app\admin\service\ClientConfigService;
 use app\admin\service\ClientDetailService;
 use app\admin\service\ClientFollowService;
@@ -678,7 +679,7 @@ class Client extends Common
     private function getCheckOrderAllowedUsernames(): array
     {
         $svc = new CheckOrderService();
-        return $svc->getAllowedUsernames($this->getCurrentAdminContext());
+        return $svc->getCheckOrderVisibleUsernames($this->getCurrentAdminContext());
     }
 
     /**
@@ -1087,6 +1088,243 @@ class Client extends Common
             $operatorInfo
         );
         return json($result);
+    }
+
+    /**
+     * 检查权限配置页。仅 admin_id=1，不依赖 group_id，也不依赖缺失节点的默认放行。
+     */
+    public function checkPermissionConfig()
+    {
+        $denied = $this->denyCheckPermissionPage();
+        if ($denied !== null) {
+            return $denied;
+        }
+        if (!request()->isGet()) {
+            $this->error('请求方式错误');
+        }
+        try {
+            $token = $this->ensureCheckPermissionCsrfToken(Session::get('aid'));
+        } catch (\Throwable $e) {
+            $this->error('页面初始化失败，请稍后重试');
+        }
+        $this->assign('csrf_token', $token);
+        return $this->fetch();
+    }
+
+    public function getCheckUserPermissionList()
+    {
+        $denied = $this->denyCheckPermissionJson();
+        if ($denied !== null) {
+            return $denied;
+        }
+        if (!request()->isPost()) {
+            return json(['code' => 1, 'msg' => '请求方式错误']);
+        }
+        try {
+            $result = (new CheckUserPermissionService())->listPermissions(
+                (string)Request::param('username', ''),
+                Request::param('is_enabled', ''),
+                (int)Request::param('page', 1),
+                (int)Request::param('limit', 20)
+            );
+        } catch (\Throwable $e) {
+            return json(['code' => 1, 'msg' => '操作失败，请稍后重试']);
+        }
+        return json($result);
+    }
+
+    public function getCheckPermissionCandidates()
+    {
+        $denied = $this->denyCheckPermissionJson();
+        if ($denied !== null) {
+            return $denied;
+        }
+        if (!request()->isPost()) {
+            return json(['code' => 1, 'msg' => '请求方式错误']);
+        }
+        try {
+            $result = (new CheckUserPermissionService())->listCandidates((string)Request::param('username', ''));
+        } catch (\Throwable $e) {
+            return json(['code' => 1, 'msg' => '操作失败，请稍后重试']);
+        }
+        return json($result);
+    }
+
+    public function addCheckUserPermission()
+    {
+        $denied = $this->denyCheckPermissionJson();
+        if ($denied !== null) {
+            return $denied;
+        }
+        if (!request()->isPost()) {
+            return json(['code' => 1, 'msg' => '请求方式错误']);
+        }
+        $csrf = $this->validateCheckPermissionCsrf(Request::post('csrf_token'), Session::get('aid'));
+        if ($csrf['ok'] !== true) {
+            return json(['code' => 1, 'msg' => $csrf['msg']]);
+        }
+
+        $postedKey = Request::post('permission_key', null);
+        if ($postedKey !== null && $postedKey !== '' && !is_string($postedKey)) {
+            return json(['code' => 1, 'msg' => '权限类型不正确']);
+        }
+        if (is_string($postedKey) && $postedKey !== '' && $postedKey !== CheckUserPermissionService::PERMISSION_KEY) {
+            return json(['code' => 1, 'msg' => '权限类型不正确']);
+        }
+
+        $targetAdminId = CheckUserPermissionService::normalizePositiveAdminId(Request::post('admin_id'));
+        $operatorId = CheckUserPermissionService::normalizePositiveAdminId(Session::get('aid'));
+        try {
+            $result = (new CheckUserPermissionService())->addPermission($targetAdminId, $operatorId);
+        } catch (\Throwable $e) {
+            return json(['code' => 1, 'msg' => '操作失败，请稍后重试']);
+        }
+        return json($result);
+    }
+
+    public function updateCheckUserPermissionStatus()
+    {
+        $denied = $this->denyCheckPermissionJson();
+        if ($denied !== null) {
+            return $denied;
+        }
+        if (!request()->isPost()) {
+            return json(['code' => 1, 'msg' => '请求方式错误']);
+        }
+        $csrf = $this->validateCheckPermissionCsrf(Request::post('csrf_token'), Session::get('aid'));
+        if ($csrf['ok'] !== true) {
+            return json(['code' => 1, 'msg' => $csrf['msg']]);
+        }
+
+        $postedKey = Request::post('permission_key', null);
+        if ($postedKey !== null && $postedKey !== '' && (!is_string($postedKey) || $postedKey !== CheckUserPermissionService::PERMISSION_KEY)) {
+            return json(['code' => 1, 'msg' => '权限类型不正确']);
+        }
+        $isEnabled = CheckUserPermissionService::normalizeEnabledFlag(Request::post('is_enabled'));
+        if ($isEnabled === null) {
+            return json(['code' => 1, 'msg' => '状态值无效']);
+        }
+        $id = CheckUserPermissionService::normalizePositiveAdminId(Request::post('id'));
+        $operatorId = CheckUserPermissionService::normalizePositiveAdminId(Session::get('aid'));
+        try {
+            $result = (new CheckUserPermissionService())->updateStatus($id, $isEnabled, $operatorId);
+        } catch (\Throwable $e) {
+            return json(['code' => 1, 'msg' => '操作失败，请稍后重试']);
+        }
+        return json($result);
+    }
+
+    /**
+     * 未传 order_id 时不增加权限。传入后必须通过订单范围和客户关联校验。
+     */
+    private function canReadFollowByCheckOrderExtension(array $client, int $orderId): bool
+    {
+        if ($orderId <= 0) {
+            return false;
+        }
+        $adminId = CheckUserPermissionService::normalizePositiveAdminId(Session::get('aid'));
+        $leadsId = (int)($client['id'] ?? 0);
+        if ($adminId <= 0 || $leadsId <= 0) {
+            return false;
+        }
+        try {
+            return (new CheckOrderService())->allowsTeamOrderFollowRead($adminId, $orderId, $leadsId);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    private function jsonRestrictedCheckOrderFollowDetail(array $client)
+    {
+        try {
+            $payload = (new CheckOrderService())->buildRestrictedFollowDialogClient($client);
+        } catch (\Throwable $e) {
+            return json(['code' => 1, 'msg' => '获取客户信息失败']);
+        }
+        return json([
+            'code' => 0,
+            'data' => [
+                'client' => $payload,
+                'comments' => [],
+            ],
+            'msg' => '获取成功',
+        ]);
+    }
+
+    /**
+     * @return mixed|null
+     */
+    private function denyCheckPermissionPage()
+    {
+        if (!CheckUserPermissionService::isStrictSuperAdminId(Session::get('aid'))) {
+            $this->error('仅超级管理员可操作检查权限配置');
+        }
+        return null;
+    }
+
+    /**
+     * @return \think\response\Json|null
+     */
+    private function denyCheckPermissionJson()
+    {
+        if (!CheckUserPermissionService::isStrictSuperAdminId(Session::get('aid'))) {
+            return json(['code' => 1, 'msg' => '仅超级管理员可操作检查权限配置']);
+        }
+        return null;
+    }
+
+    /**
+     * @param mixed $aid
+     */
+    private function ensureCheckPermissionCsrfToken($aid): string
+    {
+        if (!CheckUserPermissionService::isStrictSuperAdminId($aid)) {
+            throw new \RuntimeException('登录状态无效');
+        }
+        $record = Session::get('check_user_permission_csrf');
+        if (is_array($record)
+            && CheckUserPermissionService::isStrictSuperAdminId($record['aid'] ?? null)
+            && CheckUserPermissionService::isValidCsrfToken($record['token'] ?? null)
+        ) {
+            return (string)$record['token'];
+        }
+        try {
+            $token = bin2hex(random_bytes(32));
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('无法生成安全校验信息');
+        }
+        if (!CheckUserPermissionService::isValidCsrfToken($token)) {
+            throw new \RuntimeException('无法生成安全校验信息');
+        }
+        Session::set('check_user_permission_csrf', [
+            'aid' => 1,
+            'token' => $token,
+        ]);
+        return $token;
+    }
+
+    /**
+     * @param mixed $raw
+     * @param mixed $aid
+     * @return array{ok:bool,msg:string}
+     */
+    private function validateCheckPermissionCsrf($raw, $aid): array
+    {
+        if (!CheckUserPermissionService::isStrictSuperAdminId($aid)) {
+            return ['ok' => false, 'msg' => '仅超级管理员可操作检查权限配置'];
+        }
+        if (!is_string($raw) || !CheckUserPermissionService::isValidCsrfToken($raw)) {
+            return ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        }
+        $record = Session::get('check_user_permission_csrf');
+        if (!is_array($record)
+            || !CheckUserPermissionService::isStrictSuperAdminId($record['aid'] ?? null)
+            || !CheckUserPermissionService::isValidCsrfToken($record['token'] ?? null)
+            || !CheckUserPermissionService::csrfTokensMatch($record['token'], $raw)
+        ) {
+            return ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        }
+        return ['ok' => true, 'msg' => ''];
     }
 
 
@@ -5829,8 +6067,12 @@ class Client extends Common
             return json(['code' => 1, 'msg' => '客户不存在']);
         }
 
+        $followOrderId = (int)Request::param('order_id', 0);
         if (!$this->canViewClientDetail($client)) {
-            return json(['code' => 1, 'msg' => '您没有权限查看该客户跟进']);
+            if (!$this->canReadFollowByCheckOrderExtension($client, $followOrderId)) {
+                return json(['code' => 1, 'msg' => '您没有权限查看该客户跟进']);
+            }
+            return $this->jsonRestrictedCheckOrderFollowDetail($client);
         }
 
         $operatorInfo = [
@@ -6114,8 +6356,11 @@ class Client extends Common
             return json(['code' => 1, 'msg' => '客户不存在', 'count' => 0, 'data' => []]);
         }
 
+        $followOrderId = (int)Request::param('order_id', 0);
         if (!$this->canViewClientDetail($client)) {
-            return json(['code' => 1, 'msg' => '您没有权限查看该客户跟进', 'count' => 0, 'data' => []]);
+            if (!$this->canReadFollowByCheckOrderExtension($client, $followOrderId)) {
+                return json(['code' => 1, 'msg' => '您没有权限查看该客户跟进', 'count' => 0, 'data' => []]);
+            }
         }
 
         // 构建查询条件

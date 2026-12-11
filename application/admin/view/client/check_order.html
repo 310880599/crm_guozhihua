@@ -709,7 +709,7 @@
 
     {include file="common/foot"/}
     <script src="/static/admin/js/sortable.min.js"></script>
-    <script src="/static/admin/js/client_follow_dialogs.js"></script>
+    <script src="/static/admin/js/client_follow_dialogs.js?v=20261211-1"></script>
     <script>
         layui.use(['table', 'form', 'upload', 'util', 'laydate', 'element', 'layer'], function () {
             const { table, form, laydate, upload, util, element } = layui;
@@ -787,7 +787,7 @@
                                 return;
                             }
                             if (window.ClientFollowUI) {
-                                ClientFollowUI.openAllFollowDialog(leadsId);
+                                ClientFollowUI.openAllFollowDialog(leadsId, { order_id: orderId });
                             }
                         },
                         error: function () {

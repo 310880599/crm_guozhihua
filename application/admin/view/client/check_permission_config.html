@@ -1,0 +1,384 @@
+{include file="common/head"/}
+<style>
+    body { background: #f5f7fa !important; }
+    .perm-page { padding: 16px 18px 24px; }
+    .perm-help {
+        margin: 0 0 12px;
+        color: #666;
+        line-height: 1.7;
+        font-size: 13px;
+    }
+    .perm-toolbar { margin-bottom: 12px; }
+    .perm-toolbar .layui-inline { margin-right: 8px; margin-bottom: 8px; }
+    .perm-anomaly { color: #FF5722; }
+    .perm-effective { color: #009688; }
+    #add-perm-dialog { display: none; }
+    #add-perm-dialog .layui-form-label { width: 110px; }
+    #add-perm-dialog .layui-input-block { margin-left: 140px; }
+</style>
+
+<div class="admin-main layui-anim layui-anim-upbit perm-page">
+    <fieldset class="layui-elem-field layui-field-title">
+        <legend>检查权限配置</legend>
+    </fieldset>
+    <p class="perm-help">员工级检查订单权限扩展。开启后可以查看本人当前所属团队的审核通过订单，关闭后恢复原有权限。</p>
+
+    <form class="layui-form perm-toolbar" lay-filter="perm-search-form" onsubmit="return false;">
+        <div class="layui-inline">
+            <input type="text" id="perm-username" placeholder="员工姓名" autocomplete="off" class="layui-input">
+        </div>
+        <div class="layui-inline">
+            <select id="perm-status">
+                <option value="">全部</option>
+                <option value="1">开启</option>
+                <option value="0">关闭</option>
+            </select>
+        </div>
+        <div class="layui-inline">
+            <button type="button" class="layui-btn" id="perm-search-btn">查询</button>
+            <button type="button" class="layui-btn layui-btn-primary" id="perm-reset-btn">重置</button>
+        </div>
+    </form>
+
+    <table class="layui-table" id="check-perm-table" lay-filter="check-perm-table"></table>
+</div>
+
+<div id="add-perm-dialog">
+    <form class="layui-form" lay-filter="add-perm-form" style="padding: 16px 20px 0 0;" onsubmit="return false;">
+        <div class="layui-form-item">
+            <label class="layui-form-label">员工</label>
+            <div class="layui-input-block">
+                <select id="perm-candidate" lay-search lay-filter="perm-candidate">
+                    <option value="">请选择员工</option>
+                </select>
+            </div>
+        </div>
+        <div class="layui-form-item">
+            <label class="layui-form-label">当前角色</label>
+            <div class="layui-input-block">
+                <input type="text" id="perm-candidate-role" readonly class="layui-input" value="">
+            </div>
+        </div>
+        <div class="layui-form-item">
+            <label class="layui-form-label">当前团队</label>
+            <div class="layui-input-block">
+                <input type="text" id="perm-candidate-team" readonly class="layui-input" value="">
+            </div>
+        </div>
+        <div class="layui-form-item">
+            <label class="layui-form-label">权限类型</label>
+            <div class="layui-input-block">
+                <input type="text" readonly class="layui-input" value="检查本团队订单">
+            </div>
+        </div>
+        <div class="layui-form-item">
+            <label class="layui-form-label">默认状态</label>
+            <div class="layui-input-block">
+                <input type="text" readonly class="layui-input" value="关闭">
+            </div>
+        </div>
+        <div class="layui-form-item">
+            <div class="layui-input-block">
+                <button type="button" class="layui-btn" id="perm-add-save">保存</button>
+                <button type="button" class="layui-btn layui-btn-primary" id="perm-add-cancel">取消</button>
+            </div>
+        </div>
+    </form>
+</div>
+
+<script type="text/html" id="permTopBtn">
+    <a href="javascript:;" class="layui-btn layui-btn-sm" id="perm-add-btn">新增授权员工</a>
+</script>
+<script type="text/html" id="permSwitchTpl">
+    <input type="checkbox" data-id="{{ d.id }}" lay-skin="switch" lay-text="开启|关闭" lay-filter="checkPermSwitch" {{ d.is_enabled == 1 ? 'checked' : '' }}>
+</script>
+<script type="text/html" id="permAnomalyTpl">
+    {{# if(d.anomaly){ }}
+    <span class="perm-anomaly">{{ d.anomaly }}</span>
+    {{# } }}
+</script>
+<script type="text/html" id="permActualTpl">
+    {{# if(d.effective == 1){ }}
+    <span class="perm-effective">{{ d.actual_scope }}</span>
+    {{# } else { }}
+    <span>{{ d.actual_scope }}</span>
+    {{# } }}
+</script>
+
+{include file="common/foot"/}
+<script>
+    layui.use(['table', 'form', 'layer'], function () {
+        var table = layui.table;
+        var form = layui.form;
+        var layer = layui.layer;
+        var $ = layui.$;
+        var CSRF = '{$csrf_token}';
+        var switching = {};
+        var addSaving = false;
+        var addIndex = null;
+        var candidateMap = {};
+
+        function escapeHtml(text) {
+            return String(text == null ? '' : text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function searchWhere() {
+            return {
+                username: $.trim($('#perm-username').val()),
+                is_enabled: $('#perm-status').val()
+            };
+        }
+
+        var tableIns = table.render({
+            elem: '#check-perm-table',
+            id: 'checkPermTable',
+            url: '{:url("Client/getCheckUserPermissionList")}',
+            method: 'post',
+            page: true,
+            limit: 20,
+            limits: [10, 20, 50, 100],
+            toolbar: '#permTopBtn',
+            defaultToolbar: [],
+            where: searchWhere(),
+            cols: [[
+                {type: 'numbers', title: '序号', width: 70},
+                {field: 'username', title: '员工姓名', width: 120},
+                {field: 'admin_id', title: '员工ID', width: 90},
+                {field: 'group_name', title: '角色名称', width: 140},
+                {field: 'team_name', title: '当前所属团队', width: 140},
+                {field: 'permission_name', title: '权限类型', width: 140},
+                {field: 'is_enabled', title: '权限开关', width: 110, templet: '#permSwitchTpl'},
+                {field: 'original_scope', title: '原有订单查看范围', minWidth: 180},
+                {field: 'actual_scope', title: '当前实际订单查看范围', minWidth: 180, templet: '#permActualTpl'},
+                {field: 'anomaly', title: '状态说明', minWidth: 180, templet: '#permAnomalyTpl'},
+                {field: 'created_at', title: '创建时间', width: 170},
+                {field: 'updated_at', title: '最后修改时间', width: 170},
+                {field: 'updated_by_name', title: '最后操作人', width: 120}
+            ]],
+            done: function () {
+                form.render('checkbox');
+            }
+        });
+
+        function reloadTable(resetPage) {
+            var opts = {where: searchWhere()};
+            if (resetPage) {
+                opts.page = {curr: 1};
+            }
+            tableIns.reload(opts);
+        }
+
+        $('#perm-search-btn').on('click', function () {
+            reloadTable(true);
+        });
+        $('#perm-reset-btn').on('click', function () {
+            $('#perm-username').val('');
+            $('#perm-status').val('');
+            form.render('select');
+            reloadTable(true);
+        });
+        $('#perm-username').on('keydown', function (e) {
+            if (e.keyCode === 13) {
+                reloadTable(true);
+            }
+        });
+
+        function setSwitch(id, checked, disabled) {
+            var $input = $('input[lay-filter="checkPermSwitch"][data-id="' + id + '"]');
+            if (!$input.length) {
+                return;
+            }
+            $input.prop('checked', !!checked);
+            $input.prop('disabled', !!disabled);
+            form.render('checkbox');
+        }
+
+        form.on('switch(checkPermSwitch)', function (obj) {
+            var id = $(obj.elem).attr('data-id');
+            var wantOn = obj.elem.checked === true;
+            if (!id || switching[id]) {
+                return;
+            }
+            switching[id] = true;
+            setSwitch(id, wantOn, true);
+            var restored = false;
+            function restore() {
+                if (restored) {
+                    return;
+                }
+                restored = true;
+                switching[id] = false;
+                setSwitch(id, !wantOn, false);
+            }
+            var text = wantOn
+                ? '确定为该员工开启本团队订单查看权限吗？开启后，该员工可以查看当前所属团队的审核通过订单。'
+                : '确定关闭该员工的本团队订单扩展权限吗？关闭后，该员工将恢复原有检查订单权限。';
+            layer.confirm(text, {
+                title: '提示',
+                btn: ['确定', '取消'],
+                cancel: function (index) {
+                    restore();
+                    layer.close(index);
+                }
+            }, function (index) {
+                layer.close(index);
+                $.ajax({
+                    url: '{:url("Client/updateCheckUserPermissionStatus")}',
+                    type: 'POST',
+                    dataType: 'json',
+                    data: {
+                        id: id,
+                        is_enabled: wantOn ? 1 : 0,
+                        csrf_token: CSRF
+                    },
+                    success: function (res) {
+                        switching[id] = false;
+                        if (res && res.code === 0) {
+                            layer.msg(res.msg || '保存成功', {icon: 1});
+                            reloadTable(false);
+                            return;
+                        }
+                        restore();
+                        layer.msg((res && res.msg) ? res.msg : '保存失败', {icon: 2});
+                    },
+                    error: function () {
+                        restore();
+                        layer.msg('网络异常，请稍后重试', {icon: 2});
+                    }
+                });
+            }, function (index) {
+                restore();
+                layer.close(index);
+            });
+        });
+
+        function resetAddForm() {
+            candidateMap = {};
+            $('#perm-candidate').html('<option value="">请选择员工</option>');
+            $('#perm-candidate-role').val('');
+            $('#perm-candidate-team').val('');
+            form.render('select');
+        }
+
+        function setAddSaving(saving) {
+            addSaving = saving;
+            var $btn = $('#perm-add-save');
+            $btn.prop('disabled', saving);
+            if (saving) {
+                $btn.addClass('layui-btn-disabled');
+            } else {
+                $btn.removeClass('layui-btn-disabled');
+            }
+        }
+
+        function closeAddDialog() {
+            if (addIndex !== null) {
+                layer.close(addIndex);
+                addIndex = null;
+            }
+            setAddSaving(false);
+        }
+
+        $(document).on('click', '#perm-add-btn', function () {
+            if (addIndex !== null) {
+                return;
+            }
+            resetAddForm();
+            var loading = layer.load(1, {shade: 0.05});
+            $.ajax({
+                url: '{:url("Client/getCheckPermissionCandidates")}',
+                type: 'POST',
+                dataType: 'json',
+                data: {},
+                success: function (res) {
+                    layer.close(loading);
+                    if (!res || res.code !== 0) {
+                        layer.msg((res && res.msg) ? res.msg : '获取员工失败', {icon: 2});
+                        return;
+                    }
+                    var html = '<option value="">请选择员工</option>';
+                    candidateMap = {};
+                    $.each(res.data || [], function (_, item) {
+                        var adminId = parseInt(item.admin_id, 10) || 0;
+                        if (adminId <= 0) {
+                            return;
+                        }
+                        candidateMap[adminId] = item;
+                        html += '<option value="' + adminId + '">' + escapeHtml(item.username || '') + '</option>';
+                    });
+                    $('#perm-candidate').html(html);
+                    addIndex = layer.open({
+                        type: 1,
+                        title: '新增授权员工',
+                        area: ['520px', '420px'],
+                        content: $('#add-perm-dialog'),
+                        end: function () {
+                            $('#add-perm-dialog').hide().appendTo('body');
+                            addIndex = null;
+                            setAddSaving(false);
+                        },
+                        success: function () {
+                            $('#add-perm-dialog').show();
+                            form.render('select');
+                        }
+                    });
+                },
+                error: function () {
+                    layer.close(loading);
+                    layer.msg('网络异常，请稍后重试', {icon: 2});
+                }
+            });
+        });
+
+        form.on('select(perm-candidate)', function (data) {
+            var item = candidateMap[parseInt(data.value, 10)] || null;
+            $('#perm-candidate-role').val(item ? (item.group_name || '') : '');
+            $('#perm-candidate-team').val(item ? (item.team_name || '') : '');
+        });
+
+        $('#perm-add-cancel').on('click', function () {
+            closeAddDialog();
+        });
+
+        $('#perm-add-save').on('click', function () {
+            if (addSaving) {
+                return;
+            }
+            var adminId = parseInt($('#perm-candidate').val(), 10) || 0;
+            if (adminId <= 0) {
+                layer.msg('请选择员工', {icon: 0});
+                return;
+            }
+            setAddSaving(true);
+            $.ajax({
+                url: '{:url("Client/addCheckUserPermission")}',
+                type: 'POST',
+                dataType: 'json',
+                data: {
+                    admin_id: adminId,
+                    permission_key: 'check_order_team',
+                    csrf_token: CSRF
+                },
+                success: function (res) {
+                    setAddSaving(false);
+                    if (res && res.code === 0) {
+                        layer.msg(res.msg || '新增成功，权限默认关闭', {icon: 1});
+                        closeAddDialog();
+                        reloadTable(true);
+                        return;
+                    }
+                    layer.msg((res && res.msg) ? res.msg : '保存失败', {icon: 2});
+                },
+                error: function () {
+                    setAddSaving(false);
+                    layer.msg('网络异常，请稍后重试', {icon: 2});
+                }
+            });
+        });
+    });
+</script>

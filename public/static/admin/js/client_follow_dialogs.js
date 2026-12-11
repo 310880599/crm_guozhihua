@@ -30,6 +30,7 @@
         allFollowIndex: null,
         afTableIns: null,
         currentLeadsId: null,
+        currentOrderId: null,
         followSubmitting: false,
         followSubmitDefaultText: '保存跟进',
         nextUpLaydateInited: false,
@@ -394,14 +395,30 @@
         return { startDate: startDate, endDate: endDate };
     }
 
+    function normalizeFollowOrderId(orderContext) {
+        if (!orderContext || typeof orderContext !== 'object') {
+            return 0;
+        }
+        return parseInt(orderContext.order_id, 10) || 0;
+    }
+
+    function withFollowOrderContext(where, orderId) {
+        var data = where || {};
+        var oid = parseInt(orderId, 10) || 0;
+        if (oid > 0) {
+            data.order_id = oid;
+        }
+        return data;
+    }
+
     function getAfTableReloadWhere() {
         var dr = parseAfDateRange();
-        return {
+        return withFollowOrderContext({
             leads_id: state.currentLeadsId,
             keyword: $.trim($('#af-keyword').val()),
             start_date: dr.startDate,
             end_date: dr.endDate
-        };
+        }, state.currentOrderId);
     }
 
     function ensureEditStyles() {
@@ -732,12 +749,12 @@
                 limit: 10,
                 limits: [5, 10, 20, 50, 100, 200, 500],
                 cols: [allFollowCols],
-                where: {
+                where: withFollowOrderContext({
                     leads_id: leadsId,
                     keyword: '',
                     start_date: '',
                     end_date: ''
-                },
+                }, state.currentOrderId),
                 done: function () {
                     scheduleSyncAllFollowTableRowHeights();
                     bindAllFollowTableScrollSync();
@@ -1133,19 +1150,19 @@
         });
     }
 
-    function openAllFollowDialog(leadsId) {
+    function openAllFollowDialog(leadsId, orderContext) {
         var layer = getLayer();
         if (!layer) {
             return;
         }
 
-        state.currentLeadsId = leadsId;
+        var orderId = normalizeFollowOrderId(orderContext);
         var loading = layer.load(1, { shade: 0 });
 
         $.ajax({
             url: state.urls.detail,
             method: 'GET',
-            data: { id: leadsId },
+            data: withFollowOrderContext({ id: leadsId }, orderId),
             success: function (res) {
                 layer.close(loading);
                 if (res.code !== 0 || !res.data || !res.data.client) {
@@ -1163,6 +1180,8 @@
                     layer.close(state.allFollowIndex);
                     state.allFollowIndex = null;
                 }
+                state.currentLeadsId = leadsId;
+                state.currentOrderId = orderId > 0 ? orderId : null;
 
                 state.allFollowIndex = layer.open({
                     type: 1,
@@ -1227,6 +1246,7 @@
 
                         state.allFollowIndex = null;
                         state.currentLeadsId = null;
+                        state.currentOrderId = null;
                     }
                 });
             },
