@@ -696,8 +696,9 @@ class CheckOrderService
      */
     public function getAllowedUsernames(array $adminContext = []): array
     {
+        // 1 admin、395李营、391范文清、405李鹏、407乔亚锋；不含叶诗龙(392)
         return $this->resolveAllowedUsernamesBySpecialAdminIds(
-            [1, 395, 350, 375, 387, 391, 405, 407],
+            [1, 395, 391, 405, 407],
             $adminContext
         );
     }

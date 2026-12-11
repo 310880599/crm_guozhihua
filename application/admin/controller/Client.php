@@ -613,8 +613,8 @@ class Client extends Common
     {
         $adminId = (int) Session::get('aid');
         $groupId = (int) Session::get('group_id');
-        // 395李营 350李燕慧 375拜云梦 387张二凤 391范文清 405李鹏 392叶诗龙 407乔亚锋
-        $specialAdminIds = [395, 350, 375, 387, 391, 405, 392, 407];
+        // 395李营 391范文清 405李鹏 392叶诗龙 407乔亚锋
+        $specialAdminIds = [395, 391, 405, 392, 407];
 
         return (
             $adminId === 1
@@ -667,8 +667,8 @@ class Client extends Common
      */
     private function getCheckClientAllowedUsernames(): array
     {
-        // 与历史一致，并新增 407；392 仍靠 canViewAllCheckClients / is_super_admin 全员查看
-        return $this->resolveAllowedUsernamesBySpecialAdminIds([1, 395, 350, 375, 387, 391, 405, 407]);
+        // 392 仍靠 canViewAllCheckClients / is_super_admin 全员查看，不写入本名单
+        return $this->resolveAllowedUsernamesBySpecialAdminIds([1, 395, 391, 405, 407]);
     }
 
     /**

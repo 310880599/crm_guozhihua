@@ -2028,8 +2028,8 @@ class ClientFollowService
     {
         $adminId = (int)($adminContext['admin_id'] ?? 0);
         $groupId = (int)($adminContext['group_id'] ?? 0);
-        // 395李营 350李燕慧 375拜云梦 387张二凤 391范文清 405李鹏 392叶诗龙 407乔亚锋
-        $specialAdminIds = [395, 350, 375, 387, 391, 405, 392, 407];
+        // 395李营 391范文清 405李鹏 392叶诗龙 407乔亚锋
+        $specialAdminIds = [395, 391, 405, 392, 407];
 
         return (
             $adminId === 1
@@ -2068,7 +2068,7 @@ class ClientFollowService
             }
         }
 
-        $specialAdminIds = [1, 395, 350, 375, 387, 391, 405, 407];
+        $specialAdminIds = [1, 395, 391, 405, 407];
         $allVisibleGroupIds = [10, 11, 14, 17, 18, 19, 21, 22];
         $teamVisibleGroupIds = [17, 18];
         $selfVisibleGroupIds = [10, 11, 14, 19, 21, 22];
