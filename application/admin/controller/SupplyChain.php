@@ -472,6 +472,166 @@ class SupplyChain extends Common
         }
     }
 
+    /**
+     * 导出全部供应商及对应产品明细联合 Excel（单工作表 12 列）。
+     *
+     * 独立于 exportSupplierRank / exportProductRank；不循环下钻；
+     * 权限（P2）复用 canExportSupplierRank()；临时文件前缀 scspd_。
+     */
+    public function exportSupplierProductDetailRank()
+    {
+        $startedAt = microtime(true);
+        $tmpFile = null;
+
+        try {
+            if (!$this->canExportSupplierRank()) {
+                return json([
+                    'code' => 403,
+                    'msg' => '您没有供应链分析导出权限。',
+                ]);
+            }
+
+            if (
+                !class_exists('\PhpOffice\PhpSpreadsheet\Spreadsheet')
+                || !class_exists('\PhpOffice\PhpSpreadsheet\Writer\Xlsx')
+            ) {
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：系统缺少 PhpSpreadsheet 依赖，请先安装后再导出',
+                ]);
+            }
+
+            $params = $this->collectCommonParams();
+            // 仅本接口扩展读取中间已生效排序；不改 collectCommonParams 以免影响其它接口
+            $params['mid_sort_field'] = (string)Request::param('mid_sort_field', 'profit');
+            $params['mid_sort_order'] = (string)Request::param('mid_sort_order', 'desc');
+            $params['page'] = 1;
+            $params['limit'] = 0;
+
+            $statStartedAt = microtime(true);
+            $service = new SupplyChainService();
+            $result = $service->getSupplierProductDetailRank($params);
+            $statElapsedMs = (int)round((microtime(true) - $statStartedAt) * 1000);
+
+            $suppliers = isset($result['suppliers']) && is_array($result['suppliers'])
+                ? array_values($result['suppliers'])
+                : [];
+            $totalSuppliers = isset($result['total_suppliers'])
+                ? (int)$result['total_suppliers']
+                : count($suppliers);
+            $totalDetails = isset($result['total_details']) ? (int)$result['total_details'] : 0;
+            $emptyProductRows = isset($result['empty_product_supplier_rows'])
+                ? (int)$result['empty_product_supplier_rows']
+                : 0;
+            $allocatedRows = isset($result['allocated_rows']) ? (int)$result['allocated_rows'] : 0;
+
+            if ($totalSuppliers <= 0 || empty($suppliers) || $totalDetails <= 0) {
+                return json([
+                    'code' => 404,
+                    'msg' => '当前筛选条件下暂无可导出的数据。',
+                ]);
+            }
+
+            // 生产运行时完整性校验：基于本次唯一一批聚合结果，禁止再调 getSupplierRank / 逐家下钻
+            $integrityError = $this->validateSupplierProductDetailIntegrity(
+                $suppliers,
+                $totalSuppliers,
+                $totalDetails,
+                $emptyProductRows
+            );
+            if ($integrityError !== '') {
+                \think\facade\Log::error(
+                    '[SupplyChain] exportSupplierProductDetailRank integrity failed: ' . $integrityError
+                );
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：供应商与产品对应关系校验未通过，请稍后重试。',
+                ]);
+            }
+
+            $expectedDataRows = $totalDetails + $emptyProductRows;
+            if (($expectedDataRows + 1) > self::SUPPLIER_RANK_XLSX_MAX_ROWS) {
+                \think\facade\Log::error(
+                    '[SupplyChain] exportSupplierProductDetailRank row limit exceeded: rows=' . $expectedDataRows
+                );
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：数据行数超出 Excel 可支持范围，请缩小筛选条件后重试。',
+                ]);
+            }
+
+            $buildStartedAt = microtime(true);
+            $spreadsheet = $this->buildSupplierProductDetailSpreadsheet($suppliers);
+            $tmpFile = $this->createSecureTempFilePath('scspd_');
+            if ($tmpFile === '') {
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet);
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：无法创建临时文件。',
+                ]);
+            }
+
+            $this->registerSupplierRankTempFileCleanup($tmpFile);
+
+            $writer = null;
+            try {
+                $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
+                $writer->save($tmpFile);
+            } finally {
+                $spreadsheet->disconnectWorksheets();
+                unset($spreadsheet, $writer);
+            }
+
+            $buildElapsedMs = (int)round((microtime(true) - $buildStartedAt) * 1000);
+            clearstatcache(true, $tmpFile);
+            $fileSize = (is_file($tmpFile) && is_readable($tmpFile)) ? (int)@filesize($tmpFile) : 0;
+            if ($fileSize <= 0) {
+                return json([
+                    'code' => 500,
+                    'msg' => '导出失败：生成文件为空。',
+                ]);
+            }
+
+            $peakMemory = function_exists('memory_get_peak_usage') ? memory_get_peak_usage(true) : 0;
+            $totalElapsedMs = (int)round((microtime(true) - $startedAt) * 1000);
+            \think\facade\Log::info(sprintf(
+                '[SupplyChain] exportSupplierProductDetailRank ok supplier_count=%d detail_count=%d allocated_rows=%d empty_product_supplier_rows=%d stat_ms=%d build_ms=%d total_ms=%d size=%d peak_mem=%d',
+                $totalSuppliers,
+                $totalDetails,
+                $allocatedRows,
+                $emptyProductRows,
+                $statElapsedMs,
+                $buildElapsedMs,
+                $totalElapsedMs,
+                $fileSize,
+                $peakMemory
+            ));
+
+            $this->outputRankXlsxFile(
+                $tmpFile,
+                '供应商及产品明细排行',
+                'supplier_product_detail_rank'
+            );
+            return null;
+        } catch (\Throwable $e) {
+            \think\facade\Log::error(
+                '[SupplyChain] exportSupplierProductDetailRank failed: ' . $e->getMessage()
+            );
+            if (headers_sent()) {
+                exit;
+            }
+            return json([
+                'code' => 500,
+                'msg' => '导出失败，请稍后重试。',
+            ]);
+        } finally {
+            if (is_string($tmpFile) && $tmpFile !== '' && is_file($tmpFile)) {
+                @unlink($tmpFile);
+            }
+        }
+    }
+
     // =========================================================
     // 内部工具方法
     // =========================================================
@@ -753,6 +913,322 @@ class SupplyChain extends Common
         $sheet->getColumnDimension('D')->setWidth(14);
         $sheet->getColumnDimension('E')->setWidth(16);
         $sheet->getColumnDimension('F')->setWidth(16);
+
+        return $spreadsheet;
+    }
+
+    /**
+     * 联合导出运行时完整性校验（基于本次聚合结果，不触发额外全量统计）。
+     *
+     * @return string 空字符串表示通过，否则为失败原因
+     */
+    private function validateSupplierProductDetailIntegrity(
+        array $suppliers,
+        int $totalSuppliers,
+        int $totalDetails,
+        int $emptyProductRows
+    ): string {
+        if (count($suppliers) !== $totalSuppliers) {
+            return sprintf('total_suppliers mismatch: count=%d declared=%d', count($suppliers), $totalSuppliers);
+        }
+
+        $seen = [];
+        $detailCount = 0;
+        $emptyCount = 0;
+
+        foreach ($suppliers as $supplier) {
+            if (!is_array($supplier)) {
+                return 'supplier item is not array';
+            }
+            $sid = trim((string)($supplier['supplier_id'] ?? ''));
+            // 允许空 supplier_id（未分类）；重复键不允许
+            if (array_key_exists($sid, $seen)) {
+                return 'duplicate supplier_id grouping key';
+            }
+            $seen[$sid] = true;
+
+            $products = isset($supplier['products']) && is_array($supplier['products'])
+                ? $supplier['products']
+                : null;
+            if ($products === null) {
+                return 'missing products array';
+            }
+            if (count($products) === 0) {
+                $emptyCount++;
+                continue;
+            }
+            foreach ($products as $product) {
+                if (!is_array($product)) {
+                    return 'product item is not array';
+                }
+                $detailCount++;
+            }
+        }
+
+        if ($emptyCount !== $emptyProductRows) {
+            return sprintf(
+                'empty_product_supplier_rows mismatch: counted=%d declared=%d',
+                $emptyCount,
+                $emptyProductRows
+            );
+        }
+
+        $expected = $detailCount + $emptyCount;
+        if ($expected !== ($totalDetails + $emptyProductRows)) {
+            return sprintf(
+                'detail row count mismatch: counted=%d declared_details=%d empty=%d',
+                $detailCount,
+                $totalDetails,
+                $emptyProductRows
+            );
+        }
+
+        if ($detailCount !== $totalDetails) {
+            return sprintf('total_details mismatch: counted=%d declared=%d', $detailCount, $totalDetails);
+        }
+
+        return '';
+    }
+
+    /**
+     * 构建供应商及产品联合明细 Spreadsheet（单工作表 12 列，方案 A）。
+     *
+     * @param array $suppliers Service 返回的嵌套供应商列表（已排序，含 products）
+     * @return \PhpOffice\PhpSpreadsheet\Spreadsheet
+     */
+    private function buildSupplierProductDetailSpreadsheet(array $suppliers)
+    {
+        $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+        $sheet = $spreadsheet->getActiveSheet();
+        $sheet->setTitle('供应商及产品明细');
+
+        $headers = [
+            '供应商排名',
+            '供应商名称',
+            '产品数',
+            '供应商销量',
+            '供应商销售额',
+            '供应商利润',
+            '产品排名',
+            '产品名称',
+            '产品销量',
+            '产品销售额',
+            '产品采购成本',
+            '产品利润',
+        ];
+        foreach ($headers as $colIndex => $title) {
+            $sheet->setCellValueByColumnAndRow($colIndex + 1, 1, $title);
+        }
+
+        $headerLeft = $sheet->getStyle('A1:F1');
+        $headerLeft->getFont()->setBold(true);
+        $headerLeft->getFill()
+            ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
+            ->getStartColor()->setRGB('DDEBF7');
+        $headerLeft->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER)
+            ->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
+
+        $headerRight = $sheet->getStyle('G1:L1');
+        $headerRight->getFont()->setBold(true);
+        $headerRight->getFill()
+            ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
+            ->getStartColor()->setRGB('E2EFDA');
+        $headerRight->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_CENTER)
+            ->setVertical(\PhpOffice\PhpSpreadsheet\Style\Alignment::VERTICAL_CENTER);
+
+        $commentText = '供应商汇总值按产品明细重复显示，请勿直接跨行求和。';
+        foreach (['C1', 'D1', 'E1', 'F1'] as $commentCell) {
+            $comment = $sheet->getComment($commentCell);
+            $comment->getText()->createTextRun($commentText);
+            $comment->setWidth('220pt');
+            $comment->setHeight('40pt');
+        }
+
+        $rowIndex = 2;
+        $supplierRank = 1;
+        $writtenRows = 0;
+
+        foreach ($suppliers as $supplier) {
+            $supplierName = trim((string)($supplier['supplier_name'] ?? ''));
+            if ($supplierName === '') {
+                $supplierName = SupplyChainService::UNCLASSIFIED_SUPPLIER_NAME;
+            }
+            $productCount = (int)($supplier['product_count'] ?? 0);
+            $supplierQty = $this->toExportFloat($supplier['qty'] ?? 0);
+            $supplierSales = $this->toExportFloat($supplier['total_price'] ?? 0);
+            $supplierProfit = $this->toExportFloat($supplier['profit'] ?? 0);
+
+            $products = isset($supplier['products']) && is_array($supplier['products'])
+                ? $supplier['products']
+                : [];
+
+            if (empty($products)) {
+                // 仅当上游明确判定为合法空明细保留行时才会到达此处；不虚构产品字段
+                $sheet->setCellValueExplicit(
+                    'A' . $rowIndex,
+                    $supplierRank,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'B' . $rowIndex,
+                    $supplierName,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING
+                );
+                $sheet->setCellValueExplicit(
+                    'C' . $rowIndex,
+                    $productCount,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'D' . $rowIndex,
+                    $supplierQty,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'E' . $rowIndex,
+                    $supplierSales,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'F' . $rowIndex,
+                    $supplierProfit,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $rowIndex++;
+                $writtenRows++;
+                $supplierRank++;
+                continue;
+            }
+
+            $productRank = 1;
+            foreach ($products as $product) {
+                $productName = trim((string)($product['product_name'] ?? ''));
+                if ($productName === '') {
+                    $productName = SupplyChainService::UNCLASSIFIED_PRODUCT_NAME;
+                }
+                $productQty = $this->toExportFloat($product['qty'] ?? 0);
+                $productSales = $this->toExportFloat($product['total_price'] ?? 0);
+                $productPurchase = $this->toExportFloat($product['purchase_price'] ?? 0);
+                $productProfit = $this->toExportFloat($product['profit'] ?? 0);
+
+                // A～F：同一供应商每条产品行完整重复写入，不合并单元格
+                $sheet->setCellValueExplicit(
+                    'A' . $rowIndex,
+                    $supplierRank,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'B' . $rowIndex,
+                    $supplierName,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING
+                );
+                $sheet->setCellValueExplicit(
+                    'C' . $rowIndex,
+                    $productCount,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'D' . $rowIndex,
+                    $supplierQty,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'E' . $rowIndex,
+                    $supplierSales,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'F' . $rowIndex,
+                    $supplierProfit,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'G' . $rowIndex,
+                    $productRank,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'H' . $rowIndex,
+                    $productName,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING
+                );
+                $sheet->setCellValueExplicit(
+                    'I' . $rowIndex,
+                    $productQty,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'J' . $rowIndex,
+                    $productSales,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'K' . $rowIndex,
+                    $productPurchase,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+                $sheet->setCellValueExplicit(
+                    'L' . $rowIndex,
+                    $productProfit,
+                    \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+                );
+
+                $rowIndex++;
+                $writtenRows++;
+                $productRank++;
+            }
+            $supplierRank++;
+        }
+
+        if ($writtenRows <= 0) {
+            $spreadsheet->disconnectWorksheets();
+            unset($spreadsheet);
+            throw new \RuntimeException('联合导出展开后无数据行');
+        }
+
+        $lastDataRow = max(2, $rowIndex - 1);
+
+        $sheet->getStyle('A2:A' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+        $sheet->getStyle('C2:G' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+        $sheet->getStyle('I2:L' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
+        $sheet->getStyle('B2:B' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_LEFT);
+        $sheet->getStyle('H2:H' . $lastDataRow)->getAlignment()
+            ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_LEFT);
+
+        $sheet->getStyle('D2:D' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.####');
+        $sheet->getStyle('I2:I' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.####');
+        $sheet->getStyle('E2:F' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.00');
+        $sheet->getStyle('J2:L' . $lastDataRow)
+            ->getNumberFormat()
+            ->setFormatCode('#,##0.00');
+
+        $sheet->freezePane('C2');
+        $sheet->setAutoFilter('A1:L' . $lastDataRow);
+
+        $sheet->getColumnDimension('A')->setWidth(12);
+        $sheet->getColumnDimension('B')->setWidth(40);
+        $sheet->getColumnDimension('C')->setWidth(10);
+        $sheet->getColumnDimension('D')->setWidth(16);
+        $sheet->getColumnDimension('E')->setWidth(20);
+        $sheet->getColumnDimension('F')->setWidth(20);
+        $sheet->getColumnDimension('G')->setWidth(12);
+        $sheet->getColumnDimension('H')->setWidth(30);
+        $sheet->getColumnDimension('I')->setWidth(14);
+        $sheet->getColumnDimension('J')->setWidth(18);
+        $sheet->getColumnDimension('K')->setWidth(18);
+        $sheet->getColumnDimension('L')->setWidth(18);
 
         return $spreadsheet;
     }

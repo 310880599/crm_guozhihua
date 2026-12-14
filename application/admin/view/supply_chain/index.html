@@ -107,9 +107,30 @@
         gap: 8px;
     }
     .sc-col-left .sc-col-header { align-items: center; }
-    .sc-col-header .sc-col-title { font-weight: 600; color: #333; font-size: 14px; }
-    .sc-col-header .sc-col-subtitle { font-size: 12px; color: #888; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 60%; }
-    #scExportSupplierExcelBtn { flex-shrink: 0; white-space: nowrap; }
+    .sc-col-mid .sc-col-header {
+        align-items: center;
+        gap: 8px;
+    }
+    .sc-col-mid .sc-col-header-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        overflow: hidden;
+    }
+    .sc-col-header .sc-col-title { font-weight: 600; color: #333; font-size: 14px; flex-shrink: 0; }
+    .sc-col-header .sc-col-subtitle {
+        font-size: 12px;
+        color: #888;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+        flex: 1;
+    }
+    #scExportSupplierExcelBtn,
+    #scExportSupplierProductDetailExcelBtn { flex-shrink: 0; white-space: nowrap; }
     .sc-col-body { flex: 1; overflow-y: auto; min-height: 0; }
     .sc-col-summary { flex-shrink: 0; padding: 8px 16px; border-top: 1px solid #e9ecef; background: #fafafa; font-size: 13px; color: #333; }
     .sc-col-pager { flex-shrink: 0; padding: 6px 16px; border-top: 1px solid #e9ecef; background: #fff; display: flex; align-items: center; justify-content: center; gap: 10px; font-size: 13px; }
@@ -232,8 +253,18 @@
 
         <div class="sc-col sc-col-mid">
             <div class="sc-col-header">
-                <span class="sc-col-title" id="scMidTitle">供应商排行</span>
-                <span class="sc-col-subtitle" id="scMidSubtitle"></span>
+                <div class="sc-col-header-main">
+                    <span class="sc-col-title" id="scMidTitle">供应商排行</span>
+                    <span class="sc-col-subtitle" id="scMidSubtitle"></span>
+                </div>
+                <button type="button"
+                        class="btn btn-success btn-sm"
+                        id="scExportSupplierProductDetailExcelBtn"
+                        title="导出全部供应商及对应产品明细"
+                        disabled
+                        style="display:none;">
+                    <i class="bi bi-file-earmark-excel"></i> 导出Excel
+                </button>
             </div>
             <div class="sc-mid-sort-bar" id="scMidSortBar">
                 <label>排序：</label>
@@ -291,7 +322,8 @@
         productSupplierDetail: '{:url("SupplyChain/getProductSupplierDetailData")}',
         supplierProducts: '{:url("SupplyChain/getSupplierProducts")}',
         exportProductRank: '{:url("SupplyChain/exportProductRank")}',
-        exportSupplierRank: '{:url("SupplyChain/exportSupplierRank")}'
+        exportSupplierRank: '{:url("SupplyChain/exportSupplierRank")}',
+        exportSupplierProductDetailRank: '{:url("SupplyChain/exportSupplierProductDetailRank")}'
     };
 
     // 全量统计 + 生成 XLSX 可能超过普通列表 30s；与列表超时区分，避免正常导出被提前中断
@@ -354,8 +386,9 @@
         midList: [],
         midSummary: {},
         requestSeq: {left: 0, mid: 0},  // 防止旧请求覆盖新请求的渲染结果
-        // 供应商排行 Excel 导出状态（独立于 mid 请求序列）
+        // 页面级导出互斥（独立于 mid 请求序列）；同一时刻仅允许一个导出
         exporting: false,
+        exportingType: '', // '' | 'left' | 'supplier_product_detail'
         leftLoading: false,
         leftReady: false
     };
@@ -542,18 +575,53 @@
         });
     }
 
+    /** 联合导出参数：顶部已生效筛选/排序 + 中间已生效排序（忽略草稿与 selectedId） */
+    function buildSupplierProductDetailExportParams() {
+        return $.extend({}, buildRankExportParams(), {
+            mid_sort_field: normalizeMidSortField(state.midSortField),
+            mid_sort_order: normalizeMidSortOrder(state.midSortOrder)
+        });
+    }
+
     function syncExportButtonState() {
-        var $btn = $('#scExportSupplierExcelBtn');
-        if (!$btn.length) return;
+        var $leftBtn = $('#scExportSupplierExcelBtn');
+        var $midBtn = $('#scExportSupplierProductDetailExcelBtn');
+        var canBase = !state.leftLoading && state.leftReady && (state.leftTotal > 0);
+        var showMid = !isProductMode();
+
+        if ($midBtn.length) {
+            $midBtn.css('display', showMid ? '' : 'none');
+        }
 
         if (state.exporting) {
-            $btn.prop('disabled', true).html(EXPORT_BTN_LOADING_HTML);
+            if ($leftBtn.length) {
+                $leftBtn.prop('disabled', true);
+                if (state.exportingType === 'left') {
+                    $leftBtn.html(EXPORT_BTN_LOADING_HTML);
+                } else {
+                    $leftBtn.html(EXPORT_BTN_DEFAULT_HTML);
+                }
+            }
+            if ($midBtn.length) {
+                $midBtn.prop('disabled', true);
+                if (state.exportingType === 'supplier_product_detail') {
+                    $midBtn.html(EXPORT_BTN_LOADING_HTML);
+                } else {
+                    $midBtn.html(EXPORT_BTN_DEFAULT_HTML);
+                }
+            }
             return;
         }
 
-        $btn.html(EXPORT_BTN_DEFAULT_HTML);
-        var canClick = !state.leftLoading && state.leftReady && (state.leftTotal > 0);
-        $btn.prop('disabled', !canClick);
+        if ($leftBtn.length) {
+            $leftBtn.html(EXPORT_BTN_DEFAULT_HTML);
+            $leftBtn.prop('disabled', !canBase);
+        }
+        if ($midBtn.length) {
+            $midBtn.html(EXPORT_BTN_DEFAULT_HTML);
+            // 联合导出针对全部供应商，不依赖 selectedId / midList / midLoading
+            $midBtn.prop('disabled', !(showMid && canBase));
+        }
     }
 
     function buildDrillDownParams(field, value) {
@@ -880,7 +948,8 @@
     function renderMidPane() {
         var selectedName = state.selectedRow ? (isProductMode() ? state.selectedRow.product_name : state.selectedRow.supplier_name) : '';
         $('#scMidTitle').text(isProductMode() ? '供应商排行' : '产品排行');
-        $('#scMidSubtitle').text((isProductMode() ? '当前产品：' : '当前供应商：') + (selectedName || ''));
+        var midSubtitleText = (isProductMode() ? '当前产品：' : '当前供应商：') + (selectedName || '');
+        $('#scMidSubtitle').text(midSubtitleText).attr('title', midSubtitleText);
 
         if (!state.midList.length) {
             renderEmpty($('#scMidBody'), isProductMode() ? '当前产品暂无供应商统计数据' : '当前供应商暂无产品统计数据');
@@ -1100,6 +1169,18 @@
         return prefix + ts + '.xlsx';
     }
 
+    function buildSupplierProductDetailExportFallbackName() {
+        var now = new Date();
+        var ts = now.getFullYear()
+            + pad2(now.getMonth() + 1)
+            + pad2(now.getDate())
+            + '_'
+            + pad2(now.getHours())
+            + pad2(now.getMinutes())
+            + pad2(now.getSeconds());
+        return '供应商及产品明细排行_' + ts + '.xlsx';
+    }
+
     function parseRankExportFilename(disposition, fallbackName) {
         var fallback = fallbackName || buildRankExportFallbackName(state.mode);
         if (!disposition) return fallback;
@@ -1147,32 +1228,20 @@
         });
     }
 
-    function exportRankExcel() {
-        var exportMode = state.mode;
-        if (exportMode !== 'product' && exportMode !== 'supplier') {
-            layer.msg('当前排行模式无效，无法导出', {icon: 2});
-            return;
-        }
-        if (state.exporting) return;
-        if (state.leftLoading) {
-            layer.msg((exportMode === 'product' ? '产品排行' : '供应商排行') + '加载中，请稍后再导出', {icon: 0});
-            return;
-        }
-        if (!state.leftReady || !(state.leftTotal > 0)) {
-            layer.msg('当前筛选条件下暂无可导出的数据。', {icon: 0});
-            return;
-        }
-
-        // 发起时固定模式、接口、参数及备用文件名快照；后续切换模式或改筛选不影响已发出请求
-        var exportUrl = exportMode === 'product'
-            ? API.exportProductRank
-            : API.exportSupplierRank;
-        var postData = buildRankExportParams();
-        var fallbackName = buildRankExportFallbackName(exportMode);
+    /**
+     * 共用 Excel 下载主干：fetch + 校验 + Blob 下载。
+     * 发起时固定的 exportUrl / postData / fallbackName / exportType 快照，后续页面操作不得改写。
+     */
+    function runRankExcelDownload(options) {
+        var exportUrl = options.exportUrl;
+        var postData = options.postData || {};
+        var fallbackName = options.fallbackName || '';
+        var exportType = options.exportType || 'left';
         var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
         var timeoutId = null;
 
         state.exporting = true;
+        state.exportingType = exportType;
         syncExportButtonState();
         var loadingIndex = layer.msg('正在导出，请稍候...', {icon: 16, shade: 0.2, time: 0});
 
@@ -1285,8 +1354,58 @@
             if (timeoutId) clearTimeout(timeoutId);
             layer.close(loadingIndex);
             state.exporting = false;
+            state.exportingType = '';
             // 按当前真实页面状态恢复，不能简单 disabled=false
             syncExportButtonState();
+        });
+    }
+
+    function exportRankExcel() {
+        var exportMode = state.mode;
+        if (exportMode !== 'product' && exportMode !== 'supplier') {
+            layer.msg('当前排行模式无效，无法导出', {icon: 2});
+            return;
+        }
+        if (state.exporting) return;
+        if (state.leftLoading) {
+            layer.msg((exportMode === 'product' ? '产品排行' : '供应商排行') + '加载中，请稍后再导出', {icon: 0});
+            return;
+        }
+        if (!state.leftReady || !(state.leftTotal > 0)) {
+            layer.msg('当前筛选条件下暂无可导出的数据。', {icon: 0});
+            return;
+        }
+
+        // 发起时固定模式、接口、参数及备用文件名快照；后续切换模式或改筛选不影响已发出请求
+        runRankExcelDownload({
+            exportType: 'left',
+            exportUrl: exportMode === 'product' ? API.exportProductRank : API.exportSupplierRank,
+            postData: buildRankExportParams(),
+            fallbackName: buildRankExportFallbackName(exportMode)
+        });
+    }
+
+    function exportSupplierProductDetailExcel() {
+        if (isProductMode()) {
+            layer.msg('请切换到供应商排行后再导出联合明细', {icon: 0});
+            return;
+        }
+        if (state.exporting) return;
+        if (state.leftLoading) {
+            layer.msg('供应商排行加载中，请稍后再导出', {icon: 0});
+            return;
+        }
+        if (!state.leftReady || !(state.leftTotal > 0)) {
+            layer.msg('当前筛选条件下暂无可导出的数据。', {icon: 0});
+            return;
+        }
+
+        // 快照：mode / type / url / 顶部与中间已生效排序筛选 / 备用文件名
+        runRankExcelDownload({
+            exportType: 'supplier_product_detail',
+            exportUrl: API.exportSupplierProductDetailRank,
+            postData: buildSupplierProductDetailExportParams(),
+            fallbackName: buildSupplierProductDetailExportFallbackName()
         });
     }
 
@@ -1434,6 +1553,9 @@
 
         $('#scExportSupplierExcelBtn').on('click', function () {
             exportRankExcel();
+        });
+        $('#scExportSupplierProductDetailExcelBtn').on('click', function () {
+            exportSupplierProductDetailExcel();
         });
 
         bindMonthQuickSelectEvents();

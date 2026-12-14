@@ -237,6 +237,200 @@ class SupplyChainService
         return $result;
     }
 
+    /**
+     * 全部供应商及对应产品明细联合统计（供联合 Excel 导出）。
+     *
+     * 方案二：与 getSupplierRank 相同的 keyword/时间处理 → 仅调用一次 fetchAllocatedRows
+     * → aggregateRows 得到供应商汇总 → 按 supplier_id 分桶 → 每桶 aggregateRowsByProductName
+     * → 顶部 sort_field/order 排序供应商，中间 mid_sort_field/order 排序各供应商内部产品。
+     *
+     * 不循环调用 getProductBreakdownBySupplier；不改变正式利润分摊算法。
+     *
+     * @param array $params timebucket/at_time/month_keys/keyword/sort_field/sort_order
+     *                      /mid_sort_field/mid_sort_order（page/limit 由调用方强制为 1/0）
+     * @return array{
+     *   suppliers: array<int, array>,
+     *   total_suppliers: int,
+     *   total_details: int,
+     *   allocated_rows: int,
+     *   empty_product_supplier_rows: int
+     * }
+     */
+    public function getSupplierProductDetailRank(array $params = []): array
+    {
+        $extraWhere = [];
+        $keyword = trim((string)($params['keyword'] ?? ''));
+        if ($keyword !== '') {
+            $matchedIds = $this->findMatchedSupplierIds($params, $keyword);
+            if (empty($matchedIds)) {
+                return $this->buildEmptySupplierProductDetailResult();
+            }
+            $extraWhere[] = ['oi.supplier_id', 'in', $matchedIds];
+        }
+
+        // 正式导出链路：基础已分摊明细原则上仅取一次（内部仍可能按订单批次加载整单明细）
+        $rows = $this->fetchAllocatedRows($params, $extraWhere);
+        $allocatedRows = count($rows);
+
+        $supplierList = $this->aggregateRows(
+            $rows,
+            'supplier_id',
+            'supplier_name',
+            self::UNCLASSIFIED_SUPPLIER_NAME,
+            'product_name',
+            'product_count'
+        );
+
+        // 与 aggregateRows 相同的 trim 规范化键分桶，保证未分类（空 ID）及同名不同 ID 不串组
+        $buckets = [];
+        foreach ($rows as $row) {
+            $sid = trim((string)($row['supplier_id'] ?? ''));
+            if (!isset($buckets[$sid])) {
+                $buckets[$sid] = [];
+            }
+            $buckets[$sid][] = $row;
+        }
+        // 释放行级大数组引用，避免与分桶长期并存
+        unset($rows);
+
+        $midSortField = $this->normalizeMidSortFieldForExport($params['mid_sort_field'] ?? '');
+        $midSortOrder = $this->normalizeMidSortOrderForExport($params['mid_sort_order'] ?? '');
+
+        $supplierSortParams = [
+            'sort_field' => $params['sort_field'] ?? self::DEFAULT_SORT_FIELD,
+            'sort_order' => $params['sort_order'] ?? 'desc',
+            'page' => 1,
+            'limit' => 0,
+        ];
+        $sortedSuppliers = $this->sortAndPaginate($supplierList, $supplierSortParams);
+        $supplierList = $sortedSuppliers['list'];
+        unset($sortedSuppliers, $supplierSortParams);
+
+        $midSortParams = [
+            'sort_field' => $midSortField,
+            'sort_order' => $midSortOrder,
+            'page' => 1,
+            'limit' => 0,
+        ];
+
+        $resultSuppliers = [];
+        $seenSupplierKeys = [];
+        $totalDetails = 0;
+        $emptyProductSupplierRows = 0;
+
+        foreach ($supplierList as $supplier) {
+            $sid = trim((string)($supplier['supplier_id'] ?? ''));
+            if (isset($seenSupplierKeys[$sid])) {
+                throw new \RuntimeException('供应商分组键重复，联合统计中止');
+            }
+            $seenSupplierKeys[$sid] = true;
+
+            if (!array_key_exists($sid, $buckets)) {
+                // 同一批基础明细聚合出的供应商必须能分到桶；键不一致视为程序错误
+                throw new \RuntimeException('供应商分桶键与汇总键不一致，联合统计中止');
+            }
+
+            $bucketRows = $buckets[$sid];
+            unset($buckets[$sid]);
+
+            $products = $this->aggregateRowsByProductName($bucketRows);
+            unset($bucketRows);
+
+            if (empty($products)) {
+                // 理论上同一批明细不应出现「有供应商汇总、无产品」；视为程序错误，拒绝导出
+                throw new \RuntimeException('供应商存在汇总但产品列表为空，联合统计中止');
+            }
+
+            $sortedProducts = $this->sortAndPaginate($products, $midSortParams);
+            $products = $sortedProducts['list'];
+            unset($sortedProducts);
+
+            if (empty($products)) {
+                throw new \RuntimeException('产品排序后分组丢失，联合统计中止');
+            }
+
+            $productRowCount = count($products);
+            $totalDetails += $productRowCount;
+
+            $resultSuppliers[] = [
+                'supplier_id' => $sid,
+                'supplier_name' => (string)($supplier['supplier_name'] ?? self::UNCLASSIFIED_SUPPLIER_NAME),
+                'product_count' => (int)($supplier['product_count'] ?? 0),
+                'qty' => $supplier['qty'] ?? 0,
+                'total_price' => $supplier['total_price'] ?? 0,
+                'purchase_price' => $supplier['purchase_price'] ?? 0,
+                'profit' => $supplier['profit'] ?? 0,
+                'products' => $products,
+            ];
+        }
+
+        // 排序后供应商不得丢失；若仍有未消费分桶，说明汇总与分桶不一致
+        if (!empty($buckets)) {
+            throw new \RuntimeException('存在未关联到供应商汇总的产品分桶，联合统计中止');
+        }
+        unset($buckets, $supplierList, $seenSupplierKeys, $midSortParams);
+
+        $totalSuppliers = count($resultSuppliers);
+        if ($totalDetails !== $this->countNestedProductRows($resultSuppliers)) {
+            throw new \RuntimeException('明细行数统计不一致，联合统计中止');
+        }
+
+        return [
+            'suppliers' => $resultSuppliers,
+            'total_suppliers' => $totalSuppliers,
+            'total_details' => $totalDetails,
+            'allocated_rows' => $allocatedRows,
+            'empty_product_supplier_rows' => $emptyProductSupplierRows,
+        ];
+    }
+
+    /**
+     * 联合导出无匹配关键字时的空结果结构。
+     */
+    private function buildEmptySupplierProductDetailResult(): array
+    {
+        return [
+            'suppliers' => [],
+            'total_suppliers' => 0,
+            'total_details' => 0,
+            'allocated_rows' => 0,
+            'empty_product_supplier_rows' => 0,
+        ];
+    }
+
+    /**
+     * 中间产品排序字段白名单（不含 product_count）；非法值恢复为 profit。
+     */
+    private function normalizeMidSortFieldForExport($field): string
+    {
+        $whitelist = ['profit', 'qty', 'total_price', 'purchase_price'];
+        $field = (string)$field;
+        return in_array($field, $whitelist, true) ? $field : 'profit';
+    }
+
+    /**
+     * 中间产品排序方向；非法值恢复为 desc。
+     */
+    private function normalizeMidSortOrderForExport($order): string
+    {
+        return strtolower((string)$order) === 'asc' ? 'asc' : 'desc';
+    }
+
+    /**
+     * 统计嵌套结构中全部产品明细行数。
+     */
+    private function countNestedProductRows(array $suppliers): int
+    {
+        $count = 0;
+        foreach ($suppliers as $supplier) {
+            $products = isset($supplier['products']) && is_array($supplier['products'])
+                ? $supplier['products']
+                : [];
+            $count += count($products);
+        }
+        return $count;
+    }
+
     // =========================================================
     // 内部实现
     // =========================================================
