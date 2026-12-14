@@ -282,10 +282,136 @@ class ClientFollowService
     {
         $operatorId = (int)$operatorId;
         $operatorName = trim((string)$operatorName);
+        $clientId = (int)($client['id'] ?? 0);
         if ($operatorId <= 0) {
             return false;
         }
 
+        $adminContext = $this->normalizeFollowAdminContext($adminContext, $operatorId, $operatorName);
+        $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $clientId);
+        if (array_key_exists($cacheKey, $this->requestPermissionCache)) {
+            return (bool)$this->requestPermissionCache[$cacheKey];
+        }
+
+        $allowed = $this->evaluateCanReadClientFollow($client, $operatorId, $operatorName, $adminContext);
+        $this->requestPermissionCache[$cacheKey] = $allowed;
+        return $allowed;
+    }
+
+    /**
+     * 批量解析可读取跟进的客户 ID（与逐条 canReadClientFollow 结果等价）
+     *
+     * @param array<int,array> $clientsById [leads_id => clientRow]
+     * @param int|string $operatorId
+     * @param string $operatorName
+     * @param array $adminContext
+     * @return int[] 允许读取的客户 ID 列表
+     */
+    public function batchResolveReadableClientIds(array $clientsById, $operatorId, $operatorName, array $adminContext = [])
+    {
+        $operatorId = (int)$operatorId;
+        $operatorName = trim((string)$operatorName);
+        $adminContext = $this->normalizeFollowAdminContext($adminContext, $operatorId, $operatorName);
+
+        if ($operatorId <= 0 || empty($clientsById)) {
+            return [];
+        }
+
+        $allowed = [];
+        $pending = [];
+        foreach ($clientsById as $cid => $client) {
+            $clientId = (int)($client['id'] ?? $cid);
+            if ($clientId <= 0 || !is_array($client)) {
+                continue;
+            }
+            $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $clientId);
+            if (array_key_exists($cacheKey, $this->requestPermissionCache)) {
+                if ($this->requestPermissionCache[$cacheKey]) {
+                    $allowed[$clientId] = true;
+                }
+                continue;
+            }
+            if ($this->canOperateClient($client, $operatorId, $operatorName)) {
+                $this->requestPermissionCache[$cacheKey] = true;
+                $allowed[$clientId] = true;
+                continue;
+            }
+            $pending[$clientId] = $client;
+        }
+
+        if (empty($pending)) {
+            return array_map('intval', array_keys($allowed));
+        }
+
+        $adminInfo = [
+            'admin_id' => $operatorId,
+            'username' => $operatorName,
+            'group_id' => (int)($adminContext['group_id'] ?? 0),
+        ];
+        if ($this->cachedCanManageAllOrders($adminInfo)) {
+            foreach ($pending as $clientId => $client) {
+                $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $clientId);
+                $this->requestPermissionCache[$cacheKey] = true;
+                $allowed[$clientId] = true;
+            }
+            return array_map('intval', array_keys($allowed));
+        }
+
+        $pendingIds = array_map('intval', array_keys($pending));
+        $listVisibleIds = $this->batchFindClientListVisibleIds($pendingIds);
+        foreach ($listVisibleIds as $vid) {
+            $vid = (int)$vid;
+            if ($vid <= 0 || !isset($pending[$vid])) {
+                continue;
+            }
+            $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $vid);
+            $this->requestPermissionCache[$cacheKey] = true;
+            $allowed[$vid] = true;
+            unset($pending[$vid]);
+        }
+
+        if (!empty($pending)) {
+            $checkVisibleIds = $this->batchFindCheckClientVisibleIds(
+                array_map('intval', array_keys($pending)),
+                $operatorId,
+                $operatorName,
+                $adminContext
+            );
+            foreach ($checkVisibleIds as $vid) {
+                $vid = (int)$vid;
+                if ($vid <= 0 || !isset($pending[$vid])) {
+                    continue;
+                }
+                $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $vid);
+                $this->requestPermissionCache[$cacheKey] = true;
+                $allowed[$vid] = true;
+                unset($pending[$vid]);
+            }
+        }
+
+        $bridgeContext = [
+            'admin_id' => $operatorId,
+            'username' => $operatorName,
+            'group_id' => (int)($adminContext['group_id'] ?? 0),
+            'team_name' => (string)($adminContext['team_name'] ?? ''),
+        ];
+        foreach ($pending as $clientId => $client) {
+            $ok = $this->canReadByVisibleCheckOrder($client, $bridgeContext);
+            $cacheKey = $this->buildCanReadFollowCacheKey($operatorId, $operatorName, $adminContext, $clientId);
+            $this->requestPermissionCache[$cacheKey] = $ok;
+            if ($ok) {
+                $allowed[$clientId] = true;
+            }
+        }
+
+        return array_map('intval', array_keys($allowed));
+    }
+
+    /**
+     * 单客户跟进只读权限核心判断（无请求缓存写入；由 canReadClientFollow 包装）
+     */
+    private function evaluateCanReadClientFollow(array $client, $operatorId, $operatorName, array $adminContext)
+    {
         if ($this->canOperateClient($client, $operatorId, $operatorName)) {
             return true;
         }
@@ -304,30 +430,19 @@ class ClientFollowService
             return false;
         }
 
-        $visibleId = model('Client')->buildClientSearchAllBaseQuery([])
-            ->where('l.id', $clientId)
-            ->value('l.id');
-        if (!empty($visibleId)) {
+        $listVisible = $this->batchFindClientListVisibleIds([$clientId]);
+        if (!empty($listVisible)) {
             return true;
         }
 
-        $visibleUsers = $this->cachedCheckClientVisibleUsernames($adminContext);
-        $currentAdmin = [
-            'admin_id' => $operatorId,
-            'group_id' => (int)($adminContext['group_id'] ?? 0),
-            'username' => $operatorName,
-            'is_super_admin' => $this->cachedIsCheckClientFullViewer($adminContext) ? 1 : 0,
-        ];
-        $built = model('Client')->buildCheckClientQuery(
-            ['__id_in' => [$clientId]],
-            $visibleUsers,
-            $currentAdmin
+        $checkVisible = $this->batchFindCheckClientVisibleIds(
+            [$clientId],
+            $operatorId,
+            $operatorName,
+            $adminContext
         );
-        if ($built !== null && !empty($built['query'])) {
-            $checkVisibleId = $built['query']->value('l.id');
-            if (!empty($checkVisibleId)) {
-                return true;
-            }
+        if (!empty($checkVisible)) {
+            return true;
         }
 
         $bridgeContext = [
@@ -337,6 +452,164 @@ class ClientFollowService
             'team_name' => (string)($adminContext['team_name'] ?? ''),
         ];
         return $this->canReadByVisibleCheckOrder($client, $bridgeContext);
+    }
+
+    /**
+     * 批量：客户列表可见 ID（一次 buildClientSearchAllBaseQuery + whereIn）
+     *
+     * @param int[] $clientIds
+     * @return int[]
+     */
+    private function batchFindClientListVisibleIds(array $clientIds)
+    {
+        $clientIds = array_values(array_unique(array_filter(array_map('intval', $clientIds))));
+        if (empty($clientIds)) {
+            return [];
+        }
+
+        // 可见范围依赖当前请求会话身份（Admin::getMyInfo），键中带 aid 避免误复用
+        $sessionAid = (int)(session('aid') ?: 0);
+        $cacheBucketKey = 'client_list_visible_set|' . $sessionAid;
+        if (!array_key_exists($cacheBucketKey, $this->requestPermissionCache)) {
+            $this->requestPermissionCache[$cacheBucketKey] = [];
+        }
+        /** @var array<int,bool> $known */
+        $known = &$this->requestPermissionCache[$cacheBucketKey];
+
+        $needQuery = [];
+        $found = [];
+        foreach ($clientIds as $id) {
+            if (array_key_exists($id, $known)) {
+                if ($known[$id]) {
+                    $found[] = $id;
+                }
+            } else {
+                $needQuery[] = $id;
+            }
+        }
+
+        if (!empty($needQuery)) {
+            $rows = model('Client')->buildClientSearchAllBaseQuery([])
+                ->whereIn('l.id', $needQuery)
+                ->column('l.id');
+            $hit = [];
+            foreach ((array)$rows as $rid) {
+                $rid = (int)$rid;
+                if ($rid > 0) {
+                    $hit[$rid] = true;
+                    $found[] = $rid;
+                }
+            }
+            foreach ($needQuery as $qid) {
+                $known[$qid] = isset($hit[$qid]);
+            }
+        }
+
+        return array_values(array_unique($found));
+    }
+
+    /**
+     * 批量：检查客户可见 ID（一次 buildCheckClientQuery + whereIn）
+     *
+     * @param int[] $clientIds
+     * @param int $operatorId
+     * @param string $operatorName
+     * @param array $adminContext
+     * @return int[]
+     */
+    private function batchFindCheckClientVisibleIds(array $clientIds, $operatorId, $operatorName, array $adminContext)
+    {
+        $clientIds = array_values(array_unique(array_filter(array_map('intval', $clientIds))));
+        if (empty($clientIds)) {
+            return [];
+        }
+
+        $visibleUsers = $this->cachedCheckClientVisibleUsernames($adminContext);
+        $currentAdmin = [
+            'admin_id' => $operatorId,
+            'group_id' => (int)($adminContext['group_id'] ?? 0),
+            'username' => $operatorName,
+            'is_super_admin' => $this->cachedIsCheckClientFullViewer($adminContext) ? 1 : 0,
+        ];
+        $bucketKey = 'check_client_visible_set|'
+            . (int)$operatorId . '|'
+            . trim((string)$operatorName) . '|'
+            . (int)($adminContext['group_id'] ?? 0) . '|'
+            . (int)$currentAdmin['is_super_admin'];
+        if (!array_key_exists($bucketKey, $this->requestPermissionCache)) {
+            $this->requestPermissionCache[$bucketKey] = [];
+        }
+        /** @var array<int,bool> $known */
+        $known = &$this->requestPermissionCache[$bucketKey];
+
+        $needQuery = [];
+        $found = [];
+        foreach ($clientIds as $id) {
+            if (array_key_exists($id, $known)) {
+                if ($known[$id]) {
+                    $found[] = $id;
+                }
+            } else {
+                $needQuery[] = $id;
+            }
+        }
+
+        if (!empty($needQuery)) {
+            $built = model('Client')->buildCheckClientQuery(
+                ['__id_in' => $needQuery],
+                $visibleUsers,
+                $currentAdmin
+            );
+            $hit = [];
+            if ($built !== null && !empty($built['query'])) {
+                $rows = $built['query']->column('l.id');
+                foreach ((array)$rows as $rid) {
+                    $rid = (int)$rid;
+                    if ($rid > 0) {
+                        $hit[$rid] = true;
+                        $found[] = $rid;
+                    }
+                }
+            }
+            foreach ($needQuery as $qid) {
+                $known[$qid] = isset($hit[$qid]);
+            }
+        }
+
+        return array_values(array_unique($found));
+    }
+
+    /**
+     * @param array $adminContext
+     * @param int $operatorId
+     * @param string $operatorName
+     * @return array
+     */
+    private function normalizeFollowAdminContext(array $adminContext, $operatorId, $operatorName)
+    {
+        return [
+            'admin_id' => (int)($adminContext['admin_id'] ?? $operatorId),
+            'username' => trim((string)($adminContext['username'] ?? $operatorName)),
+            'group_id' => (int)($adminContext['group_id'] ?? 0),
+            'team_name' => (string)($adminContext['team_name'] ?? ''),
+        ];
+    }
+
+    /**
+     * @param int $operatorId
+     * @param string $operatorName
+     * @param array $adminContext
+     * @param int $clientId
+     * @return string
+     */
+    private function buildCanReadFollowCacheKey($operatorId, $operatorName, array $adminContext, $clientId)
+    {
+        return 'can_read_follow|'
+            . (int)$operatorId . '|'
+            . trim((string)$operatorName) . '|'
+            . (int)($adminContext['group_id'] ?? 0) . '|'
+            . trim((string)($adminContext['team_name'] ?? '')) . '|'
+            . (int)$clientId;
     }
 
     /**

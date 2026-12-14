@@ -565,16 +565,38 @@ class CheckOrderService
             'team_name' => (string)($operatorInfo['team_name'] ?? ''),
         ];
 
-        // 请求内按 leads_id 缓存跟进读取权限，避免同客户多订单重复校验
+        // 批量解析跟进只读权限（与逐条 canReadClientFollow 等价），避免 O(客户数) 重复鉴权查询
         $canReadCache = [];
         $allowedLeadsIds = [];
+        $batchClients = [];
         foreach ($resolvedLeadsIds as $leadsId) {
             if (!isset($clientsById[$leadsId])) {
                 $canReadCache[$leadsId] = false;
                 continue;
             }
-            $canRead = $operatorId > 0
-                && $followService->canReadClientFollow($clientsById[$leadsId], $operatorId, $operatorName, $adminContext);
+            $batchClients[$leadsId] = $clientsById[$leadsId];
+        }
+        $readableIds = [];
+        if ($operatorId > 0 && !empty($batchClients)) {
+            $readableIds = $followService->batchResolveReadableClientIds(
+                $batchClients,
+                $operatorId,
+                $operatorName,
+                $adminContext
+            );
+        }
+        $readableSet = [];
+        foreach ((array)$readableIds as $rid) {
+            $rid = (int)$rid;
+            if ($rid > 0) {
+                $readableSet[$rid] = true;
+            }
+        }
+        foreach ($resolvedLeadsIds as $leadsId) {
+            if (!isset($clientsById[$leadsId])) {
+                continue;
+            }
+            $canRead = isset($readableSet[$leadsId]);
             $canReadCache[$leadsId] = $canRead;
             if ($canRead) {
                 $allowedLeadsIds[] = $leadsId;

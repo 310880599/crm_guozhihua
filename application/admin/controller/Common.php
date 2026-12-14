@@ -5,6 +5,7 @@ namespace app\admin\controller;
 use think\Db;
 use think\Controller;
 use app\admin\model\Admin;
+use app\admin\service\OrgWhereHelper;
 use think\facade\Request;
 
 class Common extends Controller
@@ -402,19 +403,14 @@ class Common extends Controller
 
     public function getOrg($org)
     {
-        return explode($this->org_fgx, trim($org, $this->org_fgx));
+        // 委托无副作用工具类，与 Model 侧口径保持单一实现
+        return OrgWhereHelper::getOrg($org, $this->org_fgx);
     }
 
     public function getOrgWhere($org, $alias = '')
     {
-        return function ($query) use ($org, $alias) {
-            $org_list = $this->getOrg($org);
-            $alias = $alias ? $alias . '.' : '';
-            $query->where($alias . 'org', 'in', $org_list);
-            foreach ($org_list as $v) {
-                $query->whereOr($alias . 'org', 'like', '%' . $this->org_fgx . $v . $this->org_fgx . '%');
-            }
-        };
+        // 委托无副作用工具类，避免业务层为复用本方法而 new Controller
+        return OrgWhereHelper::getOrgWhere($org, $alias, $this->org_fgx);
     }
 
     //每个月的询盘数=当月录入询盘数-当月录入的询盘丢入公海数（仅当月）+当月从公海拾取数

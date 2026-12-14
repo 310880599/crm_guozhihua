@@ -6,6 +6,7 @@ use app\admin\controller\Client as ControllerClient;
 use app\admin\service\LiberumConfigService;
 use app\admin\service\ClientRowMarkService;
 use app\admin\service\SuccessClientOrderService;
+use app\admin\service\OrgWhereHelper;
 use think\Model;
 use think\Db;
 use app\admin\model\Contacts;
@@ -424,7 +425,8 @@ class Client extends Model
         $team_name = $current_admin['team_name'] ?? '';
         $a_where = [];
         if (strpos($current_admin['org'], 'admin') === false) {
-            $a_where = [(new ControllerClient())->getorgWhere($current_admin['org'])];
+            // 使用无 HTTP 副作用的组织条件，避免 new Controller 触发鉴权/缓存初始化
+            $a_where = [OrgWhereHelper::getOrgWhere($current_admin['org'])];
         }
         $usernames  = [$current_admin['username']];
         if ($current_admin['group_id'] == 1) {
@@ -1248,7 +1250,8 @@ class Client extends Model
         $team_name = $current_admin['team_name'] ?? '';
         $a_where = [];
         if (strpos($current_admin['org'], 'admin') === false) {
-            $a_where = [(new ControllerClient())->getorgWhere($current_admin['org'])];
+            // 使用无 HTTP 副作用的组织条件，避免 new Controller 触发鉴权/缓存初始化
+            $a_where = [OrgWhereHelper::getOrgWhere($current_admin['org'])];
         }
         $usernames  = [$current_admin['username']];
         if ($current_admin['group_id'] == 1) {
