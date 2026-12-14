@@ -564,6 +564,15 @@ class CheckUserPermissionService
         return in_array((string)$ruleId, $ids, true);
     }
 
+    /**
+     * 角色是否具备检查订单菜单访问资格（Client/checkOrder 动态节点）。
+     * 供合同附件等只读场景复用，不写死 344/341，不复制节点解析逻辑。
+     */
+    public function groupHasCheckOrderMenuAccess(int $groupId): bool
+    {
+        return $this->groupHasCheckOrderRule($groupId);
+    }
+
     private function groupHasCheckOrderRule(int $groupId): bool
     {
         if ($groupId <= 0) {

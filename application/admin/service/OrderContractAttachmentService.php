@@ -1128,8 +1128,8 @@ class OrderContractAttachmentService
     }
 
     /**
-     * 订单合同附件「查看/预览」权限：编辑权限 + 同团队只读
-     * （对齐订单列表按团队可见的范围；不授予上传权限）
+     * 订单合同附件「查看/预览」权限：编辑权限 + 同团队只读 + 检查订单合法读取
+     * （不授予上传/替换/删除等写权限；写操作仍走 canEditOrder）
      *
      * @param array $order
      * @param array|null $adminInfo
@@ -1148,6 +1148,26 @@ class OrderContractAttachmentService
             if ($myTeam !== '' && $myTeam === $orderTeam) {
                 return true;
             }
+        }
+        // 补充：检查订单合法可见的审核通过订单（跨团队特殊员工 / 17·18 / check_order_team）
+        try {
+            if ($adminInfo === null) {
+                $adminInfo = \app\admin\model\Admin::getMyInfo();
+            }
+            if (!is_array($adminInfo)) {
+                $adminInfo = [];
+            }
+            $adminContext = [
+                'admin_id' => (int)($adminInfo['admin_id'] ?? session('aid') ?? 0),
+                'username' => trim((string)($adminInfo['username'] ?? session('username') ?? '')),
+                'group_id' => (int)($adminInfo['group_id'] ?? 0),
+                'team_name' => trim((string)($adminInfo['team_name'] ?? '')),
+            ];
+            if ((new CheckOrderService())->canViewApprovedCheckOrder($adminContext, $order)) {
+                return true;
+            }
+        } catch (\Throwable $e) {
+            // 新增分支失败时安全降级，不影响上方原有合法权限
         }
         return false;
     }

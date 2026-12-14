@@ -726,6 +726,86 @@ class CheckOrderService
     }
 
     /**
+     * 当前员工是否可按检查订单数据权限只读查看指定审核通过订单。
+     * 仅用于合同附件等只读场景；不授予上传/编辑/审核等写权限；不调用 search()。
+     *
+     * @param array $adminContext ['admin_id'=>int,'username'=>string,'group_id'=>int,'team_name'=>string]
+     * @param array $order 至少含 check_status、pr_user
+     */
+    public function canViewApprovedCheckOrder(array $adminContext, array $order): bool
+    {
+        try {
+            $adminId = (int)($adminContext['admin_id'] ?? 0);
+            if ($adminId <= 0) {
+                $adminId = (int)session('aid');
+            }
+            if ($adminId <= 0) {
+                return false;
+            }
+
+            $sessionAid = (int)session('aid');
+            if ($sessionAid <= 0 || $sessionAid !== $adminId) {
+                return false;
+            }
+
+            $admin = Db::name('admin')
+                ->where('admin_id', $adminId)
+                ->field('admin_id,username,group_id,team_name,org,is_open')
+                ->find();
+            if (!is_array($admin) || empty($admin)) {
+                return false;
+            }
+            if ((int)($admin['is_open'] ?? 0) !== 1) {
+                return false;
+            }
+
+            $username = trim((string)($admin['username'] ?? ''));
+            if ($username === '') {
+                return false;
+            }
+
+            $sessionUsername = trim((string)session('username'));
+            if ($sessionUsername !== '' && $sessionUsername !== $username) {
+                return false;
+            }
+
+            $groupId = (int)($admin['group_id'] ?? 0);
+            $teamName = trim((string)($admin['team_name'] ?? ''));
+
+            // 附件接口可独立访问：必须核实检查订单菜单资格（动态 Client/checkOrder 节点）
+            if (!$this->checkUserPermissions()->groupHasCheckOrderMenuAccess($groupId)) {
+                return false;
+            }
+
+            // 仅审核通过；兼容整型 2 与字符串 '2'
+            if (!in_array($order['check_status'] ?? null, [2, '2'], true)) {
+                return false;
+            }
+
+            $prUser = trim((string)($order['pr_user'] ?? ''));
+            if ($prUser === '') {
+                return false;
+            }
+
+            $trustedContext = [
+                'admin_id' => $adminId,
+                'username' => $username,
+                'group_id' => $groupId,
+                'team_name' => $teamName,
+            ];
+            $visible = $this->getCheckOrderVisibleUsernames($trustedContext);
+            // 空范围绝不能解释为全员可见
+            if (!is_array($visible) || empty($visible)) {
+                return false;
+            }
+
+            return in_array($prUser, $visible, true);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
      * 检查订单可见业务员用户名（单一口径，供 Controller / 跟进只读桥接共用）
      * 特殊账号名单只维护在此，不在 ClientFollowService 再写一份。
      *
