@@ -208,10 +208,11 @@ class Index extends Common
             ->alias('l')
             ->join('crm_comment c', 'c.leads_id = l.id')
             ->join('admin a', 'c.user_id = a.admin_id')
-            ->field('l.id,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
+            ->field('l.id,l.pr_user,l.pr_user_id,l.status,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
             ->order('c.create_date desc')
             ->where(['l.pr_user' => Session::get('username')])
             ->limit(30)->select();
+        $result = PhonePrivacyService::maskClientList(is_array($result) ? $result : (array)$result);
         $this->assign('result', $result);
 
 

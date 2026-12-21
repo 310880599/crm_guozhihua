@@ -219,7 +219,7 @@ class ShippingApplyService
 
         $count = (int)(clone $query)->count('o.id');
         $rows = (clone $query)
-            ->field('o.id,o.order_no,o.cname,o.pr_user,o.team_name,o.money,o.order_time')
+            ->field('o.id,o.order_no,o.cname,o.pr_user,o.pr_user_id,o.team_name,o.money,o.order_time')
             ->order('o.order_time', 'desc')
             ->order('o.id', 'desc')
             ->page($page, $limit)
@@ -230,7 +230,7 @@ class ShippingApplyService
             $data[] = [
                 'id' => (int)($row['id'] ?? 0),
                 'order_no' => trim((string)($row['order_no'] ?? '')),
-                'cname' => trim((string)($row['cname'] ?? '')),
+                'cname' => (string)PhonePrivacyService::maskCustomerNameForShipping(trim((string)($row['cname'] ?? '')), (array)$row),
                 'pr_user' => trim((string)($row['pr_user'] ?? '')),
                 'team_name' => trim((string)($row['team_name'] ?? '')),
                 'money' => round((float)($row['money'] ?? 0), 2),
@@ -1130,7 +1130,7 @@ class ShippingApplyService
         }
 
         $rows = (clone $query)
-            ->field('id,apply_no,order_no,customer_name,applicant_name,order_amount,create_time,update_time,status')
+            ->field('id,order_id,apply_no,order_no,customer_name,applicant_name,order_amount,create_time,update_time,status')
             ->order('update_time', 'desc')
             ->order('id', 'desc')
             ->page($page, $limit)
@@ -1152,6 +1152,7 @@ class ShippingApplyService
             $id = (int)($row['id'] ?? 0);
             $data[] = [
                 'id' => $id,
+                '_mask_order_id' => (int)($row['order_id'] ?? 0),
                 'apply_no' => trim((string)($row['apply_no'] ?? '')),
                 'order_no' => trim((string)($row['order_no'] ?? '')),
                 'customer_name' => trim((string)($row['customer_name'] ?? '')),
@@ -1163,6 +1164,7 @@ class ShippingApplyService
                 'product_summary' => isset($summaryMap[$id]) ? $summaryMap[$id] : '',
             ];
         }
+        $data = PhonePrivacyService::maskShippingApplyList($data);
 
         return [
             'code' => 0,
@@ -6795,7 +6797,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_name')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -6833,6 +6835,7 @@ class ShippingApplyService
                 ];
             $data[] = [
                 'id' => $id,
+                '_mask_order_id' => (int)($row['order_id'] ?? 0),
                 'apply_no' => trim((string)($row['apply_no'] ?? '')),
                 'order_no' => trim((string)($row['order_no'] ?? '')),
                 'customer_name' => trim((string)($row['customer_name'] ?? '')),
@@ -6849,6 +6852,7 @@ class ShippingApplyService
                 'next_stage_text' => (string)($approverInfo['next_stage_text'] ?? ''),
             ];
         }
+        $data = PhonePrivacyService::maskShippingApplyList($data);
 
         return [
             'code' => 0,
@@ -6991,7 +6995,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -7027,6 +7031,7 @@ class ShippingApplyService
                 && in_array($status, self::FAILED_APPLY_LIST_STATUSES, true)) ? 1 : 0;
             $data[] = [
                 'id' => $id,
+                '_mask_order_id' => (int)($row['order_id'] ?? 0),
                 'apply_no' => trim((string)($row['apply_no'] ?? '')),
                 'order_no' => trim((string)($row['order_no'] ?? '')),
                 'customer_name' => trim((string)($row['customer_name'] ?? '')),
@@ -7045,6 +7050,7 @@ class ShippingApplyService
                 'can_delete' => $canDelete,
             ];
         }
+        $data = PhonePrivacyService::maskShippingApplyList($data);
 
         return [
             'code' => 0,
@@ -7283,7 +7289,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,approved_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name,team_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,approved_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name,team_name')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -7327,6 +7333,7 @@ class ShippingApplyService
                     ];
                 $data[] = [
                     'id' => $id,
+                    '_mask_order_id' => (int)($row['order_id'] ?? 0),
                     'apply_no' => trim((string)($row['apply_no'] ?? '')),
                     'order_no' => trim((string)($row['order_no'] ?? '')),
                     'customer_name' => trim((string)($row['customer_name'] ?? '')),
@@ -7347,6 +7354,7 @@ class ShippingApplyService
                     'next_stage_text' => (string)($approverInfo['next_stage_text'] ?? ''),
                 ];
             }
+            $data = PhonePrivacyService::maskShippingApplyList($data);
 
             return [
                 'code' => 0,
@@ -11878,7 +11886,7 @@ class ShippingApplyService
 
             $rows = (clone $query)
                 ->field(
-                    'a.id,a.apply_no,a.order_no,a.customer_name,a.applicant_id,a.applicant_name,'
+                    'a.id,a.order_id,a.apply_no,a.order_no,a.customer_name,a.applicant_id,a.applicant_name,'
                     . 'a.order_amount,a.shipping_date,a.submit_time,a.status,a.approval_round,a.approval_route,'
                     . 'MIN(t.id) AS pending_task_id,COUNT(t.id) AS matched_task_cnt,'
                     . 'MAX(t.approval_type) AS matched_approval_type'
@@ -11923,6 +11931,7 @@ class ShippingApplyService
             $status = (int)($row['status'] ?? 0);
             $data[] = [
                 'id' => $id,
+                '_mask_order_id' => (int)($row['order_id'] ?? 0),
                 'apply_no' => trim((string)($row['apply_no'] ?? '')),
                 'order_no' => trim((string)($row['order_no'] ?? '')),
                 'customer_name' => trim((string)($row['customer_name'] ?? '')),
@@ -11944,6 +11953,7 @@ class ShippingApplyService
                 'can_approve' => false,
             ];
         }
+        $data = PhonePrivacyService::maskShippingApplyList($data);
 
         return [
             'code' => 0,

@@ -749,7 +749,7 @@ class DataStatistics extends Common
                     'order_no' => (string)($order['order_no'] ?? ''),
                     'deal_time' => (string)($order['order_time'] ?? ''),
                     'order_time' => (string)($order['order_time'] ?? ''),
-                    'cname' => (string)($order['cname'] ?? ''),
+                    'cname' => (string)PhonePrivacyService::maskCustomerNameForOrder((string)($order['cname'] ?? ''), (array)$order),
                     'role_type' => $role,
                     'rate' => number_format($rateVal, 2, '.', ''),
                     'rate_display' => number_format($rateVal, 2, '.', '') . '%',
@@ -1338,10 +1338,11 @@ class DataStatistics extends Common
         }
 
         $rawOrderRows = (clone $baseQuery)
-            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,{$teamExpr} as team_name,money,profit,check_status")
+            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,pr_user_id,{$teamExpr} as team_name,money,profit,check_status")
             ->order('order_time desc,id desc')
             ->limit(20000)
             ->select();
+        $rawOrderRows = PhonePrivacyService::maskOrderList((array)$rawOrderRows);
         $rawRows = [];
         foreach ((array)$rawOrderRows as $row) {
             $rawRows[] = [
@@ -3081,6 +3082,23 @@ class DataStatistics extends Common
                 }
             }
 
+            $allSamples = [];
+            $sampleIndexMap = [];
+            foreach ($reasonDefs as $reasonKey => $reasonType) {
+                foreach ($groups[$reasonKey]['samples'] as $sIdx => $sampleRow) {
+                    $sampleIndexMap[] = [$reasonKey, $sIdx];
+                    $allSamples[] = $sampleRow;
+                }
+            }
+            if (!empty($allSamples)) {
+                $maskedSamples = PhonePrivacyService::maskClientList($allSamples);
+                foreach ($sampleIndexMap as $flatIdx => $pos) {
+                    if (isset($maskedSamples[$flatIdx]['kh_name'])) {
+                        $groups[$pos[0]]['samples'][$pos[1]]['kh_name'] = (string)$maskedSamples[$flatIdx]['kh_name'];
+                    }
+                }
+            }
+
             $data = [];
             $reasonStats = [];
             $total = 0;
@@ -3757,8 +3775,9 @@ class DataStatistics extends Common
             ];
         }
 
+        $ordersForRaw = PhonePrivacyService::maskOrderList((array)$orders);
         $rawRows = [];
-        foreach ((array)$orders as $r) {
+        foreach ($ordersForRaw as $r) {
             $jointIds = $service->parseJointPersonIds($r['joint_person'] ?? '');
             $jointNames = [];
             foreach ($jointIds as $jointId) {
@@ -4843,6 +4862,8 @@ class DataStatistics extends Common
             ->leftJoin('crm_inquiry ci', 'l.inquiry_id = ci.id')
             ->field([
                 'l.id as lead_id',
+                'l.pr_user_id as pr_user_id',
+                'l.status as status',
                 $teamExpr . ' as team_name',
                 "TRIM(IFNULL(l.pr_user, '')) as username",
                 $productExpr . ' as product_name',
@@ -4855,6 +4876,7 @@ class DataStatistics extends Common
             ->order('l.id desc')
             ->limit(20000)
             ->select();
+        $rawRowsRaw = PhonePrivacyService::maskClientList((array)$rawRowsRaw);
         $rawRows = [];
         foreach ((array)$rawRowsRaw as $row) {
             $rawRows[] = [

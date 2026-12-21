@@ -485,6 +485,15 @@ layui.use(['form', 'layer', 'jquery'], function () {
             if (!$('#phonePrivacyTip').length) {
                 $('#mainPhoneBox').after('<div id="phonePrivacyTip" class="layui-form-mid layui-word-aux">暂无完整号码查看权限，电话号码不可修改。</div>');
             }
+            var $khNameInput = $('input[name="kh_name"]');
+            $khNameInput.prop('readonly', true).attr('lay-verify', '').css({
+                'background-color': '#f5f5f5',
+                'color': '#666',
+                'cursor': 'not-allowed'
+            });
+            if (!$('#khNamePrivacyTip').length) {
+                $khNameInput.closest('.layui-input-4').after('<div id="khNamePrivacyTip" class="layui-form-mid layui-word-aux">暂无完整号码查看权限，客户名称不可修改。</div>');
+            }
         }
     })();
 

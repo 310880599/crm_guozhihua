@@ -33,6 +33,14 @@ class PhonePrivacyService
     /** @var array|null 仅 CLI 测试脚本注入 */
     private static $testIdentity = null;
 
+    /** @var array<string,string> 请求内已脱敏客户名称映射（防止嵌套重复脱敏，且不因原值含 * 跳过） */
+    private static $maskedNameRegistry = [];
+
+    /** @var array<string,bool> 请求内已脱敏结构化文本指纹映射 */
+    private static $maskedStructuredTextRegistry = [];
+
+    const MAX_MASKED_REGISTRY_SIZE = 4096;
+
     /**
      * 仅 CLI 测试环境使用，禁止在任何 Web 请求中调用。
      *
@@ -47,6 +55,22 @@ class PhonePrivacyService
         self::$testIdentity = $identity;
         self::$identityCache = null;
         self::$identityCacheKey = '';
+        self::$maskedNameRegistry = [];
+        self::$maskedStructuredTextRegistry = [];
+    }
+
+    /**
+     * 仅 CLI 测试环境清理重复脱敏防线缓存。
+     *
+     * @return void
+     */
+    public static function resetMaskedNameGuardForTest()
+    {
+        if (PHP_SAPI !== 'cli' && PHP_SAPI !== 'phpdbg') {
+            throw new \RuntimeException('PhonePrivacyService::resetMaskedNameGuardForTest() is only allowed in CLI test environment.');
+        }
+        self::$maskedNameRegistry = [];
+        self::$maskedStructuredTextRegistry = [];
     }
 
     public static function applyPrivateNoStoreHeaders()
@@ -261,6 +285,113 @@ class PhonePrivacyService
         return self::canViewFullShippingPhone($orderRow);
     }
 
+    public static function canEditClientName($clientRow)
+    {
+        return self::canEditClientPhone($clientRow);
+    }
+
+    public static function canEditOrderName($orderRow)
+    {
+        return self::canEditOrderPhone($orderRow);
+    }
+
+    /**
+     * 客户名称数字脱敏（累计 ASCII 数字 0-9，仅隐藏第 4~7 位）：
+     * - 0~3 位数字：原样保留
+     * - 4 位：隐藏第 4 位
+     * - 5 位：隐藏第 4~5 位
+     * - 6 位：隐藏第 4~6 位
+     * - >=7 位：仅隐藏第 4~7 位，第 8 位及以后原样保留
+     * - 非 ASCII 数字（中英文、空格、横杠、标点、原始星号、全角/Unicode数字）不计数且原样保留
+     *
+     * @param mixed $name
+     * @return mixed
+     */
+    public static function maskCustomerName($name)
+    {
+        if ($name === null) {
+            return null;
+        }
+        $text = (string)$name;
+        if ($text === '') {
+            return '';
+        }
+        $digitIndex = 0;
+        $masked = preg_replace_callback(
+            '/[0-9]/',
+            function ($m) use (&$digitIndex) {
+                $digitIndex++;
+                if ($digitIndex >= 4 && $digitIndex <= 7) {
+                    return '*';
+                }
+                return $m[0];
+            },
+            $text
+        );
+        return is_string($masked) ? $masked : $text;
+    }
+
+    /**
+     * 按显式身份与客户归属判断并脱敏单个客户名称。
+     *
+     * @param mixed $name
+     * @param mixed $clientRow
+     * @param array $identity
+     * @return mixed
+     */
+    public static function maskCustomerNameForIdentity($name, $clientRow, array $identity)
+    {
+        if (self::canViewFullClientPhoneForIdentity(is_array($clientRow) ? $clientRow : [], $identity)) {
+            return $name;
+        }
+        return self::maskCustomerName($name);
+    }
+
+    /**
+     * 按当前会话身份与客户归属判断并脱敏单个客户名称。
+     *
+     * @param mixed $name
+     * @param mixed $clientRow
+     * @return mixed
+     */
+    public static function maskCustomerNameForClient($name, $clientRow)
+    {
+        if (self::canViewFullClientPhone(is_array($clientRow) ? $clientRow : [])) {
+            return $name;
+        }
+        return self::maskCustomerName($name);
+    }
+
+    /**
+     * 按当前会话身份与订单归属判断并脱敏单个订单客户名称。
+     *
+     * @param mixed $name
+     * @param mixed $orderRow
+     * @return mixed
+     */
+    public static function maskCustomerNameForOrder($name, $orderRow)
+    {
+        if (self::canViewFullOrderPhone(is_array($orderRow) ? $orderRow : [])) {
+            return $name;
+        }
+        return self::maskCustomerName($name);
+    }
+
+    /**
+     * 按当前会话身份与发货关联订单归属判断并脱敏单个客户名称。
+     *
+     * @param mixed $name
+     * @param mixed $orderRow
+     * @return mixed
+     */
+    public static function maskCustomerNameForShipping($name, $orderRow)
+    {
+        if (self::canViewFullShippingPhone(is_array($orderRow) ? $orderRow : [])) {
+            return $name;
+        }
+        return self::maskCustomerName($name);
+    }
+
     public static function isMaskedPhoneValue($value)
     {
         if ($value === null) {
@@ -446,6 +577,11 @@ class PhonePrivacyService
             return '';
         }
 
+        $rawHash = hash('sha256', $raw);
+        if (isset(self::$maskedStructuredTextRegistry[$rawHash])) {
+            return $raw;
+        }
+
         $trimmed = trim($raw);
         if ($trimmed !== '' && ($trimmed[0] === '{' || $trimmed[0] === '[')) {
             $decoded = json_decode($raw, true);
@@ -453,6 +589,7 @@ class PhonePrivacyService
                 $maskedArr = self::maskStructuredArray($decoded);
                 $encoded = json_encode($maskedArr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 if (is_string($encoded)) {
+                    self::rememberMaskedStructuredText($raw, $encoded);
                     return $encoded;
                 }
             }
@@ -470,7 +607,33 @@ class PhonePrivacyService
             return self::SAFE_MASK;
         }
 
-        return self::replacePhoneTokens($labeled);
+        // 系统固定结构化客户名称模板：客户[xxx]
+        $labeled = preg_replace_callback(
+            '/客户\[([^\]\r\n]+)\]/u',
+            function ($m) {
+                return '客户[' . self::maskCustomerName($m[1]) . ']';
+            },
+            $labeled
+        );
+        if (!is_string($labeled)) {
+            return self::SAFE_MASK;
+        }
+
+        // 系统固定结构化客户名称模板：客户名称:xxx / 客户名称：xxx
+        $labeled = preg_replace_callback(
+            '/(客户名称)(：|:)([^,，;；\r\n\]\[]+?)(?=\s*\[超级管理员操作\]|\s*(?:,|，|;|；|$|\r|\n))/u',
+            function ($m) {
+                return $m[1] . $m[2] . self::maskCustomerName($m[3]);
+            },
+            $labeled
+        );
+        if (!is_string($labeled)) {
+            return self::SAFE_MASK;
+        }
+
+        $result = self::replacePhoneTokens($labeled);
+        self::rememberMaskedStructuredText($raw, $result);
+        return $result;
     }
 
     public static function maskClientRowForIdentity(array $row, array $identity): array
@@ -524,6 +687,13 @@ class PhonePrivacyService
         foreach (['contact', 'cphone', 'phone', 'client_phone'] as $field) {
             if (array_key_exists($field, $out)) {
                 $out[$field] = self::maskPhoneListValue($out[$field]);
+            }
+        }
+        $orderId = (int)($out['id'] ?? ($out['order_id'] ?? 0));
+        foreach (['cname', 'kh_name', 'customer_name'] as $nameField) {
+            if (array_key_exists($nameField, $out)) {
+                $scopeKey = self::buildRowNameScopeKey('order', $out, $nameField, $orderId);
+                $out[$nameField] = self::maskCustomerNameScoped($out[$nameField], $scopeKey);
             }
         }
         return $out;
@@ -620,10 +790,22 @@ class PhonePrivacyService
                 }
             }
             if (!self::canViewFullClientPhone($judgeRow)) {
-                if ($isListRow && array_key_exists(2, $row)) {
-                    $row[2] = self::maskPhoneListValue($row[2]);
-                } elseif (array_key_exists('contact_text', $row)) {
-                    $row['contact_text'] = self::maskPhoneListValue($row['contact_text']);
+                if ($isListRow) {
+                    if (array_key_exists(1, $row)) {
+                        $nameScope = self::buildRowNameScopeKey('inquiry_export', $row, '1', $leadId);
+                        $row[1] = self::maskCustomerNameScoped($row[1], $nameScope);
+                    }
+                    if (array_key_exists(2, $row)) {
+                        $row[2] = self::maskPhoneListValue($row[2]);
+                    }
+                } else {
+                    if (array_key_exists('kh_name', $row)) {
+                        $nameScope = self::buildRowNameScopeKey('inquiry_export', $row, 'kh_name', $leadId);
+                        $row['kh_name'] = self::maskCustomerNameScoped($row['kh_name'], $nameScope);
+                    }
+                    if (array_key_exists('contact_text', $row)) {
+                        $row['contact_text'] = self::maskPhoneListValue($row['contact_text']);
+                    }
                 }
             }
             $out[$key] = $row;
@@ -673,6 +855,10 @@ class PhonePrivacyService
                 }
                 if (array_key_exists('repeat_info', $copy)) {
                     $copy['repeat_info'] = self::maskStructuredText($copy['repeat_info']);
+                }
+                if (array_key_exists('kh_name', $copy)) {
+                    $nameScope = self::buildRowNameScopeKey('conflict', $copy, 'kh_name', $leadId);
+                    $copy['kh_name'] = self::maskCustomerNameScoped($copy['kh_name'], $nameScope);
                 }
             }
             unset($copy['vdigits'], $copy['contact_value']);
@@ -765,13 +951,84 @@ class PhonePrivacyService
     public static function maskShippingHeader(array $header, $orderRow)
     {
         $out = $header;
-        if (self::canViewFullShippingPhone(is_array($orderRow) ? $orderRow : [])) {
+        $orderRowArr = is_array($orderRow) ? $orderRow : [];
+        if (self::canViewFullShippingPhone($orderRowArr)) {
             return $out;
         }
         foreach (['customer_phone', 'receiver_phone', 'default_receiver_phone', 'contact', 'cphone'] as $field) {
             if (array_key_exists($field, $out)) {
                 $out[$field] = self::maskPhoneListValue($out[$field]);
             }
+        }
+        $scopePrefix = array_key_exists('apply_no', $out) ? 'ship_apply' : 'ship_header';
+        $scopeId = (int)($out['id'] ?? ($orderRowArr['id'] ?? ($out['order_id'] ?? 0)));
+        foreach (['customer_name', 'cname'] as $nameField) {
+            if (array_key_exists($nameField, $out)) {
+                $scopeKey = self::buildRowNameScopeKey($scopePrefix, $out, $nameField, $scopeId);
+                $out[$nameField] = self::maskCustomerNameScoped($out[$nameField], $scopeKey);
+            }
+        }
+        if (array_key_exists('header_json', $out) && is_string($out['header_json']) && trim($out['header_json']) !== '') {
+            $decoded = json_decode($out['header_json'], true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $maskedDecoded = self::maskShippingHeader($decoded, $orderRowArr);
+                $encoded = json_encode($maskedDecoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+                if (is_string($encoded)) {
+                    $out['header_json'] = $encoded;
+                }
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * 批量脱敏发货申请列表（按关联订单 order_id 批量加载订单负责人，零 N+1）。
+     *
+     * @param mixed $rows
+     * @return mixed
+     */
+    public static function maskShippingApplyList($rows)
+    {
+        if (!is_array($rows)) {
+            return $rows;
+        }
+        $orderIds = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $oid = (int)($row['_mask_order_id'] ?? ($row['order_id'] ?? 0));
+            if ($oid > 0) {
+                $orderIds[] = $oid;
+            }
+        }
+        $ownerMap = self::loadOrderOwnerMap($orderIds);
+        $out = [];
+        foreach ($rows as $key => $row) {
+            if (!is_array($row)) {
+                $out[$key] = $row;
+                continue;
+            }
+            $copy = $row;
+            $oid = (int)($copy['_mask_order_id'] ?? ($copy['order_id'] ?? 0));
+            $hasTempKey = array_key_exists('_mask_order_id', $copy);
+            if ($hasTempKey) {
+                unset($copy['_mask_order_id']);
+            }
+            $orderRow = [
+                'id' => $oid,
+                'pr_user_id' => ($oid > 0 && isset($ownerMap[$oid])) ? (int)$ownerMap[$oid] : 0,
+            ];
+            if (!self::canViewFullShippingPhone($orderRow)) {
+                $applyId = (int)($copy['id'] ?? 0);
+                foreach (['customer_name', 'cname'] as $nameField) {
+                    if (array_key_exists($nameField, $copy)) {
+                        $scopeKey = self::buildRowNameScopeKey('ship_apply_list', $copy, $nameField, $applyId);
+                        $copy[$nameField] = self::maskCustomerNameScoped($copy[$nameField], $scopeKey);
+                    }
+                }
+            }
+            $out[$key] = $copy;
         }
         return $out;
     }
@@ -1082,6 +1339,9 @@ class PhonePrivacyService
             'default_receiver_phone', 'cphone', 'mobile', 'tel',
             '主电话', '辅助电话', '电话', '手机号', '联系电话', '客户电话', '收货电话',
         ];
+        $customerNameKeys = [
+            'kh_name', 'cname', 'client_name', 'customer_name', 'custname', '客户名称',
+        ];
         $out = [];
         foreach ($data as $key => $val) {
             $keyStr = is_string($key) ? trim($key) : '';
@@ -1089,6 +1349,11 @@ class PhonePrivacyService
             $isPhoneKey = ($keyStr !== '') && (in_array($keyLower, $phoneKeys, true) || in_array($keyStr, $phoneKeys, true));
             if ($isPhoneKey) {
                 $out[$key] = self::maskPhoneListValue($val);
+                continue;
+            }
+            $isCustomerNameKey = ($keyStr !== '') && (in_array($keyLower, $customerNameKeys, true) || in_array($keyStr, $customerNameKeys, true));
+            if ($isCustomerNameKey && (is_string($val) || is_numeric($val))) {
+                $out[$key] = self::maskCustomerName($val);
                 continue;
             }
             if ($keyStr === '联系方式' && is_array($val)) {
@@ -1173,7 +1438,83 @@ class PhonePrivacyService
         if (array_key_exists('whatsapp', $row) && self::looksLikePhoneToken($row['whatsapp'])) {
             $row['whatsapp'] = self::maskPhone($row['whatsapp']);
         }
+        $clientId = self::resolveClientIdFromRow($row, 'id');
+        foreach (['kh_name', 'kh_name_display', 'client_name', 'xs_name'] as $nameField) {
+            if (array_key_exists($nameField, $row)) {
+                $scopeKey = self::buildRowNameScopeKey('client', $row, $nameField, $clientId);
+                $row[$nameField] = self::maskCustomerNameScoped($row[$nameField], $scopeKey);
+            }
+        }
         return $row;
+    }
+
+    /**
+     * 作用域内幂等脱敏客户名称：
+     * 仅跳过“同一作用域此前已由本服务脱敏生成的精确结果”，绝不因原始字符串含 '*' 而跳过。
+     *
+     * @param mixed  $value
+     * @param string $scopeKey
+     * @return mixed
+     */
+    private static function maskCustomerNameScoped($value, string $scopeKey)
+    {
+        if ($value === null) {
+            return null;
+        }
+        $text = (string)$value;
+        if ($text === '') {
+            return '';
+        }
+        if (isset(self::$maskedNameRegistry[$scopeKey]) && self::$maskedNameRegistry[$scopeKey] === $text) {
+            return $text;
+        }
+        $masked = self::maskCustomerName($text);
+        if (is_string($masked) && $masked !== $text) {
+            if (count(self::$maskedNameRegistry) >= self::MAX_MASKED_REGISTRY_SIZE) {
+                self::$maskedNameRegistry = [];
+            }
+            self::$maskedNameRegistry[$scopeKey] = $masked;
+        }
+        return $masked;
+    }
+
+    /**
+     * 生成行级客户名称作用域键（优先实体主键；无主键时基于非名称字段生成确定性指纹）。
+     *
+     * @param string $scope
+     * @param array  $row
+     * @param string $field
+     * @param int    $entityId
+     * @return string
+     */
+    private static function buildRowNameScopeKey(string $scope, array $row, string $field, int $entityId = 0): string
+    {
+        if ($entityId > 0) {
+            return $scope . ':' . $entityId . ':' . $field;
+        }
+        $nameFields = ['kh_name', 'kh_name_display', 'client_name', 'xs_name', 'cname', 'customer_name', 'custname'];
+        $sig = [];
+        foreach ($row as $k => $v) {
+            if (in_array((string)$k, $nameFields, true) || $k === 1) {
+                continue;
+            }
+            if (is_scalar($v) || $v === null) {
+                $sig[(string)$k] = $v;
+            }
+        }
+        ksort($sig);
+        return $scope . ':0:' . $field . ':' . md5(json_encode($sig, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+    }
+
+    private static function rememberMaskedStructuredText(string $raw, string $masked): void
+    {
+        if ($masked === $raw) {
+            return;
+        }
+        if (count(self::$maskedStructuredTextRegistry) >= self::MAX_MASKED_REGISTRY_SIZE) {
+            self::$maskedStructuredTextRegistry = [];
+        }
+        self::$maskedStructuredTextRegistry[hash('sha256', $masked)] = true;
     }
 
     private static function fillClientOwnerFields(array $rows, $idField)

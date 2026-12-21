@@ -1126,23 +1126,20 @@ class Order extends Common
             $data = [];
             $data['contact']          = $cleanContact;        // 客户联系方式（已清洗）
             $data['cname']            = Request::param('cname', '');       // 客户名称
-            
-            // 如果cname为空，尝试从已查询的客户信息中获取
-            if (empty($data['cname']) && $custinfo && !empty($custinfo['kh_name'])) {
-                $data['cname'] = $custinfo['kh_name'];
-            }
-            
-            // 如果cname仍然为空，尝试再次查询（防止前面验证失败的情况）
-            if (empty($data['cname']) && !empty($contact)) {
-                // 查找客户信息
+
+            // 服务端优先从可信客户记录取得原始客户名称，防止脱敏展示名或篡改参数入库
+            $trustedCustForName = $custinfo;
+            if ((empty($trustedCustForName) || empty($trustedCustForName['kh_name'])) && !empty($contact)) {
                 $coninfo = Db::name('crm_contacts')->where('is_delete', 0)->where('contact_value', $contact)->find();
-                
                 if ($coninfo && !empty($coninfo['leads_id'])) {
                     $tempCustinfo = Db::name('crm_leads')->where('id', $coninfo['leads_id'])->find();
                     if ($tempCustinfo && !empty($tempCustinfo['kh_name'])) {
-                        $data['cname'] = $tempCustinfo['kh_name'];
+                        $trustedCustForName = $tempCustinfo;
                     }
                 }
+            }
+            if ($trustedCustForName && !empty($trustedCustForName['kh_name'])) {
+                $data['cname'] = (string)$trustedCustForName['kh_name'];
             }
             
             // 如果cname仍然为空，返回错误
@@ -2000,7 +1997,8 @@ class Order extends Common
                 $res['leads_id'] = (int)$custinfo['id'];
                 $titleCheck = OrderService::checkClientPhonePositionTitleComplete($custinfo['id']);
                 $res['position_title_completed'] = !empty($titleCheck['ok']) ? 1 : 0;
-                $res['custname'] = $custinfo['kh_name'];
+                $displayCustName = (string)PhonePrivacyService::maskCustomerNameForClient($custinfo['kh_name'] ?? '', $custinfo);
+                $res['custname'] = $displayCustName;
                 $res['kh_username'] = $custinfo['kh_username'];
                 $res['source'] = $sourceName;  // 返回来源名称（通过端口反查的渠道）
                 $res['pr_user'] = $custinfo['pr_user'];
@@ -2056,9 +2054,9 @@ class Order extends Common
                 
                 // 构建提示信息（将"所属运营"改为"所属端口"）
                 if ($isSuccess) {
-                    $res['msg'] = "【该客户已成交，将创建新订单】客户名称:" . $custinfo['kh_name'] . "询盘来源：" . $sourceName . ",所属业务员:" . $custinfo['pr_user'] . ",所属端口:" . $portName;
+                    $res['msg'] = "【该客户已成交，将创建新订单】客户名称:" . $displayCustName . "询盘来源：" . $sourceName . ",所属业务员:" . $custinfo['pr_user'] . ",所属端口:" . $portName;
                 } else {
-                    $res['msg'] = "客户名称:" . $custinfo['kh_name'] . "询盘来源：" . $sourceName . ",所属业务员:" . $custinfo['pr_user'] . ",所属端口:" . $portName;
+                    $res['msg'] = "客户名称:" . $displayCustName . "询盘来源：" . $sourceName . ",所属业务员:" . $custinfo['pr_user'] . ",所属端口:" . $portName;
                 }
             } else {
                 $res['code'] = 0;
@@ -2397,20 +2395,27 @@ class Order extends Common
             $data = [];
             $data['contact']          = $cleanContact;        // 客户联系方式（已清洗）
             $data['cname']            = Request::param('cname', '');          // 客户名称
+            $originalOrderCname       = (string)($existingOrderForPhone['cname'] ?? '');
 
-            if (empty($data['cname']) && $custinfo && !empty($custinfo['kh_name'])) {
-                $data['cname'] = $custinfo['kh_name'];
-            }
-
-            if (empty($data['cname']) && !empty($contact)) {
+            $trustedCustForName = $custinfo;
+            if ((empty($trustedCustForName) || empty($trustedCustForName['kh_name'])) && !empty($contact)) {
                 $coninfo = Db::name('crm_contacts')->where('is_delete', 0)->where('contact_value', $contact)->find();
-
                 if ($coninfo && !empty($coninfo['leads_id'])) {
                     $tempCustinfo = Db::name('crm_leads')->where('id', $coninfo['leads_id'])->find();
                     if ($tempCustinfo && !empty($tempCustinfo['kh_name'])) {
-                        $data['cname'] = $tempCustinfo['kh_name'];
+                        $trustedCustForName = $tempCustinfo;
                     }
                 }
+            }
+
+            if (!$canEditOrderPhone) {
+                $data['cname'] = $originalOrderCname !== ''
+                    ? $originalOrderCname
+                    : (($trustedCustForName && !empty($trustedCustForName['kh_name'])) ? (string)$trustedCustForName['kh_name'] : $originalOrderCname);
+            } elseif ($trustedCustForName && !empty($trustedCustForName['kh_name'])) {
+                $data['cname'] = (string)$trustedCustForName['kh_name'];
+            } elseif ($originalOrderCname !== '' && $data['cname'] === PhonePrivacyService::maskCustomerName($originalOrderCname)) {
+                $data['cname'] = $originalOrderCname;
             }
 
             if (empty($data['cname'])) {
@@ -2892,6 +2897,16 @@ class Order extends Common
                     if (array_key_exists('cphone', $data)) {
                         $data['cphone'] = $lockedOrderForPhone['cphone'] ?? null;
                     }
+                }
+
+                // 事务锁内复核客户名称编辑权限：无权修改或并发丧失权限时强制保留订单原始 cname
+                $lockedOrderCname = (string)($lockedOrderForPhone['cname'] ?? '');
+                if (!$canEditOrderPhone || !PhonePrivacyService::canEditOrderName($lockedOrderForPhone)) {
+                    $data['cname'] = $lockedOrderCname;
+                } elseif ($trustedCustForName && !empty($trustedCustForName['kh_name'])) {
+                    $data['cname'] = (string)$trustedCustForName['kh_name'];
+                } elseif ($lockedOrderCname !== '' && (string)($data['cname'] ?? '') === PhonePrivacyService::maskCustomerName($lockedOrderCname)) {
+                    $data['cname'] = $lockedOrderCname;
                 }
 
                 // 更新订单主表数据（含 from=draft 时的 check_status 提审字段）
@@ -5403,6 +5418,12 @@ class Order extends Common
         $draftRow = is_array($order) ? $order : [];
         if (!PhonePrivacyService::canViewFullOrderPhone($draftRow)) {
             $formData['contact'] = PhonePrivacyService::maskPhoneListValue($formData['contact'] ?? '');
+            $formData['cname'] = PhonePrivacyService::maskCustomerName($formData['cname'] ?? '');
+        } elseif (!empty($formData['cname']) && !empty($formData['contact'])) {
+            $linkedClient = PhonePrivacyService::resolveClientRowByContactValue($formData['contact']);
+            if (is_array($linkedClient) && !PhonePrivacyService::canViewFullClientPhone($linkedClient)) {
+                $formData['cname'] = PhonePrivacyService::maskCustomerName($formData['cname']);
+            }
         }
         return json(['code' => 0, 'msg' => 'ok', 'data' => ['id' => $id, 'formData' => $formData]]);
     }
@@ -5565,7 +5586,27 @@ class Order extends Common
         if (PhonePrivacyService::containsMaskedPhone($data['contact'])) {
             $data['contact'] = $originalDraftContact;
         }
-        $data['cname']            = Request::param('cname', '');
+        $originalDraftCname = (string)($draftOrderForPhone['cname'] ?? '');
+        $submittedDraftCname = (string)Request::param('cname', '');
+        $trustedDraftCustName = '';
+        if (!empty($data['contact']) && !PhonePrivacyService::containsMaskedPhone($data['contact'])) {
+            $draftCon = Db::name('crm_contacts')->where('is_delete', 0)->where('contact_value', $data['contact'])->field('leads_id')->find();
+            if (!empty($draftCon['leads_id'])) {
+                $draftLead = Db::name('crm_leads')->where('id', (int)$draftCon['leads_id'])->field('id,kh_name')->find();
+                if (!empty($draftLead['kh_name'])) {
+                    $trustedDraftCustName = (string)$draftLead['kh_name'];
+                }
+            }
+        }
+        if (!$canEditDraftPhone) {
+            $data['cname'] = $originalDraftCname;
+        } elseif ($trustedDraftCustName !== '') {
+            $data['cname'] = $trustedDraftCustName;
+        } elseif ($originalDraftCname !== '' && $submittedDraftCname === PhonePrivacyService::maskCustomerName($originalDraftCname)) {
+            $data['cname'] = $originalDraftCname;
+        } else {
+            $data['cname'] = $submittedDraftCname;
+        }
         $data['customer_type_flag'] = in_array(Request::param('customer_type_flag'), ['0', '1']) ? (int)Request::param('customer_type_flag') : 0;
         $data['client_company']   = Request::param('client_company', '');
         $data['province']         = Request::param('province', '');
@@ -5764,6 +5805,14 @@ class Order extends Common
                 || PhonePrivacyService::containsMaskedPhone($data['contact'] ?? '')
             ) {
                 $data['contact'] = (string)($lockedDraft['contact'] ?? '');
+            }
+            $lockedDraftCname = (string)($lockedDraft['cname'] ?? '');
+            if (!PhonePrivacyService::canEditOrderName($lockedDraft)) {
+                $data['cname'] = $lockedDraftCname;
+            } elseif ($trustedDraftCustName !== '') {
+                $data['cname'] = $trustedDraftCustName;
+            } elseif ($lockedDraftCname !== '' && (string)($data['cname'] ?? '') === PhonePrivacyService::maskCustomerName($lockedDraftCname)) {
+                $data['cname'] = $lockedDraftCname;
             }
             $affected = Db::name('crm_client_order')
                 ->where('id', $draftId)

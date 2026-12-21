@@ -952,6 +952,7 @@ class Liberum extends Common{
         $limit = input('limit') ?: config('pageSize');
         $keyword = input('keyword/a', []);
         $list = model('liberum')->getLiberumPageList($page, $limit, $keyword);
+        $list['data'] = PhonePrivacyService::maskClientList($list['data'] ?? []);
         return ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
     }
 

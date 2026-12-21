@@ -415,7 +415,7 @@ class OrderService
             'data' => [
                 'order_id' => $orderId,
                 'leads_id' => $leadsId,
-                'kh_name' => (string)($client['kh_name'] ?? ''),
+                'kh_name' => (string)PhonePrivacyService::maskCustomerNameForClient((string)($client['kh_name'] ?? ''), $client),
                 'pr_user' => (string)($client['pr_user'] ?? ''),
                 'can_read_follow' => true,
                 'can_write_follow' => $writeRole !== '',
@@ -505,7 +505,7 @@ class OrderService
             'data' => [
                 'order_id' => $orderId,
                 'leads_id' => $leadsId,
-                'kh_name' => (string)($client['kh_name'] ?? ''),
+                'kh_name' => (string)PhonePrivacyService::maskCustomerNameForClient((string)($client['kh_name'] ?? ''), $client),
                 'pr_user' => (string)($client['pr_user'] ?? ''),
                 'can_read_follow' => true,
                 'can_write_follow' => $writeRole !== '',

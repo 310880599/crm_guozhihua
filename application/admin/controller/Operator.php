@@ -302,6 +302,9 @@ $this->assign('adminResult', $adminResult);
         }
         $row['joint_person_names'] = $names ? implode('、', $names) : '';
         unset($row['_joint_ids']);
+        if (isset($row['contact']) && is_array($row['contact'])) {
+            $row['contact'] = OperatorInquiryExportService::formatInquiryContactList($row['contact']);
+        }
     }
     unset($row);
     $rows = PhonePrivacyService::maskClientList($rows);
@@ -533,6 +536,9 @@ $this->assign('adminResult', $adminResult);
     public function dialogue()
     {
         $result = Db::table('crm_leads')->where(['id' => Request::param('id')])->find();
+        if (is_array($result)) {
+            $result = PhonePrivacyService::maskClientRow($result);
+        }
         $result['comment'] = Db::table('crm_comment')->alias('com')->join('admin adm', 'com.user_id = adm.admin_id')->where(['leads_id' => Request::param('id')])->field('com.*,adm.username,adm.avatar')->select();
         foreach ($result['comment'] as $k => $v) {
             $result['comment'][$k]['reply'] = Db::table('crm_reply')->where(['comment_id' => $v['id']])->select();
@@ -655,13 +661,14 @@ $this->assign('adminResult', $adminResult);
             ->alias('l')
             ->join('crm_comment c', 'c.leads_id = l.id')
             ->join('admin a', 'c.user_id = a.admin_id')
-            ->field('l.id,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
+            ->field('l.id,l.pr_user,l.pr_user_id,l.status,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
             ->order('c.create_date desc')
                     ->where('l.inquiry_id', $current_admin_info['inquiry_id'])
                     ->whereRaw($port_where)
             ->limit(10)->select();
             }
         }
+        $result = PhonePrivacyService::maskClientList(is_array($result) ? $result : (array)$result);
         $this->assign('result', $result);
 
         //管理员
@@ -2678,7 +2685,7 @@ $this->assign('adminResult', $adminResult);
         $extra = ['pr_user' => $username];
         $orders_query = $this->buildPerformanceOrderQuery($timebucket, $at_time, $extra, '', $month_keys);
         $orders = $orders_query
-            ->field('id,order_time,cname,money,profit')
+            ->field('id,order_time,cname,money,profit,pr_user_id')
             ->order('order_time desc,id desc')
             ->limit(1000)
             ->select();
@@ -2695,7 +2702,7 @@ $this->assign('adminResult', $adminResult);
 
             $result[] = [
                 'order_time' => $order['order_time'] ?: '',
-                'cname'      => $order['cname'] ?: '',
+                'cname'      => (string)PhonePrivacyService::maskCustomerNameForOrder($order['cname'] ?: '', (array)$order),
                 'money'      => number_format($money_val, 2),
                 'profit'     => number_format($profit_val, 2),
             ];
@@ -5484,8 +5491,9 @@ $this->assign('adminResult', $adminResult);
             ];
         }
 
+        $ordersForRaw = PhonePrivacyService::maskOrderList((array)$orders);
         $rawRows = [];
-        foreach ((array)$orders as $r) {
+        foreach ($ordersForRaw as $r) {
             $jointIds = $service->parseJointPersonIds($r['joint_person'] ?? '');
             $jointNames = [];
             foreach ($jointIds as $jointId) {
@@ -5632,10 +5640,11 @@ $this->assign('adminResult', $adminResult);
         }
 
         $rawOrderRows = (clone $baseQuery)
-            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,{$teamExpr} as team_name,money,profit,check_status")
+            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,pr_user_id,{$teamExpr} as team_name,money,profit,check_status")
             ->order('order_time desc,id desc')
             ->limit(20000)
             ->select();
+        $rawOrderRows = PhonePrivacyService::maskOrderList((array)$rawOrderRows);
         $rawRows = [];
         foreach ((array)$rawOrderRows as $row) {
             $rawRows[] = [
@@ -6138,6 +6147,8 @@ $this->assign('adminResult', $adminResult);
             ->leftJoin('crm_inquiry ci', 'l.inquiry_id = ci.id')
             ->field([
                 'l.id as lead_id',
+                'l.pr_user_id as pr_user_id',
+                'l.status as status',
                 $teamExpr . ' as team_name',
                 "TRIM(IFNULL(l.pr_user, '')) as username",
                 $productExpr . ' as product_name',
@@ -6150,6 +6161,7 @@ $this->assign('adminResult', $adminResult);
             ->order('l.id desc')
             ->limit(20000)
             ->select();
+        $rawRowsRaw = PhonePrivacyService::maskClientList((array)$rawRowsRaw);
         $rawRows = [];
         foreach ((array)$rawRowsRaw as $row) {
             $rawRows[] = [
@@ -6714,6 +6726,23 @@ $this->assign('adminResult', $adminResult);
                         'source_port' => isset($row['source_port']) ? (string)$row['source_port'] : '',
                         'oper_user' => isset($row['oper_user']) ? (string)$row['oper_user'] : '',
                     ];
+                }
+            }
+
+            $allSamples = [];
+            $sampleIndexMap = [];
+            foreach ($reasonDefs as $reasonKey => $reasonType) {
+                foreach ($groups[$reasonKey]['samples'] as $sIdx => $sampleRow) {
+                    $sampleIndexMap[] = [$reasonKey, $sIdx];
+                    $allSamples[] = $sampleRow;
+                }
+            }
+            if (!empty($allSamples)) {
+                $maskedSamples = PhonePrivacyService::maskClientList($allSamples);
+                foreach ($sampleIndexMap as $flatIdx => $pos) {
+                    if (isset($maskedSamples[$flatIdx]['kh_name'])) {
+                        $groups[$pos[0]]['samples'][$pos[1]]['kh_name'] = (string)$maskedSamples[$flatIdx]['kh_name'];
+                    }
                 }
             }
 

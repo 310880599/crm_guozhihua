@@ -613,7 +613,88 @@ class OperatorInquiryExportService
     }
 
     /**
-     * 批量加载本批 leads 的联系方式并格式化为 Client::getContactAttr 完全一致的字符串数组。
+     * 格式化「运营管理 → 我的询盘」单条联系方式显示标签（供列表接口与队列 XLSX 导出共用）。
+     *
+     * 口径说明：
+     * - contact_type = 1：内贸 CRM 固定为主电话，展示为“主电话：{号码}”；
+     * - contact_type = 3：内贸 CRM 表单与导入均将辅助电话写入 contact_type=3（无国家区号 extra 且为 11 位数字），
+     *   仅当符合国内辅助电话形态（extra 为空且号码为 11 位纯数字或对应 3+4*+4 脱敏形态）时展示为“辅助电话：{号码}”；
+     *   若历史数据存在带国际区号或非 11 位形态的真正 WhatsApp，则保留原 whatsapp:{值} 标签，避免误标；
+     * - 其他类型（如 email / wechat / ali_id 等）保持原“{typeName}:{值}”格式不变。
+     *
+     * @param int    $contactType
+     * @param string $contactExtra
+     * @param string $contactValue
+     * @param array  $contactTypeMap contact_type(int) => english_key(string)
+     * @return string
+     */
+    public static function formatInquiryContactItem(
+        int $contactType,
+        string $contactExtra,
+        string $contactValue,
+        array $contactTypeMap = []
+    ): string {
+        $fullValue = $contactExtra . $contactValue;
+        if ($contactType === 1) {
+            return '主电话：' . $fullValue;
+        }
+        if ($contactType === 3 && self::isDomesticAuxPhoneValue($contactExtra, $contactValue)) {
+            return '辅助电话：' . $fullValue;
+        }
+        if (empty($contactTypeMap)) {
+            $contactTypeMap = array_flip(ControllerClient::CONTACT_MAP);
+        }
+        $typeName = isset($contactTypeMap[$contactType]) ? (string)$contactTypeMap[$contactType] : '';
+        return $typeName . ':' . $fullValue;
+    }
+
+    /**
+     * 将「我的询盘」行内由 Client::getContactAttr 生成的联系方式字符串数组，
+     * 统一转换为面向员工的中文显示标签（保留原有顺序与非主/辅电话条目）。
+     *
+     * @param mixed $contacts
+     * @return mixed
+     */
+    public static function formatInquiryContactList($contacts)
+    {
+        if (!is_array($contacts)) {
+            return $contacts;
+        }
+        $contactTypeMap = array_flip(ControllerClient::CONTACT_MAP);
+        $formatted = [];
+        foreach ($contacts as $entry) {
+            if (!is_string($entry)) {
+                $formatted[] = $entry;
+                continue;
+            }
+            if (strpos($entry, 'phone:') === 0) {
+                $formatted[] = self::formatInquiryContactItem(1, '', substr($entry, 6), $contactTypeMap);
+            } elseif (strpos($entry, 'whatsapp:') === 0) {
+                $formatted[] = self::formatInquiryContactItem(3, '', substr($entry, 9), $contactTypeMap);
+            } else {
+                $formatted[] = $entry;
+            }
+        }
+        return $formatted;
+    }
+
+    /**
+     * 判断 contact_type=3 的值是否符合内贸 CRM 辅助电话形态（无国家区号 extra，且为 11 位数字或已脱敏 11 位形态）。
+     */
+    private static function isDomesticAuxPhoneValue(string $contactExtra, string $contactValue): bool
+    {
+        if (trim($contactExtra) !== '') {
+            return false;
+        }
+        $trimmed = trim($contactValue);
+        if ($trimmed === '') {
+            return false;
+        }
+        return (bool)preg_match('/^(?:\d{11}|\d{3}\*{4}\d{4})$/', $trimmed);
+    }
+
+    /**
+     * 批量加载本批 leads 的联系方式并按「我的询盘」面向员工标签格式化为字符串数组。
      *
      * @param int[]  $leadIds
      * @param string $contactsTable
@@ -639,10 +720,9 @@ class OperatorInquiryExportService
                 continue;
             }
             $typeKey = isset($c['contact_type']) ? (int)$c['contact_type'] : 0;
-            $typeName = isset($contactTypeMap[$typeKey]) ? (string)$contactTypeMap[$typeKey] : '';
             $extra = isset($c['contact_extra']) ? (string)$c['contact_extra'] : '';
             $val = isset($c['contact_value']) ? (string)$c['contact_value'] : '';
-            $grouped[$lid][] = $typeName . ':' . $extra . $val;
+            $grouped[$lid][] = self::formatInquiryContactItem($typeKey, $extra, $val, $contactTypeMap);
         }
         return $grouped;
     }

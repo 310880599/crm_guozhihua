@@ -1040,9 +1040,7 @@ class Client extends Common
             },
             $this->getCurrentAdminContext()
         );
-        if (isset($result['data']) && is_array($result['data'])) {
-            $result['data'] = PhonePrivacyService::maskOrderList($result['data']);
-        }
+        // CheckOrderService::search() 已统一执行 PhonePrivacyService::maskOrderList()，避免二次重复脱敏
         return json($result);
     }
 
@@ -1244,8 +1242,8 @@ class Client extends Common
     private function jsonRestrictedCheckOrderFollowDetail(array $client)
     {
         try {
+            // buildRestrictedFollowDialogClient() 内部已执行 PhonePrivacyService::maskFollowClientPayload()
             $payload = (new CheckOrderService())->buildRestrictedFollowDialogClient($client);
-            $payload = PhonePrivacyService::maskFollowClientPayload($payload);
         } catch (\Throwable $e) {
             return json(['code' => 1, 'msg' => '获取客户信息失败']);
         }
@@ -3606,17 +3604,22 @@ class Client extends Common
             }
 
             $protectClientPhones = !PhonePrivacyService::canEditClientPhone($clientForPermission);
+            $protectClientName = !PhonePrivacyService::canEditClientName($clientForPermission);
 
             $kh_name = Request::param('kh_name');
 
-            // 检查除当前记录外是否存在相同客户名称
-            $exists = Db::table('crm_leads')
-                        ->where('kh_name', $kh_name)
-                        ->where('id', '<>', $id)
-                        ->find();
-            if ($exists) {
-                // 若客户名称重复，返回错误信息并中断保存
-                return json(['code' => -200, 'msg' => '客户名称重复，请更换客户名称', 'data' => []]);
+            // 无完整权限时禁止修改客户名称，跳过唯一性查重以避免脱敏展示值误撞唯一索引
+            if (!$protectClientName) {
+                // 检查除当前记录外是否存在相同客户名称
+                $exists = Db::table('crm_leads')
+                            ->where('kh_name', $kh_name)
+                            ->where('id', '<>', $id)
+                            ->find();
+                if ($exists) {
+                    $this->redisUnLock();
+                    // 若客户名称重复，返回错误信息并中断保存
+                    return json(['code' => -200, 'msg' => '客户名称重复，请更换客户名称', 'data' => []]);
+                }
             }
 
 
@@ -3637,7 +3640,9 @@ class Client extends Common
             // 2) 组装 leads 数据
             $data = [];
             $data['id']           = $id;
-            $data['kh_name']      = \think\facade\Request::param('kh_name');
+            if (!$protectClientName) {
+                $data['kh_name']  = \think\facade\Request::param('kh_name');
+            }
             $data['kh_contact']   = \think\facade\Request::param('kh_contact', '');
             $data['kh_status']    = \think\facade\Request::param('kh_status');      // 询盘来源ID
             $data['product_name'] = \think\facade\Request::param('product_name');   // 产品ID
@@ -3804,7 +3809,13 @@ class Client extends Common
                 }
 
                 $canEditPhoneLocked = PhonePrivacyService::canEditClientPhone($lockedLead);
+                $canEditNameLocked = PhonePrivacyService::canEditClientName($lockedLead);
                 $canReplaceContacts = !$protectClientPhonesBeforeTx && $canEditPhoneLocked && !empty($mainContacts);
+
+                // 事务锁内复核客户名称编辑权限：无权修改原始名称时强制忽略提交值，防止并发转移或 POST 篡改覆盖原名
+                if ($protectClientName || !$canEditNameLocked) {
+                    unset($data['kh_name']);
+                }
 
                 // 更新主表（不信任客户端负责人字段）
                 \think\Db::table('crm_leads')->where('id', $id)->update($data);
@@ -4108,6 +4119,13 @@ class Client extends Common
 
         // GET 加载老数据
         $result = Db::table('crm_leads')->where('id', $id)->find();
+        if (is_array($result)) {
+            $canEditPhone = PhonePrivacyService::canEditClientPhone($result) ? 1 : 0;
+            $result = PhonePrivacyService::maskClientRow($result);
+        }
+        $this->assign('canEditPhone', $canEditPhone);
+        $this->assign('canViewFullPhone', $canEditPhone);
+        $this->assign('canEditCustomerName', $canEditPhone);
         $this->assign('result', $result);
         $clientRankList = $this->getClientRankOptionsForEdit($result['kh_rank'] ?? '');
         $khRankValue = $this->normalizeKhRankToId($result['kh_rank'] ?? '', $clientRankList);
@@ -6213,11 +6231,12 @@ class Client extends Common
 
         $client = model('Client')->buildClientSearchAllBaseQuery([])
             ->where('l.id', $id)
-            ->field('l.id,l.kh_name,l.pr_user,l.pr_user_id')
+            ->field('l.id,l.kh_name,l.pr_user,l.pr_user_id,l.status')
             ->find();
         if (!$client) {
             return json(['code' => 1, 'msg' => '客户不存在或无权查看']);
         }
+        $client = PhonePrivacyService::maskClientRow(is_array($client) ? $client : (array)$client);
 
         $result = (new ClientOwnerHistoryService())->getHistoryByLeadsId($id);
 
@@ -8090,10 +8109,8 @@ LUA;
         $html = '<table class="layui-table"><thead><tr><th>时间</th><th>失败详情</th></tr></thead><tbody>';
         foreach ($logList as $log) {
             $time = $log['created_at'];
+            // maskOperationLogRows() 已按客户权限及特权执行过 maskStructuredText()，避免二次重复脱敏
             $desc = $log['description'];
-            if (!PhonePrivacyService::hasFullPhonePrivilege()) {
-                $desc = PhonePrivacyService::maskStructuredText($desc);
-            }
             // 尝试解析JSON描述
             $detailText = '';
             $descData = json_decode($desc, true);

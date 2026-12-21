@@ -227,6 +227,15 @@ class Clues extends Common{
                         unset($data['phone']);
                     }
                 }
+                if (!$canEditPhone) {
+                    foreach (['xs_name', 'kh_name'] as $protectedNameField) {
+                        if (array_key_exists($protectedNameField, $existLead)) {
+                            $data[$protectedNameField] = $existLead[$protectedNameField];
+                        } else {
+                            unset($data[$protectedNameField]);
+                        }
+                    }
+                }
             }
 
             $result = Db::table('crm_leads')->where(['id'=>$data['id']])->where('status',0)->update($data);

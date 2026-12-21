@@ -198,6 +198,7 @@ class SuccessClientApplyService
             $row['current_user_id'] = $currentUserId;
         }
         unset($row);
+        $rows = PhonePrivacyService::maskClientList($rows);
 
         return [
             'code' => 0,
@@ -230,8 +231,16 @@ class SuccessClientApplyService
 
         $lead = Db::table(self::TABLE_LEADS)
             ->where('id', (int)($apply['leads_id'] ?? 0))
-            ->field('id,kh_name,pr_user,status,issuccess,ut_time,product_name')
+            ->field('id,kh_name,pr_user,pr_user_id,status,issuccess,ut_time,product_name')
             ->find();
+
+        $judgeLead = is_array($lead) ? $lead : ['pr_user_id' => 0, 'status' => ''];
+        if (array_key_exists('kh_name', $apply)) {
+            $apply['kh_name'] = (string)PhonePrivacyService::maskCustomerNameForClient($apply['kh_name'], $judgeLead);
+        }
+        if (is_array($lead)) {
+            $lead = PhonePrivacyService::maskClientRow($lead);
+        }
 
         return $this->ok('获取成功', [
             'apply' => $apply,
