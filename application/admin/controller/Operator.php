@@ -11,6 +11,8 @@ use app\admin\service\OrderImageService;
 use app\admin\service\BusinessPerformanceSplitService;
 use app\admin\service\OrderProductProfitAllocationService;
 use app\admin\service\PhonePrivacyService;
+use app\admin\service\OperatorInquiryExportService;
+use app\admin\service\OperatorExportTaskService;
 
 class Operator extends Common
 {
@@ -313,142 +315,219 @@ $this->assign('adminResult', $adminResult);
     ];
 }
 
-/**
- * 导出全部客户数据
- */
-public function exportAll()
-{
-    // 1. 直接获取所有请求参数
-    $allParams = Request::param();
-    
-    // 2. 提取 keyword 参数（处理可能的嵌套结构）
-    $keyword = [];
-    if (isset($allParams['keyword']) && is_array($allParams['keyword'])) {
-        $keyword = $allParams['keyword'];
-    } else {
-        // 处理扁平化参数（如 keyword[kh_rank]=xxx）
-        foreach ($allParams as $key => $value) {
-            if (strpos($key, 'keyword[') === 0) {
-                $field = substr($key, 8, -1); // 提取字段名
-                $keyword[$field] = $value;
-            }
+    /**
+     * 校验当前登录身份及「运营管理 → 我的询盘」(Operator/perList) 菜单权限。
+     * 返回有效 admin_id；未登录、账号停用或无菜单权限时返回 0。
+     */
+    private function resolveAuthorizedExportAdminId(): int
+    {
+        $identity = PhonePrivacyService::currentIdentity();
+        $adminId = !empty($identity['valid']) ? (int)($identity['admin_id'] ?? 0) : 0;
+        if ($adminId <= 0) {
+            return 0;
         }
+        if (!OperatorInquiryExportService::hasPerListMenuPermission($adminId)) {
+            return 0;
+        }
+        return $adminId;
     }
-    
-    // 3. 确保时间参数一致性
-    if (!empty($keyword['timebucket']) && $keyword['timebucket'] !== '') {
-        $keyword['at_time'] = ''; // 清空自定义时间范围
-    }
-    
-    // 4. 创建查询参数
-    $params = [
-        'keyword' => $keyword,
-        'page' => 1,
-        'limit' => PHP_INT_MAX
-    ];
-    
-    // 5. 记录调试信息（关键！）
-    \think\facade\Log::info('ExportAll received params: ' . json_encode($allParams));
-    \think\facade\Log::info('ExportAll processed keyword: ' . json_encode($keyword));
-    
-    // 6. 直接调用 perSearch，传入参数
-    $result = $this->perSearch($params);
-    
-    // 7. 检查是否有数据
-    if (empty($result['data'])) {
-        $this->error('没有可导出的数据');
-    }
-    
-    // 8. 记录导出数量
-    \think\facade\Log::info('Exporting ' . count($result['data']) . ' records');
-    
-    // 9. 导出Excel
-    $this->exportToExcel($result['data']);
-}
 
-/**
- * 导出数据到Excel
- * @param array $data 要导出的数据
- */
-private function exportToExcel($data)
-{
-    // 检查是否安装了必要的扩展
-    if (!class_exists('\PhpOffice\PhpSpreadsheet\Spreadsheet')) {
-        $this->error('请先安装PhpSpreadsheet库');
-    }
-    
-    // 1. 创建Excel对象
-    $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
-    $sheet = $spreadsheet->getActiveSheet();
-    
-    // 2. 设置标题行
-    $headers = [
-        '团队名称','客户名称', '产品', '地区', '联系方式', '客户级别', 
-        '客户来源', '客户状态', '成交状态', '最新跟进记录', 
-        '负责人', '创建时间'
-    ];
-    
-    // 填充标题
-    foreach ($headers as $index => $header) {
-        $sheet->setCellValueByColumnAndRow($index + 1, 1, $header);
-    }
-    
-     // 3. 填充数据
-    $row = 2;
-    foreach ($data as $item) {
-        $col = 1;
-        // ✅ 1. 先填充团队名称 (第一列)
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['team_name'] ?? '');
-        
-        // ✅ 2. 再填充客户名称 (第二列)
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['kh_name']);
-        
-        // ✅ 3. 其他字段保持不变
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['product_name']);
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['xs_area']);
-        
-        // 安全处理 contact 字段
-        $contact = is_array($item['contact']) ? 
-                   implode(',', $item['contact']) : 
-                   (string)($item['contact'] ?? '');
-        $sheet->setCellValueByColumnAndRow($col++, $row, $contact);
-        
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['kh_rank']);
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['kh_status']);
-        
-        // 客户状态特殊处理
-        $status = '';
-        if (isset($item['status']) && $item['status'] == 1) {
-            $status = $item['to_kh_time'] ? '公海提取' : '正常';
-        } else {
-            $status = '在公海';
+    /**
+     * 创建「我的询盘」后台异步导出任务（薄 Controller，业务逻辑下沉至 Service）。
+     */
+    public function createExportTask()
+    {
+        $adminId = $this->resolveAuthorizedExportAdminId();
+        if ($adminId <= 0) {
+            return json(['code' => 403, 'msg' => '您无此操作权限', 'data' => []], 403);
         }
-        $sheet->setCellValueByColumnAndRow($col++, $row, $status);
-        
-        // 成交状态
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['issuccess'] == 1 ? '已成交' : '未成交');
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['last_up_records']);
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['pr_user']);
-        $sheet->setCellValueByColumnAndRow($col++, $row, $item['at_time']);
-        
-        $row++;
+
+        $keyword = OperatorInquiryExportService::extractKeywordFromRequest(Request::param());
+        $res = OperatorExportTaskService::createTask($adminId, $keyword);
+        if (empty($res['ok'])) {
+            $code = (int)($res['code'] ?? 500);
+            $data = isset($res['active_task_id']) ? ['active_task_id' => $res['active_task_id']] : [];
+            return json([
+                'code' => $code,
+                'msg' => (string)($res['msg'] ?? '创建导出任务失败，请稍后重试'),
+                'data' => $data,
+            ]);
+        }
+
+        return json([
+            'code' => 0,
+            'msg' => (string)($res['msg'] ?? '导出任务已创建'),
+            'data' => [
+                'task_id' => (string)$res['task_id'],
+                'status' => (string)$res['status'],
+                'reused' => !empty($res['reused']),
+            ],
+        ]);
     }
-    
-    // 4. 设置自动列宽
-    foreach (range('A', $sheet->getHighestColumn()) as $col) {
-        $sheet->getColumnDimension($col)->setAutoSize(true);
+
+    /**
+     * 查询当前账号名下导出任务进度（强校验任务所有权，跨账号统一返回 404）。
+     */
+    public function getExportTaskStatus()
+    {
+        $adminId = $this->resolveAuthorizedExportAdminId();
+        if ($adminId <= 0) {
+            return json(['code' => 403, 'msg' => '您无此操作权限', 'data' => []], 403);
+        }
+
+        $taskId = trim((string)Request::param('task_id', ''));
+        if (!OperatorExportTaskService::isValidTaskId($taskId)) {
+            return json(['code' => 404, 'msg' => '导出任务不存在或已过期', 'data' => []], 404);
+        }
+
+        try {
+            $status = OperatorExportTaskService::getTaskStatusForOwner($taskId, $adminId);
+        } catch (\Throwable $e) {
+            return json([
+                'code' => 500,
+                'msg' => OperatorExportTaskService::getSafeErrorMessage('REDIS_UNAVAILABLE'),
+                'data' => [],
+            ]);
+        }
+
+        if ($status === null) {
+            return json(['code' => 404, 'msg' => '导出任务不存在或已过期', 'data' => []], 404);
+        }
+
+        if ($status['status'] === 'done' && !empty($status['has_file'])) {
+            $status['download_url'] = url('Operator/downloadExportFile', ['task_id' => $taskId]);
+        } else {
+            $status['download_url'] = '';
+        }
+
+        return json([
+            'code' => 0,
+            'msg' => 'ok',
+            'data' => $status,
+        ]);
     }
-    
-    // 5. 设置HTTP头
-    header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    header('Content-Disposition: attachment;filename="客户列表_' . date('Ymd') . '.xlsx"');
-    header('Cache-Control: max-age=0');
-    
-    // 6. 输出Excel
-    $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
-    $writer->save('php://output');
-    exit;
-}
+
+    /**
+     * 安全下载已完成导出文件：仅接受 task_id，不接受客户端传入路径；校验所有者后分块发送。
+     */
+    public function downloadExportFile()
+    {
+        $adminId = $this->resolveAuthorizedExportAdminId();
+        if ($adminId <= 0) {
+            return response('您无此操作权限', 403);
+        }
+
+        $taskId = trim((string)Request::param('task_id', ''));
+        $dl = OperatorExportTaskService::prepareDownloadForOwner($taskId, $adminId);
+        if (empty($dl['ok'])) {
+            return response((string)($dl['msg'] ?? '导出文件不可用'), (int)($dl['http_status'] ?? 404));
+        }
+
+        $this->streamExportXlsxFile($dl);
+    }
+
+    /**
+     * 旧入口兼容收口：彻底废除 PHP_INT_MAX + PhpSpreadsheet 同步导出路径，防止 504 与越权绕过。
+     * - 未授权账号一律返回 403；
+     * - AJAX 调用转发至 createExportTask()；
+     * - 浏览器直接访问旧链接则提示并引导至「我的询盘」页面使用异步导出按钮。
+     */
+    public function exportAll()
+    {
+        $adminId = $this->resolveAuthorizedExportAdminId();
+        if ($adminId <= 0) {
+            if (Request::isAjax()) {
+                return json(['code' => 403, 'msg' => '您无此操作权限', 'data' => []], 403);
+            }
+            return response('您无此操作权限', 403);
+        }
+
+        if (Request::isAjax()) {
+            return $this->createExportTask();
+        }
+
+        $this->error('导出功能已升级为后台异步导出，请在“我的询盘”页面点击“导出全部数据”按钮发起导出', url('Operator/perList'));
+    }
+
+    /**
+     * 分块流式输出 XLSX 文件，传输期间持有下载保护租约并在结束后安全释放。
+     *
+     * @param array $dl prepareDownloadForOwner() 返回值
+     * @return void
+     */
+    private function streamExportXlsxFile(array $dl): void
+    {
+        $taskId = (string)$dl['task_id'];
+        $path = (string)$dl['path'];
+        $fileName = (string)$dl['file_name'];
+        $asciiFileName = (string)$dl['ascii_file_name'];
+        $fileSize = (int)$dl['file_size'];
+        $leaseReleased = false;
+
+        $releaseLease = function () use ($taskId, &$leaseReleased) {
+            if (!$leaseReleased) {
+                $leaseReleased = true;
+                OperatorExportTaskService::releaseDownloadLease($taskId);
+            }
+        };
+        register_shutdown_function($releaseLease);
+
+        // 释放 PHP Session 锁，避免下载大文件期间阻塞同一账号其他页面请求
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+
+        $fp = @fopen($path, 'rb');
+        if ($fp === false) {
+            $releaseLease();
+            http_response_code(404);
+            echo OperatorExportTaskService::getSafeErrorMessage('FILE_EXPIRED');
+            exit;
+        }
+
+        try {
+            // 安全清理输出缓冲，避免污染 XLSX 二进制流
+            $rounds = 0;
+            while (ob_get_level() > 0 && $rounds < 32) {
+                $before = ob_get_level();
+                $cleaned = @ob_end_clean();
+                $rounds++;
+                if ($cleaned === false && ob_get_level() >= $before) {
+                    break;
+                }
+            }
+
+            if (headers_sent()) {
+                return;
+            }
+
+            $encodedFileName = rawurlencode($fileName);
+            header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+            header("Content-Disposition: attachment; filename=\"{$asciiFileName}\"; filename*=UTF-8''{$encodedFileName}");
+            header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+            header('Pragma: no-cache');
+            header('Expires: 0');
+            header('X-Content-Type-Options: nosniff');
+            header('Content-Length: ' . (string)$fileSize);
+
+            // 分块发送（64KB/块），内存恒定，不因大文件下载导致 PHP 内存暴涨
+            $chunkSize = 65536;
+            while (!feof($fp) && !connection_aborted()) {
+                $buf = fread($fp, $chunkSize);
+                if ($buf === false || $buf === '') {
+                    break;
+                }
+                echo $buf;
+                flush();
+            }
+        } finally {
+            if (is_resource($fp)) {
+                fclose($fp);
+            }
+            $releaseLease();
+        }
+        exit;
+    }
 
     //跟进
     public function dialogue()

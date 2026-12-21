@@ -126,25 +126,72 @@ class PhonePrivacyService
         return $identity;
     }
 
-    public static function hasFullPhonePrivilege()
+    /**
+     * 按显式 admin_id 实时从数据库核验有效身份（供后台异步 Worker 使用，不依赖浏览器 Session）。
+     * 账号不存在、未启用(is_open!=1)或异常时严格 fail-closed 返回 valid=false。
+     *
+     * @param int $adminId
+     * @return array{valid:bool,admin_id:int,username:string,is_open:int}
+     */
+    public static function resolveIdentityByAdminId(int $adminId): array
     {
-        $identity = self::currentIdentity();
-        if (empty($identity['valid'])) {
-            return false;
+        $invalid = [
+            'valid' => false,
+            'admin_id' => 0,
+            'username' => '',
+            'is_open' => 0,
+        ];
+        if ($adminId <= 0) {
+            return $invalid;
         }
-        return in_array((int)$identity['admin_id'], self::FULL_PHONE_ACCESS_ADMIN_IDS, true);
+        try {
+            $row = Db::name('admin')
+                ->where('admin_id', $adminId)
+                ->field('admin_id,username,is_open')
+                ->find();
+        } catch (\Throwable $e) {
+            return $invalid;
+        }
+        if (empty($row)) {
+            return $invalid;
+        }
+        $dbUsername = trim((string)($row['username'] ?? ''));
+        $isOpen = (int)($row['is_open'] ?? 0);
+        if ($isOpen !== 1 || $dbUsername === '') {
+            return $invalid;
+        }
+        return [
+            'valid' => true,
+            'admin_id' => (int)$row['admin_id'],
+            'username' => $dbUsername,
+            'is_open' => 1,
+        ];
     }
 
-    public static function canViewFullClientPhone($clientRow)
+    public static function hasFullPhonePrivilegeForIdentity(array $identity): bool
+    {
+        $normalized = self::normalizeIdentity($identity);
+        if (empty($normalized['valid'])) {
+            return false;
+        }
+        return in_array((int)$normalized['admin_id'], self::FULL_PHONE_ACCESS_ADMIN_IDS, true);
+    }
+
+    public static function hasFullPhonePrivilege()
+    {
+        return self::hasFullPhonePrivilegeForIdentity(self::currentIdentity());
+    }
+
+    public static function canViewFullClientPhoneForIdentity($clientRow, array $identity): bool
     {
         if (!is_array($clientRow)) {
             return false;
         }
-        $identity = self::currentIdentity();
-        if (empty($identity['valid'])) {
+        $normalized = self::normalizeIdentity($identity);
+        if (empty($normalized['valid'])) {
             return false;
         }
-        if (self::hasFullPhonePrivilege()) {
+        if (self::hasFullPhonePrivilegeForIdentity($normalized)) {
             return true;
         }
 
@@ -157,7 +204,12 @@ class PhonePrivacyService
         if ($ownerId <= 0) {
             return false;
         }
-        return $ownerId === (int)$identity['admin_id'];
+        return $ownerId === (int)$normalized['admin_id'];
+    }
+
+    public static function canViewFullClientPhone($clientRow)
+    {
+        return self::canViewFullClientPhoneForIdentity($clientRow, self::currentIdentity());
     }
 
     public static function canViewFullOrderPhone($orderRow)
@@ -421,10 +473,10 @@ class PhonePrivacyService
         return self::replacePhoneTokens($labeled);
     }
 
-    public static function maskClientRow(array $row)
+    public static function maskClientRowForIdentity(array $row, array $identity): array
     {
         $out = $row;
-        $canView = self::canViewFullClientPhone($out);
+        $canView = self::canViewFullClientPhoneForIdentity($out, $identity);
         if ($canView) {
             if (array_key_exists('vdigits', $out)) {
                 unset($out['vdigits']);
@@ -434,17 +486,33 @@ class PhonePrivacyService
         return self::maskClientPhoneFields($out);
     }
 
-    public static function maskClientList($rows)
+    public static function maskClientRow(array $row)
+    {
+        return self::maskClientRowForIdentity($row, self::currentIdentity());
+    }
+
+    public static function maskClientListForIdentity($rows, array $identity)
     {
         if (!is_array($rows)) {
             return $rows;
         }
+        $normalized = self::normalizeIdentity($identity);
         $rows = self::fillClientOwnerFields($rows, 'id');
         $out = [];
         foreach ($rows as $key => $row) {
-            $out[$key] = is_array($row) ? self::maskClientRow($row) : $row;
+            $out[$key] = is_array($row) ? self::maskClientRowForIdentity($row, $normalized) : $row;
         }
         return $out;
+    }
+
+    public static function maskClientListForAdminId($rows, int $adminId)
+    {
+        return self::maskClientListForIdentity($rows, self::resolveIdentityByAdminId($adminId));
+    }
+
+    public static function maskClientList($rows)
+    {
+        return self::maskClientListForIdentity($rows, self::currentIdentity());
     }
 
     public static function maskOrderRow(array $row)

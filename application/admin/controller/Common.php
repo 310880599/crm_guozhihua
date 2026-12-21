@@ -47,7 +47,10 @@ class Common extends Controller
         //权限管理
         //当前操作权限ID
         if (session('aid') != 1) {
-            if (!$this->shouldBypassClientEditAuth() && !$this->shouldBypassFirstTimeoutChildAuth()) {
+            if (!$this->shouldBypassClientEditAuth()
+                && !$this->shouldBypassFirstTimeoutChildAuth()
+                && !$this->shouldBypassOperatorExportChildAuth()
+            ) {
                 $this->HrefId = db('auth_rule')->where('href', MODULE_NAME . '/' . ACTION_NAME)->value('id');
                 //当前管理员权限
                 $map['a.admin_id'] = session('aid');
@@ -150,6 +153,34 @@ class Common extends Controller
             return $item !== '';
         }));
         return in_array((string)$pageRuleId, $ruleList, true);
+    }
+
+    /**
+     * 「运营管理 → 我的询盘」异步导出配套子接口权限对齐：
+     * 拥有 Operator/perList 页面权限的账号允许访问导出配套子接口；
+     * 无该菜单权限的账号将在控制器内被明确返回 403 拒绝（即使 auth_rule 未单独建子节点）。
+     *
+     * @return bool
+     */
+    protected function shouldBypassOperatorExportChildAuth()
+    {
+        $currentController = strtolower((string)request()->controller());
+        $currentAction = strtolower((string)request()->action());
+        if ($currentController !== 'operator') {
+            return false;
+        }
+
+        $allowedActions = [
+            'createexporttask',
+            'getexporttaskstatus',
+            'downloadexportfile',
+            'exportall',
+        ];
+        if (!in_array($currentAction, $allowedActions, true)) {
+            return false;
+        }
+
+        return \app\admin\service\OperatorInquiryExportService::hasPerListMenuPermission((int)session('aid'));
     }
     //空操作
     public function _empty()

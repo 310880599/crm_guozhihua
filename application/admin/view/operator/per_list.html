@@ -374,20 +374,21 @@
 </script>
     <script type="text/html" id="topBtn">
          <div class="layui-btn-container">
-    <button class="layui-btn layui-btn-sm" lay-event="exportAll">导出全部数据</button>
+    <button class="layui-btn layui-btn-sm" id="btn-export-all" lay-event="exportAll">导出全部数据</button>
   </div>
 </script>
 
 
     {include file="common/foot"/}
     <script>
-        layui.use(['table', 'form', 'upload', 'util', 'laydate'], function () {
+        layui.use(['table', 'form', 'upload', 'util', 'laydate', 'layer'], function () {
             var table = layui.table,
                 form = layui.form,
                 laydate = layui.laydate,
                 $ = layui.jquery,
                 upload = layui.upload,
-                util = layui.util;
+                util = layui.util,
+                layer = layui.layer;
 
             /* ===== 1. localStorage / sessionStorage KEY ===== */
             var currentUsername = "{$Think.session.username}" || "default";
@@ -615,30 +616,339 @@
                     window.location.href = '{:url("dialogue")}?id=' + obj.data.id;
                 }
             });
-           table.on('toolbar(table-list)', function(obj) {
-  if(obj.event === 'exportAll') {
-    // 获取当前查询条件（正确处理嵌套对象）
-     var formData = {
-         'keyword[team_name]': $('#team_name').val(),
-       'keyword[status]': $('#kh_status').val(),
-      'keyword[contact]': $('#contact').val(),
-      'keyword[product_name]': $('#product_name').val(),
-      'keyword[kh_name]': $('#kh_name').val(),
-      'keyword[pr_user]': $('#pr_user').val(),
-      'keyword[timebucket]': $('#dateRange').val(),
-      'keyword[at_time]': $('#at_time').val()
-    };
-    
-    // 手动构建查询字符串（确保正确处理嵌套参数）
-    var queryString = $.param(formData);
-    
-    // 添加调试信息（可选，用于确认参数）
-    console.log('Export parameters:', queryString);
-    
-    // 调用后端导出接口
-    window.location.href = '{:url("Operator/exportAll")}' + '?' + queryString;
-  }
-});
+           /* ===== 异步大批量导出全部数据（防重复点击 + 进度轮询 + 安全下载） ===== */
+            var exportState = {
+                busy: false,
+                activeTaskId: null,
+                pollTimer: null,
+                modalIndex: null,
+                startedAt: 0,
+                httpFailCount: 0,
+                isAllHistoryScope: false
+            };
+            var EXPORT_POLL_INTERVAL_MS = 1500;
+            var EXPORT_HTTP_RETRY_MAX = 5;
+
+            function setExportButtonDisabled(disabled) {
+                var $btn = $('[lay-event="exportAll"]');
+                if (disabled) {
+                    $btn.addClass('layui-btn-disabled').prop('disabled', true);
+                } else {
+                    $btn.removeClass('layui-btn-disabled').prop('disabled', false);
+                }
+            }
+
+            function stopExportPolling() {
+                if (exportState.pollTimer) {
+                    clearTimeout(exportState.pollTimer);
+                    exportState.pollTimer = null;
+                }
+            }
+
+            function resetExportBusy() {
+                stopExportPolling();
+                exportState.busy = false;
+                exportState.activeTaskId = null;
+                exportState.httpFailCount = 0;
+                setExportButtonDisabled(false);
+            }
+
+            function escapeHtmlText(str) {
+                return String(str || '')
+                    .replace(/&/g, '&amp;')
+                    .replace(/</g, '&lt;')
+                    .replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;')
+                    .replace(/'/g, '&#39;');
+            }
+
+            function triggerHiddenDownload(url) {
+                var frameId = 'operator-export-download-frame';
+                var $frame = $('#' + frameId);
+                if ($frame.length === 0) {
+                    $frame = $('<iframe>', {
+                        id: frameId,
+                        style: 'display:none;width:0;height:0;border:0;'
+                    }).appendTo('body');
+                }
+                $frame.attr('src', url);
+            }
+
+            function getExportKeywordFromForm() {
+                var timebucket = $.trim($('#dateRange').val() || '');
+                var atTime = $.trim($('#at_time').val() || '');
+                // 保持与原 exportAll 一致：非自定义日期清空 at_time；自定义日期且未填 at_time 时导出全部历史，不静默回退 today
+                if (timebucket) {
+                    atTime = '';
+                }
+                return {
+                    team_name: $.trim($('#team_name').val() || ''),
+                    status: $.trim($('#kh_status').val() || ''),
+                    contact: $.trim($('#contact').val() || ''),
+                    product_name: $.trim($('#product_name').val() || ''),
+                    kh_name: $.trim($('#kh_name').val() || ''),
+                    pr_user: $.trim($('#pr_user').val() || ''),
+                    timebucket: timebucket,
+                    at_time: atTime
+                };
+            }
+
+            function renderExportModalBody(opts) {
+                opts = opts || {};
+                var iconHtml = '';
+                if (opts.kind === 'loading') {
+                    iconHtml = '<i class="layui-icon layui-icon-loading layui-anim layui-anim-rotate layui-anim-loop" style="font-size:28px;color:#1E9FFF;"></i>';
+                } else if (opts.kind === 'success') {
+                    iconHtml = '<i class="layui-icon layui-icon-ok-circle" style="font-size:28px;color:#5FB878;"></i>';
+                } else {
+                    iconHtml = '<i class="layui-icon layui-icon-close-fill" style="font-size:28px;color:#FF5722;"></i>';
+                }
+
+                var html = '<div style="padding:20px 24px;line-height:1.8;">';
+                html += '<div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;">'
+                    + iconHtml
+                    + '<div style="font-size:15px;font-weight:600;color:#333;">' + escapeHtmlText(opts.title || '') + '</div>'
+                    + '</div>';
+                if (opts.detail) {
+                    html += '<div style="color:#666;font-size:13px;margin-bottom:8px;">' + escapeHtmlText(opts.detail) + '</div>';
+                }
+                if (opts.hint) {
+                    html += '<div style="color:#999;font-size:12px;margin-bottom:10px;">' + escapeHtmlText(opts.hint) + '</div>';
+                }
+                if (opts.downloadUrl) {
+                    html += '<div style="margin-top:14px;">'
+                        + '<a class="layui-btn layui-btn-normal layui-btn-sm" href="' + escapeHtmlText(opts.downloadUrl) + '">如未自动下载，请点击手动下载</a>'
+                        + '</div>';
+                }
+                html += '</div>';
+                return html;
+            }
+
+            function openOrUpdateExportModal(opts) {
+                var html = renderExportModalBody(opts);
+                if (exportState.modalIndex !== null && $('#operator-export-modal-body').length > 0) {
+                    $('#operator-export-modal-body').html(html);
+                    return;
+                }
+                exportState.modalIndex = layer.open({
+                    type: 1,
+                    title: '导出全部数据',
+                    area: ['430px', 'auto'],
+                    shade: 0.25,
+                    closeBtn: 1,
+                    content: '<div id="operator-export-modal-body">' + html + '</div>',
+                    end: function () {
+                        exportState.modalIndex = null;
+                        if (exportState.busy) {
+                            resetExportBusy();
+                        }
+                    }
+                });
+            }
+
+            function scheduleExportPoll(taskId) {
+                stopExportPolling();
+                exportState.pollTimer = setTimeout(function () {
+                    pollExportStatus(taskId);
+                }, EXPORT_POLL_INTERVAL_MS);
+            }
+
+            function extractAjaxErrorMsg(xhr, fallback) {
+                if (xhr && xhr.responseJSON && xhr.responseJSON.msg) {
+                    return xhr.responseJSON.msg;
+                }
+                try {
+                    if (xhr && xhr.responseText) {
+                        var parsed = JSON.parse(xhr.responseText);
+                        if (parsed && parsed.msg) {
+                            return parsed.msg;
+                        }
+                    }
+                } catch (e) { }
+                return fallback;
+            }
+
+            function pollExportStatus(taskId) {
+                if (!exportState.busy || exportState.activeTaskId !== taskId) {
+                    return;
+                }
+
+                $.ajax({
+                    url: '{:url("Operator/getExportTaskStatus")}',
+                    type: 'GET',
+                    data: { task_id: taskId },
+                    dataType: 'json',
+                    timeout: 10000,
+                    success: function (res) {
+                        if (!exportState.busy || exportState.activeTaskId !== taskId) {
+                            return;
+                        }
+                        exportState.httpFailCount = 0;
+
+                        if (!res || res.code !== 0 || !res.data) {
+                            resetExportBusy();
+                            openOrUpdateExportModal({
+                                kind: 'error',
+                                title: '导出状态查询失败',
+                                detail: (res && res.msg) || '导出任务不存在或已过期，请重新发起导出'
+                            });
+                            return;
+                        }
+
+                        var info = res.data;
+                        var status = info.status || '';
+                        var exportedRows = parseInt(info.exported_rows || 0, 10) || 0;
+                        var elapsedSec = Math.max(0, Math.floor((Date.now() - exportState.startedAt) / 1000));
+                        var scopeHint = exportState.isAllHistoryScope
+                            ? '当前为自定义日期且未填范围，正在按原规则导出全部历史数据。'
+                            : '数据量较大时后台会自动分批生成，请勿刷新页面。';
+
+                        if (status === 'pending') {
+                            var pendingHint = scopeHint;
+                            if (info.worker_online === false && elapsedSec >= 10) {
+                                pendingHint = '后台导出服务暂未响应，请稍候或联系管理员检查导出进程。';
+                            }
+                            openOrUpdateExportModal({
+                                kind: 'loading',
+                                title: '导出任务排队中，请稍候…',
+                                detail: '已等待 ' + elapsedSec + ' 秒',
+                                hint: pendingHint
+                            });
+                            scheduleExportPoll(taskId);
+                            return;
+                        }
+
+                        if (status === 'processing') {
+                            openOrUpdateExportModal({
+                                kind: 'loading',
+                                title: '正在后台生成 Excel 文件…',
+                                detail: '已处理 ' + exportedRows.toLocaleString() + ' 条记录（已耗时 ' + elapsedSec + ' 秒）',
+                                hint: scopeHint
+                            });
+                            scheduleExportPoll(taskId);
+                            return;
+                        }
+
+                        if (status === 'done') {
+                            resetExportBusy();
+                            if (!info.has_file || exportedRows <= 0 || !info.download_url) {
+                                if (exportState.modalIndex !== null) {
+                                    layer.close(exportState.modalIndex);
+                                    exportState.modalIndex = null;
+                                }
+                                layer.msg(info.notice || '没有可导出的数据', { icon: 0 });
+                                return;
+                            }
+                            openOrUpdateExportModal({
+                                kind: 'success',
+                                title: '导出完成，正在开始下载…',
+                                detail: '共导出 ' + exportedRows.toLocaleString() + ' 条记录，文件名：' + (info.file_name || '客户列表.xlsx'),
+                                hint: '导出文件将在 30 分钟内有效，过期后自动清理。',
+                                downloadUrl: info.download_url
+                            });
+                            triggerHiddenDownload(info.download_url);
+                            return;
+                        }
+
+                        // failed 或其他终态
+                        resetExportBusy();
+                        openOrUpdateExportModal({
+                            kind: 'error',
+                            title: '导出失败',
+                            detail: info.error_message || '生成导出文件失败，请稍后重试'
+                        });
+                    },
+                    error: function (xhr) {
+                        if (!exportState.busy || exportState.activeTaskId !== taskId) {
+                            return;
+                        }
+                        if (xhr && (xhr.status === 403 || xhr.status === 404)) {
+                            resetExportBusy();
+                            openOrUpdateExportModal({
+                                kind: 'error',
+                                title: '无法获取导出任务',
+                                detail: extractAjaxErrorMsg(xhr, '导出任务不存在或无权访问')
+                            });
+                            return;
+                        }
+                        exportState.httpFailCount += 1;
+                        if (exportState.httpFailCount >= EXPORT_HTTP_RETRY_MAX) {
+                            resetExportBusy();
+                            openOrUpdateExportModal({
+                                kind: 'error',
+                                title: '网络异常',
+                                detail: '多次查询导出进度失败，请检查网络后重新点击“导出全部数据”'
+                            });
+                            return;
+                        }
+                        scheduleExportPoll(taskId);
+                    }
+                });
+            }
+
+            function startExportPolling(taskId, isAllHistory) {
+                exportState.busy = true;
+                exportState.activeTaskId = taskId;
+                exportState.startedAt = Date.now();
+                exportState.httpFailCount = 0;
+                exportState.isAllHistoryScope = !!isAllHistory;
+                setExportButtonDisabled(true);
+                openOrUpdateExportModal({
+                    kind: 'loading',
+                    title: '导出任务已提交，正在排队…',
+                    detail: '正在等待后台导出服务处理',
+                    hint: exportState.isAllHistoryScope
+                        ? '当前为自定义日期且未填范围，将按原规则导出全部历史数据。'
+                        : '生成完成后将自动下载，请稍候。'
+                });
+                pollExportStatus(taskId);
+            }
+
+            table.on('toolbar(table-list)', function (obj) {
+                if (obj.event === 'exportAll') {
+                    if (exportState.busy) {
+                        layer.msg('正在导出中，请稍候…', { icon: 0 });
+                        return;
+                    }
+
+                    var exportKeyword = getExportKeywordFromForm();
+                    var isAllHistory = (!exportKeyword.timebucket && !exportKeyword.at_time);
+                    exportState.busy = true;
+                    setExportButtonDisabled(true);
+
+                    $.ajax({
+                        url: '{:url("Operator/createExportTask")}',
+                        type: 'POST',
+                        data: { keyword: exportKeyword },
+                        dataType: 'json',
+                        timeout: 15000,
+                        success: function (res) {
+                            if (res && res.code === 0 && res.data && res.data.task_id) {
+                                if (res.data.reused) {
+                                    layer.msg(res.msg || '已为您续接进行中的导出任务', { icon: 0 });
+                                }
+                                startExportPolling(res.data.task_id, isAllHistory);
+                                return;
+                            }
+                            if (res && res.code === 429 && res.data && res.data.active_task_id) {
+                                layer.msg(res.msg || '您有一个导出任务正在进行中，已自动展示进度', { icon: 0 });
+                                startExportPolling(res.data.active_task_id, false);
+                                return;
+                            }
+                            resetExportBusy();
+                            layer.msg((res && res.msg) || '创建导出任务失败，请稍后重试', { icon: 5 });
+                        },
+                        error: function (xhr) {
+                            resetExportBusy();
+                            layer.msg(extractAjaxErrorMsg(xhr, '提交导出任务失败，请稍后重试'), { icon: 5 });
+                        }
+                    });
+                }
+            });
+
+            $(window).on('beforeunload', function () {
+                stopExportPolling();
+            });
             /* ===== 4. 监听拖拽结束并保存 ===== */
             function bindResizeSave() {
                 // 把之前的事件解绑，避免重复
