@@ -356,7 +356,7 @@
                 area: ['640px', '640px'],
                 maxmin: true,
                 shadeClose: false,
-                content: "{:url('HistoryOrder/add')}" + "?client_phone=" + encodeURIComponent(phone || ''),
+                content: "{:url('HistoryOrder/add')}" + "?order_id=" + encodeURIComponent($('input[name="id"]').val() || ''),
                 end: function () {
                     checkHistoryOrderMissingByContact(phone);
                 }
@@ -373,7 +373,7 @@
             $.ajax({
                 type: "GET",
                 dataType: "json",
-                url: "{:url('Order/checkHistoryOrderMissing')}" + "?contact=" + encodeURIComponent(contactTrimmed) + "&source=" + encodeURIComponent(currentSource),
+                url: "{:url('Order/checkHistoryOrderMissing')}" + "?contact=" + encodeURIComponent(contactTrimmed) + "&source=" + encodeURIComponent(currentSource) + "&order_id=" + encodeURIComponent($('input[name="id"]').val() || ''),
                 success: function (res) {
                     if (res && res.code == 1 && res.is_return === true && res.missing === true) {
                         showHistoryOrderMissingHint();
@@ -636,6 +636,7 @@
         // 编辑页：后端传入的订单及明细数据
         var orderInfo = {:json_encode($orderInfo ?? [], JSON_UNESCAPED_UNICODE)};
         var orderItems = {:json_encode($orderItems ?? [], JSON_UNESCAPED_UNICODE)};
+        var canEditPhone = parseInt('{$canEditPhone|default=1}', 10) === 1;
         var PERSONAL_CUSTOMER_TYPES = {:json_encode($personalCustomerTypes ?? [], JSON_UNESCAPED_UNICODE)};
         var COMPANY_CUSTOMER_TYPES = {:json_encode($companyCustomerTypes ?? [], JSON_UNESCAPED_UNICODE)};
         var originalCustomerTypeFlag = '';
@@ -2699,7 +2700,16 @@
         
         // 监听联系方式变化，只有真正修改时才触发 changeyewu
         $(document).ready(function() {
+            if (!canEditPhone) {
+                $('#contact').prop('readonly', true);
+                if (!$('#phonePrivacyTip').length) {
+                    $('#contact').closest('.layui-input-4').append('<div id="phonePrivacyTip" class="layui-word-aux">暂无完整号码查看权限，电话号码不可修改。</div>');
+                }
+            }
             $('#contact').on('blur', function() {
+                if (!canEditPhone) {
+                    return;
+                }
                 var contactTrimmed = normalizeContactClient($(this).val());
                 $(this).val(contactTrimmed);
                 // 只有联系方式真正改变时才触发 changeyewu
@@ -3662,8 +3672,10 @@
             }
 
             // 检查联系方式是否已填写
-            var contact = normalizeContactClient($("#contact").val());
-            $('#contact').val(contact);
+            var contact = canEditPhone ? normalizeContactClient($("#contact").val()) : $.trim($("#contact").val() || '');
+            if (canEditPhone) {
+                $('#contact').val(contact);
+            }
             if (!contact || contact.trim() === '') {
                 layer.msg('请先输入联系方式', { icon: 2, time: 2000 });
                 return false;
@@ -3710,7 +3722,7 @@
             }
             
             // 如果客户未验证或验证失败，先触发验证
-            if (!customerValidated || !currentClientId) {
+            if (canEditPhone && (!customerValidated || !currentClientId)) {
                 // 先触发一次 changeyewu 验证
                 var contactValue = normalizeContactClient(contact);
                 $.ajax({

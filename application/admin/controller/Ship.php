@@ -4,6 +4,7 @@ namespace app\admin\controller;
 
 use app\admin\service\ShippingApplyService;
 use app\admin\service\ShippingConfigService;
+use app\admin\service\PhonePrivacyService;
 use think\facade\Request;
 
 /**
@@ -120,7 +121,8 @@ class Ship extends Common
                 case 'search_orders':
                     return json($service->searchOrdersForApply(is_array($params) ? $params : []));
                 case 'get_order_detail':
-                    return json($service->getOrderDetailForApply((int)Request::param('order_id', 0)));
+                    $detail = $service->getOrderDetailForApply((int)Request::param('order_id', 0));
+                    return json($this->maskShippingOutput($detail));
                 case 'save_draft':
                     return json($service->saveDraft(is_array($params) ? $params : []));
                 case 'list_factories':
@@ -134,6 +136,9 @@ class Ship extends Common
         $draftData = null;
         if ($draftId > 0) {
             $draftData = $service->getDraftForEdit($draftId);
+            if (is_array($draftData)) {
+                $draftData = $this->maskShippingOutput($draftData);
+            }
         }
 
         // 页面渲染：输出可信 Session 身份与 CSRF（仅 GET；不参与草稿保存）
@@ -565,6 +570,7 @@ class Ship extends Common
         }
 
         $editData = isset($result['data']) && is_array($result['data']) ? $result['data'] : [];
+        $editData = $this->maskShippingOutput($editData);
         $sessionAid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
         $rejectedEditCsrfToken = '';
         $resubmitCsrfToken = '';
@@ -943,6 +949,7 @@ class Ship extends Common
         }
 
         $data = isset($result['data']) && is_array($result['data']) ? $result['data'] : [];
+        $data = $this->maskShippingOutput($data);
         // 仅信任 Service 返回的可审上下文；不因 URL 来源授予写权限
         $canApprove = !empty($data['can_approve']);
         $approvalTaskId = (int)($data['approval_task_id'] ?? 0);
@@ -2012,5 +2019,51 @@ class Ship extends Common
         }
 
         return ['ok' => true, 'msg' => ''];
+    }
+
+    /**
+     * 发货输出脱敏：按关联订单负责人判断，只处理输出副本。
+     *
+     * @param mixed $payload
+     * @return mixed
+     */
+    protected function maskShippingOutput($payload)
+    {
+        if (!is_array($payload)) {
+            return $payload;
+        }
+
+        if (isset($payload['data']) && is_array($payload['data']) && (isset($payload['code']) || isset($payload['msg']))) {
+            $payload['data'] = $this->maskShippingOutput($payload['data']);
+            return $payload;
+        }
+
+        $orderId = 0;
+        if (!empty($payload['order_id'])) {
+            $orderId = (int)$payload['order_id'];
+        } elseif (!empty($payload['order']['id'])) {
+            $orderId = (int)$payload['order']['id'];
+        } elseif (!empty($payload['apply']['order_id'])) {
+            $orderId = (int)$payload['apply']['order_id'];
+        }
+
+        $orderRow = $orderId > 0 ? PhonePrivacyService::loadOrderOwnerRow($orderId) : null;
+        if (!is_array($orderRow)) {
+            $orderRow = ['pr_user_id' => 0];
+        }
+
+        $canView = PhonePrivacyService::canViewFullShippingPhone($orderRow) ? 1 : 0;
+        if (isset($payload['order']) && is_array($payload['order'])) {
+            $payload['order'] = PhonePrivacyService::maskShippingHeader($payload['order'], $orderRow);
+            $payload['order']['can_view_full_phone'] = $canView;
+            $payload['order']['can_edit_phone'] = $canView;
+        }
+        if (isset($payload['apply']) && is_array($payload['apply'])) {
+            $payload['apply'] = PhonePrivacyService::maskShippingHeader($payload['apply'], $orderRow);
+        }
+        $payload = PhonePrivacyService::maskShippingHeader($payload, $orderRow);
+        $payload['can_view_full_phone'] = $canView;
+        $payload['can_edit_phone'] = $canView;
+        return $payload;
     }
 }

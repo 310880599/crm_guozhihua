@@ -44,7 +44,8 @@
     <div class="layui-form-item">
         <label class="layui-form-label">客户手机号</label>
         <div class="layui-input-block">
-            <input type="text" name="client_phone" lay-verify="required|phone11" maxlength="11" inputmode="numeric" placeholder="请输入客户手机号" autocomplete="off" class="layui-input">
+            <input type="text" name="client_phone" value="{$prefillPhone|default=''}" lay-verify="required|phone11" maxlength="20" inputmode="numeric" placeholder="请输入客户手机号" autocomplete="off" class="layui-input">
+            <input type="hidden" name="from_order_id" value="{$fromOrderId|default=0}">
         </div>
     </div>
 
@@ -141,6 +142,9 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
         laydate = layui.laydate;
     var defaultPrUserId = "{$currentAdmin.admin_id|default=''}";
     var defaultPrUserName = "{$currentAdmin.username|default=''}";
+    var lockedPrUserId = "{$lockedPrUserId|default='0'}";
+    var lockedPrUserName = "{$lockedPrUserName|default=''}";
+    var lockedPrUserIsOpen = parseInt("{$lockedPrUserIsOpen|default='1'}", 10);
 
     laydate.render({
         elem: '#order_time',
@@ -150,14 +154,14 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
         trigger: 'click'
     });
 
-    // 支持从「添加历史订单」入口链接自动带入客户手机号（例如从订单页返单提醒按钮打开）
+    var canEditHistoryPhone = parseInt('{$canEditPhone|default=1}', 10) === 1;
+    var fromOrderId = parseInt('{$fromOrderId|default=0}', 10) || 0;
     (function prefillClientPhoneFromQuery(){
-        var match = window.location.search.match(/[?&]client_phone=([^&]*)/);
-        if (match && match[1]) {
-            var phone = decodeURIComponent(match[1]);
-            if (phone) {
-                $('input[name="client_phone"]').val(phone);
+        if (fromOrderId > 0) {
+            if (!canEditHistoryPhone) {
+                $('input[name="client_phone"]').prop('readonly', true).attr('lay-verify', 'required');
             }
+            return;
         }
     })();
 
@@ -231,7 +235,29 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
                 $select.append($option);
             });
 
-            if (defaultPrUserId !== '') {
+            if (!canEditHistoryPhone && fromOrderId > 0 && parseInt(lockedPrUserId, 10) > 0) {
+                var lockedIdStr = String(lockedPrUserId);
+                var $matchedOption = $select.find('option').filter(function(){
+                    return $(this).val() === lockedIdStr;
+                });
+                var resolvedLockedName = '';
+                if ($matchedOption.length > 0) {
+                    resolvedLockedName = $matchedOption.first().attr('data-name') || lockedPrUserName || '';
+                } else {
+                    resolvedLockedName = lockedPrUserName || '';
+                    var displayLockedText = resolvedLockedName
+                        ? (lockedPrUserIsOpen === 0 ? (resolvedLockedName + '（已停用）') : resolvedLockedName)
+                        : ('原负责人#' + lockedIdStr + '（已停用）');
+                    var $disabledOwnerOption = $('<option></option>')
+                        .val(lockedIdStr)
+                        .text(displayLockedText)
+                        .attr('data-name', resolvedLockedName);
+                    $select.append($disabledOwnerOption);
+                }
+                $select.val(lockedIdStr);
+                syncPrUserFields(lockedIdStr, resolvedLockedName);
+                $select.removeAttr('lay-verify').prop('disabled', true);
+            } else if (defaultPrUserId !== '') {
                 $select.val(defaultPrUserId);
                 syncPrUserFields(defaultPrUserId, defaultPrUserName);
             }
@@ -280,6 +306,11 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
         }
     });
 
+    if (!canEditHistoryPhone && fromOrderId > 0 && parseInt(lockedPrUserId, 10) > 0) {
+        $('#pr_user_select').removeAttr('lay-verify').prop('disabled', true);
+        syncPrUserFields(String(lockedPrUserId), lockedPrUserName || '');
+    }
+
     loadProductOptions();
     loadPrUserOptions();
     form.render('select');
@@ -307,6 +338,9 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
             }
         },
         phone11: function(value){
+            if (!canEditHistoryPhone && fromOrderId > 0) {
+                return;
+            }
             if (!/^\d{11}$/.test($.trim(value))) {
                 return '请输入11位客户手机号';
             }
@@ -316,6 +350,7 @@ layui.use(['upload', 'form', 'jquery', 'layer', 'laydate'], function(){
     form.on('submit(formSubmit)', function(data){
         var postData = {
             client_phone: data.field.client_phone || '',
+            from_order_id: data.field.from_order_id || fromOrderId || 0,
             order_time: data.field.order_time || '',
             money: formatToTwoDecimals(data.field.money),
             profit: formatToTwoDecimals(data.field.profit),

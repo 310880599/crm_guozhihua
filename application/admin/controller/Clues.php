@@ -6,6 +6,7 @@ use think\Db;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use think\facade\Session;
+use app\admin\service\PhonePrivacyService;
 // require_once '../vendor/PHPExcel/PHPExcel.php';
 class Clues extends Common{
     //线索列表
@@ -20,10 +21,7 @@ class Clues extends Common{
                 ->paginate(array('list_rows'=>$pageSize,'page'=>$page))
                 ->toArray();
              // 手机号加密处理
-            foreach ($list['data'] as $key => $value) {
-               $value['phone'] = mb_substr($value['phone'], 0, 3).'****'. mb_substr($value['phone'], 7, 11);
-               $list['data'][$key] = $value;
-            }
+            $list['data'] = PhonePrivacyService::maskClientList($list['data'] ?? []);
             return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$list['data'],'count'=>$list['total'],'rel'=>1];
         }
 
@@ -50,6 +48,7 @@ class Clues extends Common{
                 ->order('ut_time desc')
                 ->paginate(array('list_rows'=>$pageSize,'page'=>$page))
                 ->toArray();
+            $list['data'] = PhonePrivacyService::maskClientList($list['data'] ?? []);
             return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$list['data'],'count'=>$list['total'],'rel'=>1];
         }
 
@@ -217,6 +216,18 @@ class Clues extends Common{
         if (Request::isAjax()){
             $data  = Request::param();
             $data['ut_time'] = date("Y-m-d H:i:s",time());
+            $leadId = (int)($data['id'] ?? 0);
+            $existLead = $leadId > 0 ? Db::table('crm_leads')->where(['id' => $leadId])->where('status', 0)->find() : null;
+            if (!empty($existLead) && is_array($existLead)) {
+                $canEditPhone = PhonePrivacyService::canEditClientPhone($existLead);
+                if (!$canEditPhone || PhonePrivacyService::containsMaskedPhone($data['phone'] ?? '')) {
+                    if (array_key_exists('phone', $existLead)) {
+                        $data['phone'] = $existLead['phone'];
+                    } else {
+                        unset($data['phone']);
+                    }
+                }
+            }
 
             $result = Db::table('crm_leads')->where(['id'=>$data['id']])->where('status',0)->update($data);
             if ($result){
@@ -230,6 +241,9 @@ class Clues extends Common{
 
 
         $result = Db::table('crm_leads') ->where(['id' => Request::param('id')])->find();
+        if (is_array($result)) {
+            $result = PhonePrivacyService::maskClientRow($result);
+        }
         $this -> assign('result',$result);
 
         $xsSourceList = Db::table('crm_clues_source')->select();
@@ -506,6 +520,9 @@ class Clues extends Common{
         $this -> assign('khStatusList',$khStatusList);
 
         $result = Db::table('crm_leads') ->where(['id' => Request::param('id')])->find();
+        if (is_array($result)) {
+            $result = PhonePrivacyService::maskClientRow($result);
+        }
         $this -> assign('result',$result);
         return $this -> fetch('clues/turn_kh');
     }
@@ -585,7 +602,9 @@ class Clues extends Common{
         $limit =input('limit')?input('limit'):config('pageSize');
         $keyword = Request::param('keyword');
         $list= model('clues') -> getCluesSearchList($page,$limit,$keyword);
-        return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$list['data'],'count'=>$list['total'],'rel'=>1];
+        $rows = (!empty($list) && !empty($list['data'])) ? PhonePrivacyService::maskClientList($list['data']) : [];
+        $total = (!empty($list) && isset($list['total'])) ? $list['total'] : 0;
+        return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$rows,'count'=>$total,'rel'=>1];
 
     }
 
@@ -596,7 +615,9 @@ class Clues extends Common{
         $limit =input('limit')?input('limit'):config('pageSize');
         $keyword = Request::param('keyword');
         $list= model('clues') -> getPersonCluesSearchList($page,$limit,$keyword);
-        return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$list['data'],'count'=>$list['total'],'rel'=>1];
+        $rows = (!empty($list) && !empty($list['data'])) ? PhonePrivacyService::maskClientList($list['data']) : [];
+        $total = (!empty($list) && isset($list['total'])) ? $list['total'] : 0;
+        return $result = ['code'=>0,'msg'=>'获取成功!','data'=>$rows,'count'=>$total,'rel'=>1];
 
     }
 

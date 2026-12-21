@@ -1803,6 +1803,7 @@ class ClientFollowService
         foreach ($rows as $row) {
             $out[] = $this->buildTodoFollowTableRow($row, $inquiryMap, $portMap, $productMap, $jointAdminMap);
         }
+        $out = PhonePrivacyService::maskClientList($out);
 
         return [
             'code' => 0,

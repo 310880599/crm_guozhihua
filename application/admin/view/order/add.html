@@ -346,7 +346,7 @@
                 area: ['640px', '640px'],
                 maxmin: true,
                 shadeClose: false,
-                content: "{:url('HistoryOrder/add')}" + "?client_phone=" + encodeURIComponent(phone || ''),
+                content: "{:url('HistoryOrder/add')}" + "?order_id=" + encodeURIComponent(window.__draftId || (typeof __DRAFT_ID__ !== 'undefined' ? __DRAFT_ID__ : 0) || ''),
                 end: function () {
                     checkHistoryOrderMissingByContact(phone);
                 }
@@ -363,7 +363,7 @@
             $.ajax({
                 type: "GET",
                 dataType: "json",
-                url: "{:url('Order/checkHistoryOrderMissing')}" + "?contact=" + encodeURIComponent(contactTrimmed) + "&source=" + encodeURIComponent(currentSource),
+                url: "{:url('Order/checkHistoryOrderMissing')}" + "?contact=" + encodeURIComponent(contactTrimmed) + "&source=" + encodeURIComponent(currentSource) + "&order_id=" + encodeURIComponent(window.__draftId || (typeof __DRAFT_ID__ !== 'undefined' ? __DRAFT_ID__ : 0) || ''),
                 success: function (res) {
                     if (res && res.code == 1 && res.is_return === true && res.missing === true) {
                         showHistoryOrderMissingHint();

@@ -436,6 +436,25 @@ layui.use(['form', 'layer', 'table', 'laydate'], function () {
     var submittingApply = false;
     var resubmittingApply = false;
     var isRejectedEditMode = (pageMode === 'rejected_edit');
+    var canEditShippingPhone = true;
+    function applyShippingPhonePrivacy(payload) {
+        payload = payload || {};
+        var canEdit = true;
+        if (payload.can_edit_phone === 0 || payload.can_edit_phone === '0' || payload.can_view_full_phone === 0) {
+            canEdit = false;
+        }
+        canEditShippingPhone = canEdit;
+        var $phone = $('#receiver_phone');
+        if (!canEdit) {
+            $phone.prop('readonly', true);
+            if (!$('#phonePrivacyTip').length) {
+                $phone.after('<div id="phonePrivacyTip" class="layui-word-aux">暂无完整号码查看权限，电话号码不可修改。</div>');
+            }
+        } else {
+            $phone.prop('readonly', false);
+            $('#phonePrivacyTip').remove();
+        }
+    }
     var formLockedAfterSubmit = false;
     var formLockedAfterResubmit = false;
     var currentOrderMoney = null;
@@ -655,6 +674,7 @@ layui.use(['form', 'layer', 'table', 'laydate'], function () {
             }
         }
         $('#selected-order-tip').text('已选择订单：' + (order.order_no || ''));
+        applyShippingPhonePrivacy(order);
     }
 
     function findOrderSourceItem(orderItemId) {
@@ -3143,6 +3163,7 @@ layui.use(['form', 'layer', 'table', 'laydate'], function () {
         }
         $('#order_id').val(draftData.order_id);
         fillOrderDisplay(draftData.order || {}, false);
+        applyShippingPhonePrivacy(draftData);
         orderSourceItems = draftData.order_source_items || draftData.items || [];
         renderProductTable(orderSourceItems);
 
@@ -3236,6 +3257,7 @@ layui.use(['form', 'layer', 'table', 'laydate'], function () {
         $('#shipping_date').val(draftData.shipping_date || '');
         $('#receiver_name').val(draftData.receiver_name || '');
         $('#receiver_phone').val(draftData.receiver_phone || '');
+        applyShippingPhonePrivacy(draftData);
         $('#receiver_address').val(draftData.receiver_address || '');
         $('#shipping_method').val(draftData.shipping_method || '');
         $('#shipping_remark').val(draftData.shipping_remark || '');

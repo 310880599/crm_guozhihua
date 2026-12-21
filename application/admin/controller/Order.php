@@ -10,6 +10,7 @@ use app\admin\service\OrderImageService;
 use app\admin\service\OrderService;
 use app\admin\service\OrderContractAttachmentService;
 use app\admin\service\ClientOrderService;
+use app\admin\service\PhonePrivacyService;
 
 class Order extends Common
 {
@@ -2138,11 +2139,25 @@ class Order extends Common
             ]);
         }
 
+        if ($orderId > 0 && (PhonePrivacyService::containsMaskedPhone($contact) || !preg_match('/^\d{11}$/', $contact))) {
+            $existOrder = PhonePrivacyService::loadOrderOwnerRow($orderId);
+            if (!empty($existOrder['contact'])) {
+                $contact = OrderService::normalizeContact((string)$existOrder['contact']);
+            }
+        }
         $rule = OrderService::getReturnOrderRuleByContact($contact, $orderId);
+        $outputRule = $rule;
+        $clientRow = null;
+        if (!empty($rule['leads_id'])) {
+            $clientRow = Db::name('crm_leads')->where('id', (int)$rule['leads_id'])->field('id,pr_user_id,status')->find();
+        }
+        if (!PhonePrivacyService::canViewFullClientPhone(is_array($clientRow) ? $clientRow : [])) {
+            unset($outputRule['phones'], $outputRule['matched_contact']);
+        }
         return json([
             'code' => 1,
             'msg' => (string)($rule['message'] ?? ''),
-            'data' => $rule,
+            'data' => $outputRule,
         ]);
     }
 
@@ -2176,6 +2191,13 @@ class Order extends Common
     {
         $contact = OrderService::normalizeContact(Request::param('contact', ''));
         $currentSource = trim((string)Request::param('source', ''));
+        $orderIdForPhone = (int)Request::param('order_id/d', 0);
+        if ($orderIdForPhone > 0 && (PhonePrivacyService::containsMaskedPhone($contact) || $contact === '' || !preg_match('/^\d{11}$/', $contact))) {
+            $existOrder = PhonePrivacyService::loadOrderOwnerRow($orderIdForPhone);
+            if (!empty($existOrder['contact'])) {
+                $contact = OrderService::normalizeContact((string)$existOrder['contact']);
+            }
+        }
 
         if ($contact === '') {
             return json(['code' => 1, 'is_return' => false, 'missing' => false]);
@@ -2307,10 +2329,18 @@ class Order extends Common
                 return json(['code' => -200, 'msg' => '缺少订单ID参数']);
             }
 
+            $existingOrderForPhone = Db::name('crm_client_order')->where('id', $id)->find();
+            if (!$existingOrderForPhone) {
+                return json(['code' => -200, 'msg' => '订单不存在或已删除']);
+            }
+            $canEditOrderPhone = PhonePrivacyService::canEditOrderPhone($existingOrderForPhone);
+
             // ====== 联系方式统一清洗与校验 ======
             $rawContact = Request::param('contact', '');
             $cleanContact = OrderService::normalizeContact($rawContact);
-            if (
+            if (!$canEditOrderPhone) {
+                $cleanContact = OrderService::normalizeContact((string)($existingOrderForPhone['contact'] ?? ''));
+            } elseif (
                 !ctype_digit($cleanContact)
                 || strlen($cleanContact) != 11
             ) {
@@ -2849,6 +2879,21 @@ class Order extends Common
                     }
                 }
 
+                $lockedOrderForPhone = Db::name('crm_client_order')->where('id', $id)->lock(true)->find();
+                if (empty($lockedOrderForPhone)) {
+                    throw new \Exception('订单不存在或已删除');
+                }
+                unset($data['pr_user_id']);
+                if (!$canEditOrderPhone
+                    || !PhonePrivacyService::canEditOrderPhone($lockedOrderForPhone)
+                    || PhonePrivacyService::containsMaskedPhone($data['contact'] ?? '')
+                ) {
+                    $data['contact'] = (string)($lockedOrderForPhone['contact'] ?? '');
+                    if (array_key_exists('cphone', $data)) {
+                        $data['cphone'] = $lockedOrderForPhone['cphone'] ?? null;
+                    }
+                }
+
                 // 更新订单主表数据（含 from=draft 时的 check_status 提审字段）
                 $mainUpdate = Db::name('crm_client_order')->where('id', $id);
                 if ($autoSubmitFromDraft) {
@@ -3375,6 +3420,10 @@ class Order extends Common
         $order['source_port'] = $orderSourcePort;
         $order['source_port_id'] = $orderSourcePortId;
 
+        $canEditPhone = PhonePrivacyService::canEditOrderPhone($order) ? 1 : 0;
+        $order = PhonePrivacyService::maskOrderRow($order);
+        $this->assign('canEditPhone', $canEditPhone);
+        $this->assign('canViewFullPhone', $canEditPhone);
         // 将订单主表和明细数据分配给模板
         $this->assign('orderInfo', $order);
         $this->assign('orderItems', $items);
@@ -3626,6 +3675,8 @@ class Order extends Common
         $this->assign('managerList', $managerList);
 
 
+        $this->assign('canViewFullPhone', PhonePrivacyService::canViewFullOrderPhone($order) ? 1 : 0);
+        $order = PhonePrivacyService::maskOrderRow($order);
         // 将订单主表和明细数据分配给模板
         $this->assign('orderInfo', $order);
         $this->assign('orderItems', $items);
@@ -4395,7 +4446,7 @@ class Order extends Common
         return $result = [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalInquiries' => $totalInquiries,
@@ -4565,6 +4616,7 @@ class Order extends Common
             ->paginate(array('list_rows' => $limit, 'page' => $page))
             ->toArray();
         //var_dump($list);
+        $list['data'] = PhonePrivacyService::maskOrderList($list['data'] ?? []);
         return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -4742,7 +4794,7 @@ class Order extends Common
         return $result = [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalInquiries' => $totalInquiries,
@@ -4974,7 +5026,7 @@ class Order extends Common
         return $result = [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalInquiries' => $totalInquiries,
@@ -5348,6 +5400,10 @@ class Order extends Common
                 ];
             }
         }
+        $draftRow = is_array($order) ? $order : [];
+        if (!PhonePrivacyService::canViewFullOrderPhone($draftRow)) {
+            $formData['contact'] = PhonePrivacyService::maskPhoneListValue($formData['contact'] ?? '');
+        }
         return json(['code' => 0, 'msg' => 'ok', 'data' => ['id' => $id, 'formData' => $formData]]);
     }
 
@@ -5497,7 +5553,18 @@ class Order extends Common
         }
         $now = date('Y-m-d H:i:s');
         $data = [];
-        $data['contact']          = OrderService::normalizeContact(Request::param('contact', ''));
+        $submittedContact = OrderService::normalizeContact(Request::param('contact', ''));
+        $draftOrderForPhone = Db::table('crm_client_order')->where('id', $draftId)->find();
+        $originalDraftContact = (string)(($draftOrderForPhone['contact'] ?? ''));
+        $canEditDraftPhone = $draftOrderForPhone ? PhonePrivacyService::canEditOrderPhone($draftOrderForPhone) : true;
+        if (!$canEditDraftPhone || PhonePrivacyService::containsMaskedPhone($submittedContact) || PhonePrivacyService::containsMaskedPhone(Request::param('contact', ''))) {
+            $data['contact'] = $originalDraftContact;
+        } else {
+            $data['contact'] = $submittedContact;
+        }
+        if (PhonePrivacyService::containsMaskedPhone($data['contact'])) {
+            $data['contact'] = $originalDraftContact;
+        }
         $data['cname']            = Request::param('cname', '');
         $data['customer_type_flag'] = in_array(Request::param('customer_type_flag'), ['0', '1']) ? (int)Request::param('customer_type_flag') : 0;
         $data['client_company']   = Request::param('client_company', '');
@@ -5682,8 +5749,22 @@ class Order extends Common
         $data['oper_user'] = Session::get('username');
         $data['status'] = '草稿';
         // 严禁修改 check_status，不写入 $data。更新必须仍是草稿，避免覆盖刚刚提审成功的正式 JSON。
+        unset($data['pr_user_id']);
         Db::startTrans();
         try {
+            $lockedDraft = Db::name('crm_client_order')
+                ->where('id', $draftId)
+                ->where('check_status', 0)
+                ->lock(true)
+                ->find();
+            if (empty($lockedDraft) || (int)($lockedDraft['pr_user_id'] ?? 0) !== (int)$aid) {
+                throw new \Exception('draft_already_submitted');
+            }
+            if (!PhonePrivacyService::canEditOrderPhone($lockedDraft)
+                || PhonePrivacyService::containsMaskedPhone($data['contact'] ?? '')
+            ) {
+                $data['contact'] = (string)($lockedDraft['contact'] ?? '');
+            }
             $affected = Db::name('crm_client_order')
                 ->where('id', $draftId)
                 ->where('check_status', 0)
@@ -5879,7 +5960,7 @@ class Order extends Common
         return [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalMoney' => number_format($totalMoney, 2),
@@ -6111,7 +6192,7 @@ class Order extends Common
         return $result = [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalInquiries' => $totalInquiries,
@@ -6285,7 +6366,7 @@ class Order extends Common
         return $result = [
             'code' => 0,
             'msg' => '获取成功!',
-            'data' => $list['data'],
+            'data' => PhonePrivacyService::maskOrderList($list['data'] ?? []),
             'count' => $list['total'],
             'rel' => 1,
             'totalInquiries' => $totalInquiries,

@@ -4,6 +4,7 @@ namespace app\admin\controller;
 
 use app\admin\model\Admin;
 use app\admin\service\OrderService;
+use app\admin\service\PhonePrivacyService;
 use think\Db;
 use think\facade\Env;
 use think\facade\Request;
@@ -284,6 +285,8 @@ class Index extends Common
             ->limit(5)
             ->select();
 
+        $unreadNotifications = PhonePrivacyService::maskNotificationRows($unreadNotifications ?: []);
+        $readNotifications = PhonePrivacyService::maskNotificationRows($readNotifications ?: []);
         $this->assign('unreadNotifications', $unreadNotifications);
         $this->assign('readNotifications', $readNotifications);
 
@@ -540,6 +543,8 @@ class Index extends Common
                 ->limit(5)
                 ->select();
 
+            $unreadNotifications = PhonePrivacyService::maskNotificationRows($unreadNotifications ?: []);
+            $readNotifications = PhonePrivacyService::maskNotificationRows($readNotifications ?: []);
             return json([
                 'code' => 1,
                 'msg' => 'success',

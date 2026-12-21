@@ -27,6 +27,7 @@ use app\admin\service\OrderService;
 use app\admin\service\PositionTitleService;
 use app\admin\service\SuccessClientOrderService;
 use app\admin\service\SuccessClientApplyService;
+use app\admin\service\PhonePrivacyService;
 
 class Client extends Common
 {
@@ -400,6 +401,7 @@ class Client extends Common
         }
         unset($row);    
         $this->appendKhRankDisplayForRows($rows);
+        $list['data'] = PhonePrivacyService::maskClientList($list['data']);
         return [
             'code'  => 0,
             'msg'   => '获取成功!',
@@ -570,6 +572,7 @@ class Client extends Common
 
             $this->appendKhRankDisplayForRows($rows);
             $this->appendClientRowMarksForRows($rows);
+            $rows = PhonePrivacyService::maskClientList($rows);
             return ['code' => 0, 'msg' => '获取成功!', 'data' => $rows, 'count' => $list['total'], 'rel' => 1];
         }
 
@@ -1023,7 +1026,7 @@ class Client extends Common
     {
         $keyword = Request::param('keyword', []);
         $svc = new CheckOrderService();
-        return json($svc->search(
+        $result = $svc->search(
             is_array($keyword) ? $keyword : [],
             input('page') ?? 1,
             input('limit') ?? config('pageSize'),
@@ -1036,7 +1039,11 @@ class Client extends Common
                 return $this->getOrgWhere($org, $alias);
             },
             $this->getCurrentAdminContext()
-        ));
+        );
+        if (isset($result['data']) && is_array($result['data'])) {
+            $result['data'] = PhonePrivacyService::maskOrderList($result['data']);
+        }
+        return json($result);
     }
 
     /**
@@ -1238,6 +1245,7 @@ class Client extends Common
     {
         try {
             $payload = (new CheckOrderService())->buildRestrictedFollowDialogClient($client);
+            $payload = PhonePrivacyService::maskFollowClientPayload($payload);
         } catch (\Throwable $e) {
             return json(['code' => 1, 'msg' => '获取客户信息失败']);
         }
@@ -1480,6 +1488,7 @@ class Client extends Common
             unset($row);
 
             $this->appendKhRankDisplayForRows($rows);
+            $rows = PhonePrivacyService::maskClientList($rows);
 
             // 返回数据列表
             return [
@@ -1937,6 +1946,7 @@ class Client extends Common
             $this->enrichLeadsRows($rows);
             $this->appendSuccessClientOrderSummary($rows);
             $this->appendDealTimes($rows);
+            $rows = PhonePrivacyService::maskClientList($rows);
             // ====== 修改 successCliList 结束 ======
             // 返回数据列表
             return [
@@ -2779,9 +2789,9 @@ class Client extends Common
 
         $contactExist = $query->find();
         if ($contactExist) {
-            $find = Db::table('crm_leads')->where('id', $contactExist['leads_id'])->find();
+            $find = Db::table('crm_leads')->where('id', $contactExist['leads_id'])->field('id,pr_user,pr_user_id,status')->find();
             $owner = $find ? $find['pr_user'] : '';
-            return [false, $contactExist['contact_value'] . '客户信息已存在，当前所属人' . $owner];
+            return [false, PhonePrivacyService::maskDuplicatePhoneMessage($contactExist['contact_value'], $owner, $find ?: null)];
         }
 
         return [true, ''];
@@ -3582,7 +3592,7 @@ class Client extends Common
 
             $clientForPermission = Db::table('crm_leads')
                 ->where('id', $id)
-                ->field('id,pr_user,joint_person,inquiry_id,port_id')
+                ->field('id,pr_user,pr_user_id,status,joint_person,inquiry_id,port_id')
                 ->find();
             if (!$clientForPermission) {
                 $this->redisUnLock();
@@ -3594,6 +3604,8 @@ class Client extends Common
                 $this->redisUnLock();
                 return fail('您无此操作权限');
             }
+
+            $protectClientPhones = !PhonePrivacyService::canEditClientPhone($clientForPermission);
 
             $kh_name = Request::param('kh_name');
 
@@ -3610,10 +3622,12 @@ class Client extends Common
 
             // 1) 基础校验（与新增保持一致：主电话必填、11位；辅号可选且11位；两者不能相同）
             $contact = [];
-            list($res, $require_check) = $this->checkDataNew($contact);
-            if (!$res) {
-                $this->redisUnLock();
-                return fail($require_check);
+            if (empty($protectClientPhones)) {
+                list($res, $require_check) = $this->checkDataNew($contact);
+                if (!$res) {
+                    $this->redisUnLock();
+                    return fail($require_check);
+                }
             }
 
             // 2) 获取旧数据的产品ID，用于判断是否改了产品
@@ -3725,102 +3739,134 @@ class Client extends Common
             }
             $data['joint_person'] = $jpStr;
 
-            // 4) 查重（按 contact_value 直接查；会自动排除自身 leads_id）
-            list($res, $msg) = $this->checkDuplicateNew($data);
-            if (!$res) {
-                $this->redisUnLock();
-                return fail($msg);
-            }
-
-            // 5) 解析主/辅电话及职位身份（严格一一对应）
-            list($ok, $errMsg, $mainContacts, $auxContact, $mainPhones, $auxPhone) = $this->parsePhoneWithPositionTitles();
-            if (!$ok) {
-                $this->redisUnLock();
-                return fail($errMsg);
-            }
-
-
-            // ** 新增：检查主电话和辅助电话在其他客户中是否存在重复（全局唯一） **
-            // [替换] 构建去重检查列表（展开多个主电话）
-            $phonesToCheck = $mainPhones;
-            if ($auxPhone !== '') {
-                $phonesToCheck[] = $auxPhone;
-            }
-            $phonesToCheck = array_values(array_unique(array_filter($phonesToCheck, function ($v) {
-                return $v !== '';
-            })));
-            if (!empty($phonesToCheck)) {
-                $duplicateContact = \think\Db::table('crm_contacts')
-                    ->where('is_delete', 0)
-                    ->where('leads_id', '<>', $id)
-                    ->whereIn('contact_value', $phonesToCheck)
-                    ->find();
-                if ($duplicateContact) {
+            $mainContacts = [];
+            $auxContact = null;
+            $mainPhones = [];
+            $auxPhone = '';
+            if (empty($protectClientPhones)) {
+                // 4) 查重（按 contact_value 直接查；会自动排除自身 leads_id）
+                list($res, $msg) = $this->checkDuplicateNew($data);
+                if (!$res) {
                     $this->redisUnLock();
-                    return json([
-                        'code' => -200,
-                        'msg'  => '电话号码 ' . $duplicateContact['contact_value'] . ' 已存在于其他客户信息中，请更换号码',
-                        'data' => []
-                    ]);
+                    return fail($msg);
                 }
+
+                // 5) 解析主/辅电话及职位身份（严格一一对应）
+                list($ok, $errMsg, $mainContacts, $auxContact, $mainPhones, $auxPhone) = $this->parsePhoneWithPositionTitles();
+                if (!$ok) {
+                    $this->redisUnLock();
+                    return fail($errMsg);
+                }
+
+                // ** 新增：检查主电话和辅助电话在其他客户中是否存在重复（全局唯一） **
+                $phonesToCheck = $mainPhones;
+                if ($auxPhone !== '') {
+                    $phonesToCheck[] = $auxPhone;
+                }
+                $phonesToCheck = array_values(array_unique(array_filter($phonesToCheck, function ($v) {
+                    return $v !== '';
+                })));
+                if (!empty($phonesToCheck)) {
+                    $duplicateContact = \think\Db::table('crm_contacts')
+                        ->where('is_delete', 0)
+                        ->where('leads_id', '<>', $id)
+                        ->whereIn('contact_value', $phonesToCheck)
+                        ->find();
+                    if ($duplicateContact) {
+                        $this->redisUnLock();
+                        $dupClient = PhonePrivacyService::resolveClientRowByContactValue($duplicateContact['contact_value']);
+                        return json([
+                            'code' => -200,
+                            'msg'  => PhonePrivacyService::maskDuplicatePhoneOnlyMessage($duplicateContact['contact_value'], $dupClient),
+                            'data' => []
+                        ]);
+                    }
+                }
+            } else {
+                $existingPhones = $this->loadExistingClientPhoneSnapshot($id);
+                $mainPhones = $existingPhones['main'];
+                $auxPhone = $existingPhones['aux'];
             }
-            // ** 新增逻辑结束 **
+
+            $protectClientPhonesBeforeTx = !empty($protectClientPhones);
+            unset($data['pr_user_id'], $data['pr_user'], $data['status']);
 
             try {
                 \think\Db::startTrans();
 
-                // 更新主表
+                // 事务内先锁定原始客户记录，再基于修改前真实归属复核权限，防止并发负责人转移导致越权或空联系人重建
+                $lockedLead = \think\Db::table('crm_leads')->where('id', $id)->lock(true)->find();
+                if (empty($lockedLead)) {
+                    throw new \Exception('客户不存在');
+                }
+                if (!$canEditAnyClient && !$this->canEditClientByOwnership($lockedLead)) {
+                    throw new \Exception('您无此操作权限');
+                }
+
+                $canEditPhoneLocked = PhonePrivacyService::canEditClientPhone($lockedLead);
+                $canReplaceContacts = !$protectClientPhonesBeforeTx && $canEditPhoneLocked && !empty($mainContacts);
+
+                // 更新主表（不信任客户端负责人字段）
                 \think\Db::table('crm_leads')->where('id', $id)->update($data);
                 // 兼容字段：首个主电话职位身份同步到 crm_leads（字段存在才写）
-                $firstMainTitle = !empty($mainContacts) ? $this->extractContactPositionTitlePayload($mainContacts[0]) : ['position_title_id' => null, 'position_title' => ''];
-                $leadsTitlePatch = [];
-                $this->appendPositionTitleFieldsBySchema('crm_leads', $leadsTitlePatch, $firstMainTitle);
-                if (!empty($leadsTitlePatch)) {
-                    \think\Db::table('crm_leads')->where('id', $id)->update($leadsTitlePatch);
+                if ($canReplaceContacts) {
+                    $firstMainTitle = !empty($mainContacts) ? $this->extractContactPositionTitlePayload($mainContacts[0]) : ['position_title_id' => null, 'position_title' => ''];
+                    $leadsTitlePatch = [];
+                    $this->appendPositionTitleFieldsBySchema('crm_leads', $leadsTitlePatch, $firstMainTitle);
+                    if (!empty($leadsTitlePatch)) {
+                        \think\Db::table('crm_leads')->where('id', $id)->update($leadsTitlePatch);
+                    }
                 }
 
-                
                 $now = date("Y-m-d H:i:s");
-                $contactsToInsert = [];
 
-                // 编辑按要求：删除旧联系方式（主电话/辅助电话）后重插
-                \think\Db::table('crm_contacts')
-                    ->where('leads_id', $id)
-                    ->whereIn('contact_type', [1, 3])
-                    ->delete();
+                if (!$canReplaceContacts) {
+                    $this->updateClientContactTitlesPreservingPhones($id);
+                    $existingPhones = $this->loadExistingClientPhoneSnapshot($id);
+                    $mainPhones = $existingPhones['main'];
+                    $auxPhone = $existingPhones['aux'];
+                } else {
+                    $contactsToInsert = [];
 
-                foreach ($mainContacts as $item) {
-                    $titlePayload = $this->extractContactPositionTitlePayload($item);
-                    $contactRow = [
-                        'leads_id'      => $id,
-                        'contact_type'  => $item['contact_type'],
-                        'contact_extra' => '',
-                        'contact_value' => $item['contact_value'],
-                        'vdigits'       => $item['contact_value'],
-                        'is_delete'     => 0,
-                        'created_at'    => $now,
-                    ];
-                    $this->appendPositionTitleFieldsBySchema('crm_contacts', $contactRow, $titlePayload);
-                    $contactsToInsert[] = $contactRow;
-                }
-                if ($auxContact) {
-                    $auxTitlePayload = $this->extractContactPositionTitlePayload($auxContact);
-                    $auxRow = [
-                        'leads_id'      => $id,
-                        'contact_type'  => $auxContact['contact_type'],
-                        'contact_extra' => '',
-                        'contact_value' => $auxContact['contact_value'],
-                        'vdigits'       => $auxContact['contact_value'],
-                        'is_delete'     => 0,
-                        'created_at'    => $now,
-                    ];
-                    $this->appendPositionTitleFieldsBySchema('crm_contacts', $auxRow, $auxTitlePayload);
-                    $contactsToInsert[] = $auxRow;
-                }
+                    // 编辑按要求：删除旧联系方式（主电话/辅助电话）后重插
+                    \think\Db::table('crm_contacts')
+                        ->where('leads_id', $id)
+                        ->whereIn('contact_type', [1, 3])
+                        ->delete();
 
-                // 批量插入新联系方式记录
-                if (!empty($contactsToInsert)) {
-                    \think\Db::table('crm_contacts')->insertAll($contactsToInsert);
+                    foreach ($mainContacts as $item) {
+                        $titlePayload = $this->extractContactPositionTitlePayload($item);
+                        $contactRow = [
+                            'leads_id'      => $id,
+                            'contact_type'  => $item['contact_type'],
+                            'contact_extra' => '',
+                            'contact_value' => $item['contact_value'],
+                            'vdigits'       => $item['contact_value'],
+                            'is_delete'     => 0,
+                            'created_at'    => $now,
+                        ];
+                        $this->appendPositionTitleFieldsBySchema('crm_contacts', $contactRow, $titlePayload);
+                        $contactsToInsert[] = $contactRow;
+                    }
+                    if ($auxContact) {
+                        $auxTitlePayload = $this->extractContactPositionTitlePayload($auxContact);
+                        $auxRow = [
+                            'leads_id'      => $id,
+                            'contact_type'  => $auxContact['contact_type'],
+                            'contact_extra' => '',
+                            'contact_value' => $auxContact['contact_value'],
+                            'vdigits'       => $auxContact['contact_value'],
+                            'is_delete'     => 0,
+                            'created_at'    => $now,
+                        ];
+                        $this->appendPositionTitleFieldsBySchema('crm_contacts', $auxRow, $auxTitlePayload);
+                        $contactsToInsert[] = $auxRow;
+                    }
+
+                    // 批量插入新联系方式记录
+                    if (!empty($contactsToInsert)) {
+                        \think\Db::table('crm_contacts')->insertAll($contactsToInsert);
+                    }
                 }
 
 
@@ -4041,12 +4087,21 @@ class Client extends Common
         }
         $this->assign('jointPersonInit', json_encode($jointPersonInit, JSON_UNESCAPED_UNICODE));
 
+        $canEditPhone = PhonePrivacyService::canEditClientPhone($result) ? 1 : 0;
+        if (!$canEditPhone) {
+            foreach ($mainPhoneList as $idx => $item) {
+                $mainPhoneList[$idx]['phone'] = PhonePrivacyService::maskPhone($item['phone'] ?? '');
+            }
+            $auxPhone = PhonePrivacyService::maskPhone($auxPhone);
+        }
         // 页面回填
         $this->assign('result', $result);
         $this->assign('mainPhoneList', json_encode($mainPhoneList, JSON_UNESCAPED_UNICODE));
         $this->assign('auxPhone',  $auxPhone);
         $this->assign('auxPhonePositionTitle',  $auxPhonePositionTitle);
         $this->assign('auxPhonePositionTitleId',  $auxPhonePositionTitleId);
+        $this->assign('canEditPhone', $canEditPhone);
+        $this->assign('canViewFullPhone', $canEditPhone);
         $positionTitleList = $this->getPositionTitleService()->getActivePositionTitleList();
         $this->assign('positionTitleList', $positionTitleList);
         $this->assign('positionTitleListJson', json_encode($positionTitleList, JSON_UNESCAPED_UNICODE));
@@ -4109,9 +4164,25 @@ class Client extends Common
         }
 
         $viewData = $this->getClientDetailService()->buildDetailViewData($client);
+        $mainPhoneList = [];
+        if (!empty($viewData['mainPhoneList'])) {
+            $decoded = json_decode((string)$viewData['mainPhoneList'], true);
+            $mainPhoneList = is_array($decoded) ? $decoded : [];
+        }
+        $maskedView = PhonePrivacyService::maskDetailViewData([
+            'mainPhoneList' => $mainPhoneList,
+            'auxPhone' => $viewData['auxPhone'] ?? '',
+        ], $client);
+        $viewData['mainPhoneList'] = json_encode($maskedView['mainPhoneList'], JSON_UNESCAPED_UNICODE);
+        $viewData['auxPhone'] = $maskedView['auxPhone'];
+        if (isset($viewData['result']) && is_array($viewData['result'])) {
+            $viewData['result'] = PhonePrivacyService::maskClientRow($viewData['result']);
+        }
         foreach ($viewData as $key => $value) {
             $this->assign($key, $value);
         }
+        $this->assign('canViewFullPhone', !empty($maskedView['can_view_full_phone']) ? 1 : 0);
+        $this->assign('canEditPhone', 0);
 
         return $this->fetch('client/details');
     }
@@ -4870,6 +4941,7 @@ class Client extends Common
                 'display_phone' => $displayPhone,
             ];
         }
+        $clientPhoneList = PhonePrivacyService::maskClientList($clientPhoneList);
         $this->assign('clientPhoneList', $clientPhoneList);
 
         $libTypeList = Db::table('crm_liberum_type')
@@ -4978,6 +5050,7 @@ class Client extends Common
         if (!empty($list) && !empty($list['data']) && is_array($list['data'])) {
             $this->enrichLeadsRows($list['data']);
         }
+        $list['data'] = PhonePrivacyService::maskClientList($list['data'] ?? []);
         return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -5168,6 +5241,7 @@ class Client extends Common
 
         $this->appendKhRankDisplayForRows($rows);
         $this->appendClientRowMarksForRows($rows);
+        $rows = PhonePrivacyService::maskClientList($rows);
         return ['code' => 0, 'msg' => '获取成功!', 'data' => $rows, 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -5199,6 +5273,7 @@ class Client extends Common
 
         $rows = &$list['data'];
         $this->decorateCheckClientRows($rows);
+        $rows = PhonePrivacyService::maskClientList($rows);
         return ['code' => 0, 'msg' => '获取成功!', 'data' => $rows, 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -5314,6 +5389,7 @@ class Client extends Common
 
             $rows = $list['data'];
             $this->decorateCheckClientRows($rows);
+            $rows = PhonePrivacyService::maskClientList($rows);
 
             foreach ($rows as $row) {
                 $writeRow($excelRow, $row);
@@ -5482,6 +5558,7 @@ class Client extends Common
         unset($row);
 
         $this->appendKhRankDisplayForRows($rows);
+        $rows = PhonePrivacyService::maskClientList($rows);
         return ['code' => 0, 'msg' => '获取成功!', 'data' => $rows, 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -5614,6 +5691,7 @@ class Client extends Common
         $this->enrichLeadsRows($list['data']);
         $this->appendSuccessClientOrderSummary($list['data']);
         $this->appendDealTimes($list['data']);
+        $list['data'] = PhonePrivacyService::maskClientList($list['data']);
         return ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
     }
 
@@ -5802,12 +5880,14 @@ class Client extends Common
 
         $service = new SuccessClientOrderService();
         $result = $service->getOrderDetailsByLeadId($id, $page, $limit);
+        $orderRows = $result['data'] ?? [];
+        $orderRows = PhonePrivacyService::maskOrderList(is_array($orderRows) ? $orderRows : []);
 
         return json([
             'code' => 0,
             'msg' => '获取成功',
             'count' => (int)($result['count'] ?? 0),
-            'data' => $result['data'] ?? [],
+            'data' => $orderRows,
         ]);
     }
 
@@ -5917,6 +5997,7 @@ class Client extends Common
 
         $service = new ClientFollowService();
         $rows = $service->buildQuickFollowListRows((array)$list['data'], $markMap, $remarkMap);
+        $rows = PhonePrivacyService::maskClientList($rows);
 
         return json([
             'code' => 0,
@@ -6081,6 +6162,7 @@ class Client extends Common
         ];
         $followService = new ClientFollowService();
         $client = $followService->buildFollowClientDetailData($client, $clientId, $operatorInfo);
+        $client = PhonePrivacyService::maskFollowClientPayload($client);
 
         $commentFields = 'c.id,c.leads_id,c.user_id,c.reply_msg,c.create_date,a.username as username';
         if ($followService->hasFollowRoleColumn()) {
@@ -6595,7 +6677,7 @@ class Client extends Common
             ];
         }
 
-        return $list;
+        return PhonePrivacyService::maskClientList($list);
     }
 
     /**
@@ -7708,8 +7790,25 @@ class Client extends Common
                 return json(['code' => 0, 'msg' => '', 'data' => []]);
             }
 
-            // 生成唯一任务ID，用于关联查重结果
-            $taskId = uniqid('', true);
+            // 提交任务前必须确认当前员工身份有效，禁止回退 session('aid') 绕过校验
+            $identity = PhonePrivacyService::currentIdentity();
+            $ownerId = !empty($identity['valid']) ? (int)($identity['admin_id'] ?? 0) : 0;
+            if ($ownerId <= 0) {
+                return json(['code' => 403, 'msg' => '登录状态无效，请重新登录后重试', 'data' => []]);
+            }
+
+            $failResp = ['code' => 500, 'msg' => '查重任务提交失败，请稍后重试', 'data' => []];
+            try {
+                // 生成安全随机唯一任务ID（32位hex，兼容 Worker 正则 /^[A-Za-z0-9_\-.]{1,128}$/）
+                $taskId = bin2hex(random_bytes(16));
+            } catch (\Throwable $randEx) {
+                try {
+                    Log::error('[Client.conflict] task_id_generate_failed', ['error' => $randEx->getMessage()]);
+                } catch (\Throwable $ignore) {
+                }
+                return json($failResp);
+            }
+
             $jobData = [
                 'id'      => $taskId,
                 'keyword' => $_keyword  // 保留原始关键词，后端队列处理时再做 trim 处理
@@ -7718,7 +7817,6 @@ class Client extends Common
             $queueKey  = 'waimao_conflict_queue';
             $statusKey = 'waimao_conflict_status:' . $taskId;
             $ttl       = 300; // 状态 TTL：覆盖等待、处理与结果读取窗口
-            $failResp  = ['code' => 500, 'msg' => '查重任务提交失败，请稍后重试', 'data' => []];
 
             try {
                 $redis = new \Redis();
@@ -7756,6 +7854,19 @@ class Client extends Common
                         }
                         return json($failResp);
                     }
+                }
+
+                // 入队前先写入任务归属元数据并校验写入成功（NX+EX），归属绑定失败则拒绝入队，不向浏览器返回成功
+                $ownerBound = PhonePrivacyService::bindConflictTaskOwner($redis, $taskId, $ownerId);
+                if (!$ownerBound) {
+                    try {
+                        Log::error('[Client.conflict] bind_owner_failed', [
+                            'task_id'  => $taskId,
+                            'owner_id' => $ownerId,
+                        ]);
+                    } catch (\Throwable $ignore) {
+                    }
+                    return json($failResp);
                 }
 
                 // Lua 为唯一入队实现（禁止 SET+RPUSH 降级，避免 EVAL 结果不确定时重复入队）。
@@ -7797,7 +7908,7 @@ LUA;
                     return json($failResp);
                 }
 
-                // 仅确认收到有效正整数入队长度时返回成功
+                // 仅确认收到有效正整数入队长度且归属已绑定成功时返回成功
                 if (is_numeric($luaRet) && (int)$luaRet > 0) {
                     return json([
                         'code'    => 0,
@@ -7849,6 +7960,9 @@ LUA;
 
             $statusKey = 'waimao_conflict_status:' . $taskId;
             $resultKey = 'waimao_conflict_result:' . $taskId;
+            if (!PhonePrivacyService::assertConflictTaskOwner($redis, $taskId)) {
+                return json(['code' => 404, 'msg' => '查重任务不存在或已过期，请重新查询', 'data' => []]);
+            }
             $status    = $redis->get($statusKey);
 
             // pending / processing：继续等待（兼容旧 Worker 未写 processing、仅有 pending 的场景）
@@ -7866,6 +7980,7 @@ LUA;
                 if (!is_array($resultList)) {
                     return json(['code' => 500, 'msg' => '查重结果异常，请重新查询', 'data' => []]);
                 }
+                $resultList = PhonePrivacyService::maskConflictResultList($resultList);
                 // 注意：不在这里删除 Redis key，依靠 expire 自动过期（5分钟）
                 return json([
                     'code'  => 0,
@@ -7969,12 +8084,16 @@ LUA;
             $logQuery->where('user_id', $adminId);
         }
         $logList = $logQuery->select();
+        $logList = PhonePrivacyService::maskOperationLogRows(is_array($logList) ? $logList : (array)$logList);
 
         // 生成HTML表格
         $html = '<table class="layui-table"><thead><tr><th>时间</th><th>失败详情</th></tr></thead><tbody>';
         foreach ($logList as $log) {
             $time = $log['created_at'];
             $desc = $log['description'];
+            if (!PhonePrivacyService::hasFullPhonePrivilege()) {
+                $desc = PhonePrivacyService::maskStructuredText($desc);
+            }
             // 尝试解析JSON描述
             $detailText = '';
             $descData = json_decode($desc, true);
@@ -8369,6 +8488,123 @@ LUA;
         $this->assign('updateTime', (string)($pageData['update_time'] ?? ''));
 
         return $this->fetch('client/config');
+    }
+
+    /**
+     * 读取客户当前主辅电话快照，仅用于无号码修改权限时的日志与保护。
+     *
+     * @param int $leadsId
+     * @return array{main:array,aux:string}
+     */
+    private function loadExistingClientPhoneSnapshot($leadsId)
+    {
+        $leadsId = (int)$leadsId;
+        $main = [];
+        $aux = '';
+        if ($leadsId <= 0) {
+            return ['main' => $main, 'aux' => $aux];
+        }
+        $rows = Db::table('crm_contacts')
+            ->where('is_delete', 0)
+            ->where('leads_id', $leadsId)
+            ->whereIn('contact_type', [1, 3])
+            ->order('id', 'asc')
+            ->field('contact_type,contact_value')
+            ->select();
+        foreach ((array)$rows as $row) {
+            $value = trim((string)($row['contact_value'] ?? ''));
+            if ($value === '') {
+                continue;
+            }
+            if ((int)$row['contact_type'] === 1) {
+                $main[] = $value;
+            } elseif ((int)$row['contact_type'] === 3 && $aux === '') {
+                $aux = $value;
+            }
+        }
+        return ['main' => $main, 'aux' => $aux];
+    }
+
+    /**
+     * 无完整号码权限时，仅按现有联系人记录更新职位身份，不改电话、不删记录。
+     *
+     * @param int $leadsId
+     * @return void
+     */
+    private function updateClientContactTitlesPreservingPhones($leadsId)
+    {
+        $leadsId = (int)$leadsId;
+        if ($leadsId <= 0) {
+            return;
+        }
+        $rows = Db::table('crm_contacts')
+            ->where('is_delete', 0)
+            ->where('leads_id', $leadsId)
+            ->whereIn('contact_type', [1, 3])
+            ->order('id', 'asc')
+            ->lock(true)
+            ->select();
+        if (empty($rows)) {
+            return;
+        }
+
+        $titleIdsRaw = Request::param('more_position_title_ids');
+        if ($titleIdsRaw === null) {
+            $titleIdsRaw = Request::param('more_phone_title_ids');
+        }
+        $titlesRaw = Request::param('more_phone_titles');
+        if ($titlesRaw === null) {
+            $titlesRaw = Request::param('more_position_titles');
+        }
+        $titleIds = $this->parseTextArray($titleIdsRaw);
+        $titles = $this->parseTextArray($titlesRaw);
+
+        $mainIndex = 0;
+        $auxUpdated = false;
+        $firstMainTitle = null;
+        foreach ($rows as $row) {
+            $contactId = (int)($row['id'] ?? 0);
+            if ($contactId <= 0) {
+                continue;
+            }
+            $type = (int)($row['contact_type'] ?? 0);
+            if ($type === 1) {
+                $titleIdRaw = $titleIds[$mainIndex] ?? '';
+                $legacyTitle = trim((string)($titles[$mainIndex] ?? ''));
+                list($titleOk, $titleErrMsg, $titlePayload) = $this->resolvePositionTitleSelection($titleIdRaw, $legacyTitle);
+                if ($titleOk) {
+                    $patch = [];
+                    $this->appendPositionTitleFieldsBySchema('crm_contacts', $patch, $titlePayload);
+                    if (!empty($patch)) {
+                        Db::table('crm_contacts')->where('id', $contactId)->where('leads_id', $leadsId)->update($patch);
+                    }
+                    if ($firstMainTitle === null) {
+                        $firstMainTitle = $titlePayload;
+                    }
+                }
+                $mainIndex++;
+            } elseif ($type === 3 && !$auxUpdated) {
+                $auxTitleIdRaw = Request::param('phone2_position_title_id', '');
+                $auxLegacyTitle = trim((string)Request::param('phone2_position_title', ''));
+                list($auxTitleOk, $auxTitleErrMsg, $auxTitlePayload) = $this->resolvePositionTitleSelection($auxTitleIdRaw, $auxLegacyTitle);
+                if ($auxTitleOk) {
+                    $patch = [];
+                    $this->appendPositionTitleFieldsBySchema('crm_contacts', $patch, $auxTitlePayload);
+                    if (!empty($patch)) {
+                        Db::table('crm_contacts')->where('id', $contactId)->where('leads_id', $leadsId)->update($patch);
+                    }
+                }
+                $auxUpdated = true;
+            }
+        }
+
+        if (is_array($firstMainTitle)) {
+            $leadsTitlePatch = [];
+            $this->appendPositionTitleFieldsBySchema('crm_leads', $leadsTitlePatch, $firstMainTitle);
+            if (!empty($leadsTitlePatch)) {
+                Db::table('crm_leads')->where('id', $leadsId)->update($leadsTitlePatch);
+            }
+        }
     }
 
 }

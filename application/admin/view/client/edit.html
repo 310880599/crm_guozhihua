@@ -354,6 +354,9 @@ layui.use(['form', 'layer', 'jquery'], function () {
     // 自定义校验：电话为11位数字（与新增一致）
     form.verify({
         phone: function (value) {
+            if (parseInt('{$canEditPhone|default=1}', 10) !== 1) {
+                return;
+            }
             if (value.trim() && !/^\d{11}$/.test(value)) {
                 return '号码应为11位纯数字';
             }
@@ -475,6 +478,14 @@ layui.use(['form', 'layer', 'jquery'], function () {
             $box.append($row);
         }
         form.render('select');
+        var canEditPhone = parseInt('{$canEditPhone|default=1}', 10) === 1;
+        if (!canEditPhone) {
+            $('#mainPhoneBox .multiple_telephone, input[name="phone2"]').prop('readonly', true).attr('lay-verify', '');
+            $('#mainPhoneBox .add-btn, #mainPhoneBox .remove-btn').hide();
+            if (!$('#phonePrivacyTip').length) {
+                $('#mainPhoneBox').after('<div id="phonePrivacyTip" class="layui-form-mid layui-word-aux">暂无完整号码查看权限，电话号码不可修改。</div>');
+            }
+        }
     })();
 
 
@@ -532,13 +543,15 @@ layui.use(['form', 'layer', 'jquery'], function () {
     form.on('submit(submit)', function (data) {
 
         // 1) 采集主电话与职位身份（按行）
+        var canEditPhone = parseInt('{$canEditPhone|default=1}', 10) === 1;
         var rawPhones = [];
         var rawTitleIds = [];
         var validPhones = [];
         var missingMainTitle = false;
         var $rows = $('#mainPhoneBox .input-row');
         $rows.each(function (idx) {
-            var phone = $.trim($(this).find('.multiple_telephone').val()).replace(/\D/g, '');
+            var rawPhone = $.trim($(this).find('.multiple_telephone').val());
+            var phone = canEditPhone ? rawPhone.replace(/\D/g, '') : rawPhone;
             var titleId = $.trim($(this).find('.position-title-select').val() || '');
             rawPhones.push(phone);
             rawTitleIds.push(titleId);
@@ -562,30 +575,32 @@ layui.use(['form', 'layer', 'jquery'], function () {
         // return false;
 
 
-        // 去重并仅保留11位数字
-        var phones = Array.from(new Set(validPhones.filter(function (v) { return /^\d{11}$/.test(v); })));
-
-
-        //至少一个有效主电话
-        if (phones.length === 0) {
-            layer.msg('请至少填写一个11位主电话');
-            return false;
-        }
-
-        // 2) 校验辅助电话，并确保与主电话不同
-        var aux = $.trim($('input[name="phone2"]').val()).replace(/\D/g, '');
-        if (aux && !/^\d{11}$/.test(aux)) {
-            layer.msg('辅助电话必须为11位数字');
-            return false;
-        }
-        if (aux && phones.indexOf(aux) > -1) {
-            layer.msg('主电话与辅助电话不能相同');
-            return false;
-        }
         var auxTitleId = $.trim($('select[name="phone2_position_title_id"]').val() || '');
-        if (aux && !auxTitleId) {
-            layer.msg('填写辅助电话时，职位身份必填');
-            return false;
+        if (canEditPhone) {
+            // 去重并仅保留11位数字
+            var phones = Array.from(new Set(validPhones.filter(function (v) { return /^\d{11}$/.test(v); })));
+
+
+            //至少一个有效主电话
+            if (phones.length === 0) {
+                layer.msg('请至少填写一个11位主电话');
+                return false;
+            }
+
+            // 2) 校验辅助电话，并确保与主电话不同
+            var aux = $.trim($('input[name="phone2"]').val()).replace(/\D/g, '');
+            if (aux && !/^\d{11}$/.test(aux)) {
+                layer.msg('辅助电话必须为11位数字');
+                return false;
+            }
+            if (aux && phones.indexOf(aux) > -1) {
+                layer.msg('主电话与辅助电话不能相同');
+                return false;
+            }
+            if (aux && !auxTitleId) {
+                layer.msg('填写辅助电话时，职位身份必填');
+                return false;
+            }
         }
 
         // 3) 前端强校验：所属渠道/运营端口

@@ -13,6 +13,7 @@ use app\admin\service\LiberumConfigService;
 use app\admin\service\LiberumFirstTimeoutService;
 use app\admin\service\LiberumLogService;
 use app\admin\service\LiberumTypeService;
+use app\admin\service\PhonePrivacyService;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
@@ -75,6 +76,7 @@ class Liberum extends Common{
             $pageSize = input('limit') ? input('limit') : config('pageSize');
             $keyword = input('post.keyword/a', []);
             $list = model('liberum')->getLiberumPageList($page, $pageSize, $keyword);
+            $list['data'] = PhonePrivacyService::maskClientList($list['data'] ?? []);
             return ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
         }
 
@@ -200,7 +202,11 @@ class Liberum extends Common{
             return $this->error((string)($result['msg'] ?? '客户不存在、已处理或无权限查看'));
         }
 
-        $this->assign('detail', $result['data'] ?? []);
+        $detail = $result['data'] ?? [];
+        if (is_array($detail)) {
+            $detail = PhonePrivacyService::maskClientRow($detail);
+        }
+        $this->assign('detail', $detail);
         return $this->fetch('liberum/first_timeout_detail');
     }
 
@@ -219,11 +225,12 @@ class Liberum extends Common{
     {
         $params = Request::param();
         $list = $this->getLiberumLogService()->getPickLogList($params);
+        $data = PhonePrivacyService::maskClientList($list['data'] ?? []);
         return json([
             'code' => 0,
             'msg' => '',
             'count' => (int)($list['count'] ?? 0),
-            'data' => $list['data'] ?? [],
+            'data' => $data,
         ]);
     }
 
@@ -232,12 +239,13 @@ class Liberum extends Common{
     {
         $params = Request::param();
         $list = $this->getLiberumFirstTimeoutService()->getList($params);
+        $data = PhonePrivacyService::maskClientList($list['data'] ?? []);
 
         return json([
             'code' => 0,
             'msg' => '',
             'count' => (int)($list['count'] ?? 0),
-            'data' => $list['data'] ?? [],
+            'data' => $data,
         ]);
     }
 
@@ -307,6 +315,7 @@ class Liberum extends Common{
         $params = Request::param();
         $list = $this->getLiberumLogService()->exportPickLog($params);
         $rows = isset($list['data']) && is_array($list['data']) ? $list['data'] : [];
+        $rows = PhonePrivacyService::maskClientList($rows);
 
         $headers = [
             'ID',
@@ -399,11 +408,12 @@ class Liberum extends Common{
     {
         $params = Request::param();
         $list = $this->getLiberumLogService()->getInLogList($params);
+        $data = PhonePrivacyService::maskClientList($list['data'] ?? []);
         return json([
             'code' => 0,
             'msg' => '',
             'count' => (int)($list['count'] ?? 0),
-            'data' => $list['data'] ?? [],
+            'data' => $data,
         ]);
     }
 
@@ -412,12 +422,13 @@ class Liberum extends Common{
     {
         $params = Request::param();
         $list = $this->getLiberumAutoCandidateService()->getCandidateList($params);
+        $data = PhonePrivacyService::maskClientList($list['data'] ?? []);
 
         return json([
             'code' => 0,
             'msg' => '',
             'count' => 999999,
-            'data' => $list['data'] ?? [],
+            'data' => $data,
             'cursor' => $list['cursor'] ?? [],
         ]);
     }
@@ -549,6 +560,7 @@ class Liberum extends Common{
         $params = Request::param();
         $list = $this->getLiberumLogService()->exportInLog($params);
         $rows = isset($list['data']) && is_array($list['data']) ? $list['data'] : [];
+        $rows = PhonePrivacyService::maskClientList($rows);
 
         $headers = [
             'ID',
@@ -1083,6 +1095,9 @@ class Liberum extends Common{
     public function libdialog(){
         $id = Request::param('id');
         $result = Db::table('crm_leads')->where(['id' => $id])->find();
+        if (is_array($result)) {
+            $result = PhonePrivacyService::maskClientRow($result);
+        }
         
         $result['comment'] = Db::table('crm_comment')
             ->alias('com')
@@ -1351,6 +1366,7 @@ class Liberum extends Common{
                 return ['code' => 1, 'msg' => '无权查看该客户信息'];
             }
 
+            $clientInfo = PhonePrivacyService::maskClientRow(is_array($clientInfo) ? $clientInfo : (array)$clientInfo);
             return ['code' => 0, 'msg' => '获取成功', 'data' => $clientInfo];
             
         } catch (\Exception $e) {

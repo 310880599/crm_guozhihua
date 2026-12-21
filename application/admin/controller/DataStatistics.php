@@ -6,6 +6,7 @@ use think\facade\Request;
 use app\admin\model\Admin;
 use app\admin\service\BusinessPerformanceSplitService;
 use app\admin\service\OrderProductProfitAllocationService;
+use app\admin\service\PhonePrivacyService;
 
 class DataStatistics extends Common
 {
@@ -1692,6 +1693,7 @@ class DataStatistics extends Common
             $team_name = trim((string)Request::param('team_name', ''));
 
             $exportData = $this->collectInquirySummaryExportData($timebucket, $at_time, $month_keys, $team_name);
+            $exportData['raw_rows'] = PhonePrivacyService::maskInquiryExportRows($exportData['raw_rows'] ?? []);
             $totalRows = count($exportData['team_rows']) + count($exportData['member_rows']) + count($exportData['channel_rows']) + count($exportData['raw_rows']) + count($exportData['team_source_rows']);
             if ($totalRows <= 0) {
                 return json([
@@ -3132,6 +3134,7 @@ class DataStatistics extends Common
             $username = trim((string)Request::param('username', ''));
 
             $exportData = $this->collectOperationInquiryExportData($timebucket, $at_time, $month_keys, $inquiry_id, $username);
+            $exportData['raw_rows'] = PhonePrivacyService::maskInquiryExportRows($exportData['raw_rows'] ?? []);
             $totalRows = count($exportData['source_rows']) + count($exportData['staff_rows']) + count($exportData['port_rows']) + count($exportData['raw_rows']);
             if ($totalRows <= 0) {
                 return json([

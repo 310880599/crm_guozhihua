@@ -10,6 +10,7 @@ use app\admin\service\PersonOrderService;
 use app\admin\service\OrderImageService;
 use app\admin\service\BusinessPerformanceSplitService;
 use app\admin\service\OrderProductProfitAllocationService;
+use app\admin\service\PhonePrivacyService;
 
 class Operator extends Common
 {
@@ -301,6 +302,7 @@ $this->assign('adminResult', $adminResult);
         unset($row['_joint_ids']);
     }
     unset($row);
+    $rows = PhonePrivacyService::maskClientList($rows);
     
     return [
         'code'  => 0,
@@ -533,6 +535,7 @@ private function exportToExcel($data)
 
         if (!empty($result['data']) && is_array($result['data'])) {
             $result['data'] = OrderImageService::appendOrderImageFields($result['data']);
+            $result['data'] = PhonePrivacyService::maskOrderList($result['data']);
         }
 
         return json($result);
@@ -4553,6 +4556,7 @@ private function exportToExcel($data)
             $team_name = trim((string)Request::param('team_name', ''));
 
             $exportData = $this->collectInquirySummaryExportData($timebucket, $at_time, $month_keys, $team_name);
+            $exportData['raw_rows'] = PhonePrivacyService::maskInquiryExportRows($exportData['raw_rows'] ?? []);
             $totalRows = count($exportData['team_rows']) + count($exportData['member_rows']) + count($exportData['channel_rows']) + count($exportData['raw_rows']) + count($exportData['team_source_rows']);
             if ($totalRows <= 0) {
                 return json([
@@ -4796,6 +4800,7 @@ private function exportToExcel($data)
             $username = trim((string)Request::param('username', ''));
 
             $exportData = $this->collectOperationInquiryExportData($timebucket, $at_time, $month_keys, $inquiry_id, $username);
+            $exportData['raw_rows'] = PhonePrivacyService::maskInquiryExportRows($exportData['raw_rows'] ?? []);
             $totalRows = count($exportData['source_rows']) + count($exportData['staff_rows']) + count($exportData['port_rows']) + count($exportData['raw_rows']);
             if ($totalRows <= 0) {
                 return json([

@@ -40,6 +40,10 @@ class Common extends Controller
         }
         define('MODULE_NAME', strtolower(request()->controller()));
         define('ACTION_NAME', strtolower(request()->action()));
+        if (!headers_sent()) {
+            header('Cache-Control: private, no-store, no-cache, must-revalidate');
+            header('Pragma: no-cache');
+        }
         //权限管理
         //当前操作权限ID
         if (session('aid') != 1) {

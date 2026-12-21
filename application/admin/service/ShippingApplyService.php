@@ -720,6 +720,7 @@ class ShippingApplyService
                         throw new Exception('草稿关联订单不匹配，禁止静默切换关联订单。');
                     }
                 }
+                $receiverPhone = $this->resolveProtectedReceiverPhone($receiverPhone, $order, $existingApply);
 
                 $currentOrderAmount = $this->normalizeNullableMoney($order['money'] ?? null, false);
                 if ($existingApply) {
@@ -3736,6 +3737,7 @@ class ShippingApplyService
         // 强制厂家校验；禁止 assert_factory=false 绕过
         $strictContext = [
             'applicant_id' => $applicantId,
+            'order' => $order,
             'order_item_map' => $orderItemMap,
             'applied_qty_map' => $appliedQtyMap,
             'assert_factory' => true,
@@ -3796,6 +3798,24 @@ class ShippingApplyService
             if ($applyIdRaw !== '' && $applyIdRaw !== '0') {
                 $applyId = $this->parsePositiveInt($params['apply_id'], '草稿ID无效。');
             }
+        }
+
+        $orderForPhone = (isset($context['order']) && is_array($context['order']) && (int)($context['order']['id'] ?? 0) === $orderId)
+            ? $context['order']
+            : Db::name('crm_client_order')->where('id', $orderId)->find();
+        if (!empty($orderForPhone)) {
+            $existingApplyForPhone = null;
+            if ($applyId > 0) {
+                $existingApplyForPhone = Db::name('crm_shipping_apply')
+                    ->where('id', $applyId)
+                    ->where('order_id', $orderId)
+                    ->find();
+            }
+            $params['receiver_phone'] = $this->resolveProtectedReceiverPhone(
+                trim((string)($params['receiver_phone'] ?? '')),
+                $orderForPhone,
+                $existingApplyForPhone
+            );
         }
 
         $historyConfirmed = $this->parseSubmitConfirmationFlag(
@@ -5931,7 +5951,7 @@ class ShippingApplyService
             'customer_name' => trim((string)($order['cname'] ?? '')),
             'customer_phone' => trim((string)($order['contact'] ?? '')),
             'receiver_name' => (string)$header['receiver_name'],
-            'receiver_phone' => (string)$header['receiver_phone'],
+            'receiver_phone' => $this->resolveProtectedReceiverPhone((string)$header['receiver_phone'], $order, $existingApply ?: null),
             'receiver_address' => (string)$header['receiver_address'],
             'shipping_date' => (string)$header['shipping_date'],
             'shipping_method' => (string)$header['shipping_method'],
@@ -8197,6 +8217,7 @@ class ShippingApplyService
                 throw new Exception(self::REJECTED_EDIT_DENY_MSG);
             }
             $this->assertRejectedApplyEditableIdentity($apply, $adminId);
+            $headerInput['receiver_phone'] = $this->resolveProtectedReceiverPhone($headerInput['receiver_phone'], $order, $apply);
 
             // 持锁后二次校验：无锁预读不得作为最终授权；关联变化则拒绝（禁止改锁续跑）
             if ((int)($apply['order_id'] ?? 0) !== $orderIdForLock) {
@@ -8901,7 +8922,7 @@ class ShippingApplyService
             'customer_name' => trim((string)($order['cname'] ?? '')),
             'customer_phone' => trim((string)($order['contact'] ?? '')),
             'receiver_name' => (string)$header['receiver_name'],
-            'receiver_phone' => (string)$header['receiver_phone'],
+            'receiver_phone' => $this->resolveProtectedReceiverPhone((string)$header['receiver_phone'], $order, isset($apply) ? $apply : null),
             'receiver_address' => (string)$header['receiver_address'],
             'shipping_date' => (string)$header['shipping_date'],
             'shipping_method' => (string)$header['shipping_method'],
@@ -14608,5 +14629,34 @@ class ShippingApplyService
                 'error'
             );
         }
+    }
+
+    /**
+     * 发货收货电话保存保护：无完整号码权限时不得改写已有号码，脱敏占位回退真实号码。
+     *
+     * @param string $submitted
+     * @param array $order
+     * @param array|null $existingApply
+     * @return string
+     */
+    protected function resolveProtectedReceiverPhone($submitted, array $order, $existingApply = null)
+    {
+        $submitted = trim((string)$submitted);
+        $orderPhone = trim((string)($order['contact'] ?? ''));
+        $canEdit = PhonePrivacyService::canEditShippingPhone($order);
+        $masked = PhonePrivacyService::containsMaskedPhone($submitted);
+
+        if (is_array($existingApply) && !empty($existingApply)) {
+            $original = trim((string)($existingApply['receiver_phone'] ?? ''));
+            if (!$canEdit || $masked || $submitted === '') {
+                return $original !== '' ? $original : $orderPhone;
+            }
+            return $submitted;
+        }
+
+        if (!$canEdit || $masked || $submitted === '') {
+            return $orderPhone;
+        }
+        return $submitted;
     }
 }

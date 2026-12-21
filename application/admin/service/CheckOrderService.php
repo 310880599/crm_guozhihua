@@ -295,6 +295,7 @@ class CheckOrderService
 
         $this->writePerfDiagLog($perf, $operatorInfo, $page, $limit, $keyword, $timeRangeType);
 
+        $list['data'] = PhonePrivacyService::maskOrderList($list['data'] ?? []);
         return [
             'code' => 0,
             'msg' => '获取成功!',
@@ -1085,13 +1086,16 @@ class CheckOrderService
             }
         }
 
-        return [
+        $payload = [
             'id' => $leadsId,
             'kh_name' => trim((string)($client['kh_name'] ?? '')),
             'product_name' => $productName,
             'main_phone' => $mainPhone,
             'aux_phone' => $auxPhone,
+            'pr_user_id' => (int)($client['pr_user_id'] ?? 0),
+            'status' => (string)($client['status'] ?? ''),
         ];
+        return PhonePrivacyService::maskFollowClientPayload($payload);
     }
 
     private function checkUserPermissions(): CheckUserPermissionService
