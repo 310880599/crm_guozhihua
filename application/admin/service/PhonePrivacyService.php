@@ -236,23 +236,28 @@ class PhonePrivacyService
         return self::canViewFullClientPhoneForIdentity($clientRow, self::currentIdentity());
     }
 
-    public static function canViewFullOrderPhone($orderRow)
+    public static function canViewFullOrderPhoneForIdentity($orderRow, array $identity): bool
     {
         if (!is_array($orderRow)) {
             return false;
         }
-        $identity = self::currentIdentity();
-        if (empty($identity['valid'])) {
+        $normalized = self::normalizeIdentity($identity);
+        if (empty($normalized['valid'])) {
             return false;
         }
-        if (self::hasFullPhonePrivilege()) {
+        if (self::hasFullPhonePrivilegeForIdentity($normalized)) {
             return true;
         }
         $ownerId = (int)($orderRow['pr_user_id'] ?? 0);
         if ($ownerId <= 0) {
             return false;
         }
-        return $ownerId === (int)$identity['admin_id'];
+        return $ownerId === (int)$normalized['admin_id'];
+    }
+
+    public static function canViewFullOrderPhone($orderRow)
+    {
+        return self::canViewFullOrderPhoneForIdentity($orderRow, self::currentIdentity());
     }
 
     public static function canViewFullHistoryOrderPhone($orderRow)
@@ -678,10 +683,10 @@ class PhonePrivacyService
         return self::maskClientListForIdentity($rows, self::currentIdentity());
     }
 
-    public static function maskOrderRow(array $row)
+    public static function maskOrderRowForIdentity(array $row, array $identity): array
     {
         $out = $row;
-        if (self::canViewFullOrderPhone($out)) {
+        if (self::canViewFullOrderPhoneForIdentity($out, $identity)) {
             return $out;
         }
         foreach (['contact', 'cphone', 'phone', 'client_phone'] as $field) {
@@ -699,17 +704,28 @@ class PhonePrivacyService
         return $out;
     }
 
-    public static function maskOrderList($rows)
+    public static function maskOrderRow(array $row)
+    {
+        return self::maskOrderRowForIdentity($row, self::currentIdentity());
+    }
+
+    public static function maskOrderListForIdentity($rows, array $identity)
     {
         if (!is_array($rows)) {
             return $rows;
         }
+        $normalized = self::normalizeIdentity($identity);
         $rows = self::fillOrderOwnerFields($rows, 'id');
         $out = [];
         foreach ($rows as $key => $row) {
-            $out[$key] = is_array($row) ? self::maskOrderRow($row) : $row;
+            $out[$key] = is_array($row) ? self::maskOrderRowForIdentity($row, $normalized) : $row;
         }
         return $out;
+    }
+
+    public static function maskOrderList($rows)
+    {
+        return self::maskOrderListForIdentity($rows, self::currentIdentity());
     }
 
     public static function maskHistoryOrderRow(array $row)

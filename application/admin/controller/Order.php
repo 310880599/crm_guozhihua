@@ -3,11 +3,13 @@
 namespace app\admin\controller;
 
 use think\Db;
+use think\facade\Log;
 use think\facade\Request;
 use think\facade\Session;
 use think\Container;
 use app\admin\service\OrderImageService;
 use app\admin\service\OrderService;
+use app\admin\service\OrderExportService;
 use app\admin\service\OrderContractAttachmentService;
 use app\admin\service\ClientOrderService;
 use app\admin\service\PhonePrivacyService;
@@ -6427,27 +6429,289 @@ class Order extends Common
 
 
 
-    // 获取订单明细数据（用于导出）
+    /**
+     * 业绩订单服务端分批流式导出（单次请求返回完整单文件 .xlsx）。
+     * - 校验「导出订单」菜单权限（Order/exportindex）与实时订单可见范围；
+     * - 仅接收筛选条件，不接收数千 order_ids，彻底规避 max_input_vars 截断；
+     * - 按用户隔离非阻塞文件锁防连点重复导出，流式分块下载并在结束后立即清理临时文件。
+     */
+    public function exportOrders()
+    {
+        $adminId = (int)session('aid');
+        $userCtx = OrderExportService::resolveOrderUserContext($adminId);
+        if (empty($userCtx['valid']) || empty($userCtx['has_export_menu_permission'])) {
+            return json([
+                'code' => 403,
+                'msg' => '您无导出订单权限，请联系管理员授权',
+                'data' => [],
+            ], 403);
+        }
+
+        $keyword = OrderExportService::extractKeywordFromRequest(Request::param(), Request::getInput());
+
+        // 鉴权与参数解析完毕后立即释放 PHP Session 锁，避免导出期间阻塞同用户其他页面
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            @session_write_close();
+        }
+
+        $tmpDir = OrderExportService::getExportTmpDir();
+        $lockHandle = null;
+        $targetFile = '';
+        $cleaned = false;
+
+        $cleanup = function () use (&$targetFile, &$lockHandle, &$cleaned) {
+            if ($cleaned) {
+                return;
+            }
+            $cleaned = true;
+            if ($targetFile !== '' && is_file($targetFile)) {
+                @unlink($targetFile);
+            }
+            if ($lockHandle !== null) {
+                OrderExportService::releaseUserExportLock($lockHandle);
+                $lockHandle = null;
+            }
+        };
+        register_shutdown_function($cleanup);
+
+        try {
+            $lockHandle = OrderExportService::acquireUserExportLock($adminId, $tmpDir);
+            if ($lockHandle === null) {
+                $cleanup();
+                return json([
+                    'code' => 429,
+                    'msg' => '您已有订单导出任务正在执行中，请勿重复点击，等待当前导出完成后再试',
+                    'data' => [],
+                ], 429);
+            }
+
+            // 顺带清理超 1 小时的遗留孤儿临时文件（活动锁用户文件受保护；当前用户已持锁且尚未创建本次文件，可安全清理自身历史孤儿）
+            OrderExportService::cleanupOrphanTempFiles($tmpDir, OrderExportService::ORPHAN_TTL_SECONDS, $adminId);
+
+            $uniqueToken = date('YmdHis') . '_' . bin2hex(random_bytes(4));
+            $targetFile = $tmpDir . DIRECTORY_SEPARATOR . 'order_export_' . $adminId . '_' . $uniqueToken . '.xlsx';
+
+            $result = OrderExportService::exportToXlsxFile($adminId, $keyword, $targetFile);
+
+            if (empty($result['has_file']) || (int)($result['exported_orders'] ?? 0) <= 0 || !is_file($targetFile)) {
+                $cleanup();
+                return json([
+                    'code' => 1,
+                    'msg' => '没有可导出的数据',
+                    'data' => [],
+                ], 200);
+            }
+        } catch (\Throwable $e) {
+            Log::write(
+                '[OrderExport] exportOrders failed admin_id=' . $adminId . ' err=' . $e->getMessage(),
+                'error'
+            );
+            $cleanup();
+            $mapped = OrderExportService::mapExportException($e);
+            return json([
+                'code' => $mapped['code'],
+                'msg' => $mapped['msg'],
+                'data' => [],
+            ], $mapped['http_status']);
+        }
+
+        $this->streamOrderExportXlsxFile($targetFile, $result, $cleanup);
+    }
+
+    /**
+     * 64KB 分块流式输出订单导出 .xlsx 文件，完成后立即删除临时文件并释放用户锁。
+     * - 校验文件实际字节数与预期大小一致；首块读取成功前若发生异常且尚未发送响应头，返回 HTTP 500 JSON；
+     * - 响应头与部分二进制发出后若 fread 提前失败/截断或客户端中断，严禁向 XLSX 尾部拼接 JSON，
+     *   仅记录异常并直接终止传输，由 Content-Length / X-Export-File-Size 与前端完整性校验拦截不完整文件；
+     * - 正常完成、读取异常、客户端断开均保证关闭句柄、删除临时文件并释放用户锁。
+     *
+     * @param string   $filePath
+     * @param array    $meta
+     * @param callable $cleanup
+     * @return void
+     */
+    private function streamOrderExportXlsxFile(string $filePath, array $meta, callable $cleanup): void
+    {
+        $fileName = (string)($meta['file_name'] ?? ('订单导出_' . date('Ymd') . '.xlsx'));
+        $asciiFileName = (string)($meta['ascii_file_name'] ?? ('order_export_' . date('Ymd') . '.xlsx'));
+        $metaSize = isset($meta['file_size']) ? (int)$meta['file_size'] : 0;
+        $orderCount = (int)($meta['exported_orders'] ?? 0);
+        $rowCount = (int)($meta['exported_rows'] ?? 0);
+
+        @clearstatcache(true, $filePath);
+        $fp = @fopen($filePath, 'rb');
+        $stat = is_resource($fp) ? @fstat($fp) : false;
+        $diskSize = (is_array($stat) && isset($stat['size'])) ? (int)$stat['size'] : 0;
+        $expectedSize = $diskSize;
+
+        if ($fp === false || $expectedSize <= 0 || ($metaSize > 0 && $diskSize !== $metaSize)) {
+            Log::write(
+                '[OrderExport] streamOrderExportXlsxFile invalid file before headers file=' . basename($filePath)
+                . ' disk_size=' . $diskSize . ' meta_size=' . $metaSize,
+                'error'
+            );
+            if (is_resource($fp)) {
+                @fclose($fp);
+            }
+            $cleanup();
+            if (!headers_sent()) {
+                http_response_code(500);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode([
+                    'code' => 500,
+                    'msg' => '导出文件读取或校验失败，已清理临时文件，请稍后重试',
+                    'data' => [],
+                ], JSON_UNESCAPED_UNICODE);
+            }
+            exit;
+        }
+
+        $prevIgnoreAbort = ignore_user_abort(true);
+        try {
+            // 清理所有输出缓冲，防止污染 XLSX 二进制流
+            $rounds = 0;
+            while (ob_get_level() > 0 && $rounds < 32) {
+                $before = ob_get_level();
+                $cleanedBuf = @ob_end_clean();
+                $rounds++;
+                if ($cleanedBuf === false && ob_get_level() >= $before) {
+                    break;
+                }
+            }
+
+            if (headers_sent($sentFile, $sentLine)) {
+                Log::write(
+                    '[OrderExport] streamOrderExportXlsxFile aborted: headers already sent at '
+                    . $sentFile . ':' . $sentLine . ' file=' . basename($filePath),
+                    'error'
+                );
+            } else {
+                // 发送响应头前先尝试读取首块，若首块即失败仍可返回明确的非成功 JSON 响应
+                $chunkSize = 65536;
+                $firstReadLen = min($chunkSize, $expectedSize);
+                $firstChunk = @fread($fp, $firstReadLen);
+                if ($firstChunk === false || $firstChunk === '') {
+                    Log::write(
+                        '[OrderExport] streamOrderExportXlsxFile first fread failed before headers file=' . basename($filePath)
+                        . ' expected_size=' . $expectedSize . ' feof=' . (feof($fp) ? '1' : '0'),
+                        'error'
+                    );
+                    http_response_code(500);
+                    header('Content-Type: application/json; charset=utf-8');
+                    echo json_encode([
+                        'code' => 500,
+                        'msg' => '导出文件读取失败，已清理临时文件，请稍后重试',
+                        'data' => [],
+                    ], JSON_UNESCAPED_UNICODE);
+                } else {
+                    $encodedFileName = rawurlencode($fileName);
+                    header('Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+                    header("Content-Disposition: attachment; filename=\"{$asciiFileName}\"; filename*=UTF-8''{$encodedFileName}");
+                    header('Cache-Control: private, no-store, no-cache, must-revalidate, max-age=0');
+                    header('Pragma: no-cache');
+                    header('Expires: 0');
+                    header('X-Content-Type-Options: nosniff');
+                    header('Content-Length: ' . (string)$expectedSize);
+                    header('X-Export-File-Size: ' . (string)$expectedSize);
+                    header('X-Export-Order-Count: ' . (string)$orderCount);
+                    header('X-Export-Row-Count: ' . (string)$rowCount);
+
+                    $bytesSent = 0;
+                    $readError = false;
+                    $clientAborted = false;
+
+                    echo $firstChunk;
+                    $bytesSent += strlen($firstChunk);
+                    @flush();
+                    if (connection_aborted()) {
+                        $clientAborted = true;
+                    }
+
+                    while (!$clientAborted && $bytesSent < $expectedSize) {
+                        $remaining = $expectedSize - $bytesSent;
+                        $toRead = min($chunkSize, $remaining);
+                        $buf = @fread($fp, $toRead);
+                        if ($buf === false || $buf === '') {
+                            $readError = true;
+                            break;
+                        }
+                        echo $buf;
+                        $bytesSent += strlen($buf);
+                        @flush();
+                        if (connection_aborted()) {
+                            $clientAborted = true;
+                            break;
+                        }
+                    }
+
+                    if ($clientAborted) {
+                        Log::write(
+                            '[OrderExport] streamOrderExportXlsxFile client aborted file=' . basename($filePath)
+                            . ' bytes_sent=' . $bytesSent . ' expected_size=' . $expectedSize,
+                            'error'
+                        );
+                    } elseif ($readError || $bytesSent !== $expectedSize) {
+                        // 响应头与部分二进制内容已发送：严禁向 XLSX 尾部拼接 JSON，直接终止响应并记录异常
+                        Log::write(
+                            '[OrderExport] streamOrderExportXlsxFile incomplete stream file=' . basename($filePath)
+                            . ' bytes_sent=' . $bytesSent . ' expected_size=' . $expectedSize
+                            . ' read_error=' . ($readError ? '1' : '0') . ' feof=' . (feof($fp) ? '1' : '0'),
+                            'error'
+                        );
+                    }
+                }
+            }
+        } finally {
+            ignore_user_abort($prevIgnoreAbort);
+            if (is_resource($fp)) {
+                @fclose($fp);
+            }
+            $cleanup();
+        }
+        exit;
+    }
+
+    // 获取订单明细数据（已加固：校验登录态、订单模块菜单权限与当前用户订单可见范围，封堵 IDOR 越权）
     public function getOrderItems()
     {
-        $orderIds = Request::param('order_ids/a', []);
-        if (empty($orderIds)) {
-            return json(['code' => 0, 'msg' => '参数错误', 'data' => []]);
+        $adminId = (int)session('aid');
+        $rawOrderIds = Request::param('order_ids/a', []);
+        if (empty($rawOrderIds)) {
+            $rawBody = Request::getInput();
+            if (is_string($rawBody) && trim($rawBody) !== '') {
+                $decoded = json_decode($rawBody, true);
+                if (json_last_error() === JSON_ERROR_NONE && is_array($decoded) && isset($decoded['order_ids']) && is_array($decoded['order_ids'])) {
+                    $rawOrderIds = $decoded['order_ids'];
+                }
+            }
         }
-        
-        // 【订单快照模式】统一使用快照聚合方法，只从 crm_order_item 读取快照字段
-        $orderItemsMap = $this->buildOrderItemsSnapshotMap($orderIds);
-        
-        // 将 map 转换为扁平数组返回
+
+        $check = OrderExportService::filterVisibleOrderIdsForAdmin($adminId, is_array($rawOrderIds) ? $rawOrderIds : []);
+        if (empty($check['ok'])) {
+            return json([
+                'code' => (int)$check['code'],
+                'msg' => (string)$check['msg'],
+                'data' => [],
+            ], (int)$check['http_status']);
+        }
+
+        $visibleIds = $check['visible_ids'];
+        if (empty($visibleIds)) {
+            return json(['code' => 0, 'msg' => '获取成功', 'data' => []]);
+        }
+
+        // 【订单快照模式】仅查询当前用户有权查看的订单明细快照
+        $orderItemsMap = OrderExportService::buildOrderItemsSnapshotMap($visibleIds);
+
+        // 将 map 转换为扁平数组返回（保持合法调用方响应结构兼容）
         $items = [];
         foreach ($orderItemsMap as $orderId => $orderItems) {
             foreach ($orderItems as $item) {
-                // 为了兼容前端，将 supplier_name 也映射为 supplier
                 $item['supplier'] = $item['supplier_name'] ?? '';
                 $items[] = $item;
             }
         }
-        
+
         return json(['code' => 0, 'msg' => '获取成功', 'data' => $items]);
     }
 

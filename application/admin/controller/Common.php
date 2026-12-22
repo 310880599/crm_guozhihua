@@ -50,6 +50,7 @@ class Common extends Controller
             if (!$this->shouldBypassClientEditAuth()
                 && !$this->shouldBypassFirstTimeoutChildAuth()
                 && !$this->shouldBypassOperatorExportChildAuth()
+                && !$this->shouldBypassOrderExportChildAuth()
             ) {
                 $this->HrefId = db('auth_rule')->where('href', MODULE_NAME . '/' . ACTION_NAME)->value('id');
                 //当前管理员权限
@@ -181,6 +182,28 @@ class Common extends Controller
         }
 
         return \app\admin\service\OperatorInquiryExportService::hasPerListMenuPermission((int)session('aid'));
+    }
+
+    /**
+     * 「业绩订单 → 导出订单」服务端流式导出子接口权限对齐：
+     * 仅拥有 Order/exportindex 页面权限的有效账号允许访问 Order/exportOrders；
+     * 无该菜单权限的账号将在控制器内被明确返回 403 拒绝（即使 auth_rule 未单独建子节点）。
+     *
+     * @return bool
+     */
+    protected function shouldBypassOrderExportChildAuth()
+    {
+        $currentController = strtolower((string)request()->controller());
+        $currentAction = strtolower((string)request()->action());
+        if ($currentController !== 'order') {
+            return false;
+        }
+
+        if ($currentAction !== 'exportorders') {
+            return false;
+        }
+
+        return \app\admin\service\OrderExportService::hasExportMenuPermission((int)session('aid'));
     }
     //空操作
     public function _empty()

@@ -12,7 +12,6 @@
     <link rel="stylesheet" href="/static/plugins/layui/css/layui.css" media="all" />
     <link rel="stylesheet" href="/static/admin/css/global.css" media="all">
     <link rel="stylesheet" href="/static/common/css/font.css" media="all">
-    <script src="/js/xlsx.bundle.js"></script>
     <style>
         /* 隐藏模板脚本标签，避免在页面上显示为代码 */
         script[type="text/html"] {
@@ -818,68 +817,6 @@
                 return num.toString().replace(/\.00$/, '') + '%';
             }
 
-            // Excel 导出：区分 null/undefined/'' 与数字 0，避免 0 被当成空
-            function isEmptyExportValue(value) {
-                return value === null || value === undefined || value === '';
-            }
-
-            // Excel 导出：安全取字段值，保留数字 0
-            function getExportFieldValue(source, field) {
-                if (!source || typeof source !== 'object') {
-                    return null;
-                }
-                var value = source[field];
-                return isEmptyExportValue(value) ? null : value;
-            }
-
-            /**
-             * Excel 导出：解析金额/数量为真正数值。
-             * - 空值 → empty
-             * - 可识别数字（含千分位 1,200.00）→ ok + num
-             * - 无法识别的非空文本 → raw（不得静默转 0）
-             */
-            function parseExportNumber(value) {
-                if (isEmptyExportValue(value)) {
-                    return { ok: false, empty: true };
-                }
-                if (typeof value === 'number') {
-                    if (isNaN(value)) {
-                        return { ok: false, empty: true };
-                    }
-                    return { ok: true, num: value };
-                }
-                var text = String(value).trim();
-                if (text === '') {
-                    return { ok: false, empty: true };
-                }
-                // 去掉千分位逗号与首尾空格，避免 parseFloat('1,200.00') === 1
-                var cleaned = text.replace(/,/g, '').replace(/\s/g, '');
-                if (!/^[-+]?\d+(\.\d+)?$/.test(cleaned)) {
-                    return { ok: false, empty: false, raw: value };
-                }
-                var num = parseFloat(cleaned);
-                if (isNaN(num)) {
-                    return { ok: false, empty: false, raw: value };
-                }
-                return { ok: true, num: num };
-            }
-
-            // Excel 导出：占比存库为百分数口径（100=100%），写数值并带字面量 % 显示
-            function toExportPercentNumber(value, defaultValue) {
-                var raw = value;
-                if (isEmptyExportValue(raw)) {
-                    raw = defaultValue;
-                }
-                if (typeof raw === 'string') {
-                    raw = raw.replace(/%/g, '').trim();
-                }
-                var num = parseFloat(raw);
-                if (isNaN(num)) {
-                    num = defaultValue;
-                }
-                return num;
-            }
-
             function bindProductDetailPopup(res) {
                 var dataMap = {};
                 if (res && Array.isArray(res.data)) {
@@ -927,560 +864,288 @@
                     });
             }
 
-            // 自定义美化导出函数 - 导出当前表格显示的数据（应用搜索条件）
-            function exportBeautifiedExcel() {
-                if (typeof XLSX === 'undefined') {
-                    layer.msg('导出功能需要加载 XLSX 库，请刷新页面重试', { icon: 2 });
-                    return;
-                }
+            let isExportingOrders = false;
 
-                const loading = layer.load(1, { shade: [0.1, '#fff'] });
-                
-                // 获取当前表格的搜索条件（从表格配置中获取）
+            function collectCurrentExportParams() {
                 let searchParams = {};
                 if (tableIn && tableIn.config && tableIn.config.where && tableIn.config.where.keyword) {
                     searchParams = Object.assign({}, tableIn.config.where.keyword);
                 }
-                
-                // 收集表单中的所有搜索条件（确保获取最新的表单数据）
+
                 const formData = {};
-                $('#searchForm').serializeArray().forEach(function(item) {
+                $('#searchForm').serializeArray().forEach(function (item) {
                     const value = item.value;
-                    // 过滤空值
                     if (value !== '' && value !== null && value !== undefined) {
                         formData[item.name] = value;
                     }
                 });
-                
-                // 处理时间查询字段的互斥逻辑
-                if (formData['order_timebucket']) {
-                    delete formData['order_time'];
-                } else if (formData['order_time']) {
-                    delete formData['order_timebucket'];
-                }
-                
-                if (formData['create_timebucket']) {
-                    delete formData['create_time'];
-                } else if (formData['create_time']) {
-                    delete formData['create_timebucket'];
-                }
-                
-                // 合并表单数据和当前表格的搜索条件（表单数据优先，因为它是用户当前输入的）
+
+                // 先合并表格当前条件与表单非空值（表单输入优先），再按表单当前选择处理时间互斥
                 const exportParams = Object.assign({}, searchParams, formData);
-                
-                // 通过 AJAX 获取当前表格显示的数据（应用搜索条件，不分页）
-                $.ajax({
-                    url: "{:url('Order/clientSearch')}",
-                    type: 'POST',
-                    data: {
-                        page: 1,
-                        limit: 999999,
-                        keyword: exportParams
-                    },
-                    dataType: 'json',
-                    success: function(res) {
-                        if (res.code === 0 && res.data) {
-                            // 为每个订单获取订单明细数据
-                            const orderIds = res.data.map(item => item.id);
-                            if (orderIds.length === 0) {
-                                layer.close(loading);
-                                layer.msg('没有可导出的数据', { icon: 2 });
-                                return;
-                            }
-                            
-                            $.ajax({
-                                url: '{:url("Order/getOrderItems")}',
-                                type: 'POST',
-                                data: { order_ids: orderIds },
-                                dataType: 'json',
-                                success: function(itemsRes) {
-                                    layer.close(loading);
-                                    if (itemsRes.code === 0 && itemsRes.data) {
-                                        // 将订单明细数据合并到订单数据中
-                                        const itemsMap = {};
-                                        itemsRes.data.forEach(item => {
-                                            if (!itemsMap[item.order_id]) {
-                                                itemsMap[item.order_id] = [];
-                                            }
-                                            itemsMap[item.order_id].push(item);
-                                        });
-                                        
-                                        res.data.forEach(order => {
-                                            order.order_items = itemsMap[order.id] || [];
-                                        });
-                                        
-                                        generateBeautifiedExcel(res.data);
-                                    } else {
-                                        // 如果没有明细数据，仍然导出主表数据
-                                        res.data.forEach(order => {
-                                            order.order_items = [];
-                                        });
-                                        generateBeautifiedExcel(res.data);
-                                    }
-                                },
-                                error: function() {
-                                    layer.close(loading);
-                                    // 如果获取明细失败，仍然导出主表数据
-                                    res.data.forEach(order => {
-                                        order.order_items = [];
-                                    });
-                                    generateBeautifiedExcel(res.data);
-                                }
-                            });
-                        } else {
-                            layer.close(loading);
-                            layer.msg('获取数据失败：' + (res.msg || '未知错误'), { icon: 2 });
-                        }
-                    },
-                    error: function() {
-                        layer.close(loading);
-                        layer.msg('导出失败，请重试', { icon: 2 });
+
+                if (formData['order_timebucket']) {
+                    delete exportParams['order_time'];
+                } else if (formData['order_time']) {
+                    delete exportParams['order_timebucket'];
+                } else if (exportParams['order_timebucket']) {
+                    delete exportParams['order_time'];
+                }
+
+                if (formData['create_timebucket']) {
+                    delete exportParams['create_time'];
+                } else if (formData['create_time']) {
+                    delete exportParams['create_timebucket'];
+                } else if (exportParams['create_timebucket']) {
+                    delete exportParams['create_time'];
+                }
+
+                return exportParams;
+            }
+
+            function parseDownloadFileName(contentDisposition) {
+                const now = new Date();
+                const y = String(now.getFullYear());
+                const m = String(now.getMonth() + 1).padStart(2, '0');
+                const d = String(now.getDate()).padStart(2, '0');
+                const fallbackName = '订单导出_' + y + m + d + '.xlsx';
+
+                if (!contentDisposition) {
+                    return fallbackName;
+                }
+                const utf8Match = contentDisposition.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+                if (utf8Match && utf8Match[1]) {
+                    try {
+                        return decodeURIComponent(utf8Match[1].trim());
+                    } catch (e) {
+                        return fallbackName;
                     }
+                }
+                const asciiMatch = contentDisposition.match(/filename\s*=\s*"?([^";\r\n]+)"?/i);
+                if (asciiMatch && asciiMatch[1]) {
+                    return asciiMatch[1].trim();
+                }
+                return fallbackName;
+            }
+
+            function parsePositiveIntHeader(headerValue) {
+                if (headerValue === null || headerValue === undefined) {
+                    return null;
+                }
+                const trimmed = String(headerValue).trim();
+                if (!/^\d+$/.test(trimmed)) {
+                    return null;
+                }
+                const num = Number(trimmed);
+                if (!Number.isSafeInteger(num) || num <= 0) {
+                    return null;
+                }
+                return num;
+            }
+
+            function readBlobSliceAsBytes(blob, start, end) {
+                return new Promise(function (resolve, reject) {
+                    const slice = blob.slice(start, end);
+                    if (typeof slice.arrayBuffer === 'function') {
+                        slice.arrayBuffer().then(function (buf) {
+                            resolve(new Uint8Array(buf));
+                        }).catch(reject);
+                        return;
+                    }
+                    const reader = new FileReader();
+                    reader.onload = function () {
+                        resolve(new Uint8Array(reader.result || new ArrayBuffer(0)));
+                    };
+                    reader.onerror = function () {
+                        reject(new Error('BLOB_READ_FAILED'));
+                    };
+                    reader.readAsArrayBuffer(slice);
                 });
             }
 
-            // 生成美化的 Excel
-            function generateBeautifiedExcel(data) {
-                // 定义列配置（订单编号放在最前面）
-                const columns = [
-                    { field: 'order_no', title: '订单编号', width: 20 },
-                    { field: 'team_name', title: '团队', width: 12 },
-                    { field: 'at_user', title: '提交人', width: 12 },
-                    { field: 'order_time', title: '成交日期', width: 15, type: 'date' },
-                    { field: 'country', title: '发货详细地址', width: 18 },
-                    { field: 'cname', title: '客户姓名', width: 15 },
-                    { field: 'contact', title: '联系方式' , width: 15},
-                    { field: 'product_manager', title: '产品经理', width: 12 },
-                    { field: 'product_name', title: '产品名称', width: 20 },
-                    { field: 'spec_model', title: '规格型号', width: 15 },
-                    { field: 'supplier', title: '供应商', width: 18 },
-                    { field: 'unit', title: '单位', width: 8 },
-                    { field: 'qty', title: '数量', width: 8, type: 'number' },
-                    { field: 'unit_price', title: '销售单价', width: 12, type: 'number' },
-                    { field: 'total_price', title: '售价合计', width: 12, type: 'number' },
-                    { field: 'purchase_price', title: '进价合计', width: 12, type: 'number' },
-                    { field: 'shipping_cost', title: '估算运费', width: 12, type: 'number' },
-                    { field: 'invoice_type', title: '票种', width: 10 },
-                    { field: 'invoice_amount', title: '开票金额', width: 12, type: 'number' },
-                    { field: 'tax_amount', title: '税费金额', width: 12, type: 'number' },
-                    { field: 'debugging_cost', title: '调试费', width: 10, type: 'number' },
-                    { field: 'sales_commission', title: '佣金', width: 10, type: 'number' },
-                    { field: 'split_remarks', title: '分成备注', width: 15 },
-                    { field: 'owner_profit_rate', title: '负责人占比', width: 14, type: 'percent' },
-                    { field: 'collaborator_profit_rate', title: '协同人占比', width: 14, type: 'percent' },
-                    { field: 'bank_account', title: '收款账户手动录入', width: 15 },
-                    { field: 'source_port', title: '客户来源', width: 15 },
-                    { field: 'amount_received', title: '已收款金额', width: 12, type: 'number' },
-                    { field: 'profit', title: '预估毛利润', width: 12, type: 'number' },
-                    { field: 'margin_rate', title: '预估利润率', width: 12, type: 'number' },
-                    { field: 'joint_person', title: '协同人', width: 15 },
-                    { field: 'client_company', title: '客户公司全称', width: 20 },
-                    { field: 'product_name_summary', title: '咨询产品', width: 20 },
-                    { field: 'create_time_original', title: '原创建时间', width: 20, type: 'date' },
-                    { field: 'ut_time_original', title: '原修改时间', width: 20, type: 'date' },
-                    { field: 'old_crm_data', title: '老crm转移数据', width: 20 },
-                    { field: 'create_time', title: '创建时间', width: 20, type: 'date' },
-                    { field: 'ut_time', title: '修改时间', width: 20, type: 'date' }
-                ];
-
-                // 构建表头
-                const headers = columns.map(col => col.title);
-                
-                // 构建数据行 - 需要展开产品明细，每个产品明细一行
-                const rows = [];
-                const mergeRanges = []; // 记录需要合并的单元格范围
-                let currentRow = 1; // 从第2行开始（第1行是表头，索引为0，数据从索引1开始）
-                
-                data.forEach(item => {
-                    // 获取订单明细数据（如果存在）
-                    const orderItems = item.order_items || [];
-                    
-                    if (orderItems && orderItems.length > 0) {
-                        const itemCount = orderItems.length; // 产品数量
-                        const startRow = currentRow; // 起始行
-                        const endRow = currentRow + itemCount - 1; // 结束行
-                        
-                        // 如果有多个产品，记录需要合并的列（订单信息列）
-                        if (itemCount > 1) {
-                            // 需要合并的列索引（订单信息字段）
-                            const orderInfoColumns = ['order_no', 'team_name', 'at_user', 'order_time', 'country', 'cname', 'contact',
-                                'shipping_cost', 'invoice_type', 'invoice_amount', 'tax_amount', 
-                                'debugging_cost', 'sales_commission', 'split_remarks', 
-                                'owner_profit_rate', 'collaborator_profit_rate', 'bank_account',
-                                'source_port', 'amount_received', 'profit',
-                                'margin_rate', 'joint_person', 'client_company', 'product_name_summary',
-                                'create_time_original', 'ut_time_original', 'old_crm_data',
-                                'create_time', 'ut_time'];
-                            
-                            orderInfoColumns.forEach(fieldName => {
-                                const colIndex = columns.findIndex(col => col.field === fieldName);
-                                if (colIndex >= 0) {
-                                    mergeRanges.push({
-                                        s: { r: startRow, c: colIndex },  // 起始单元格
-                                        e: { r: endRow, c: colIndex }     // 结束单元格
-                                    });
-                                }
-                            });
-                        }
-                        
-                        currentRow += itemCount; // 更新当前行位置
-                        
-                        // 如果有产品明细，每个明细一行
-                        orderItems.forEach((itemDetail, index) => {
-                            const row = columns.map(col => {
-                                let value = null;
-                                let preserveEmpty = false;
-                                
-                                // 订单主表字段 - 只在第一个产品行显示
-                                if (index === 0) {
-                                    // 第一行：显示订单信息（保留数字 0，空值用 null）
-                                    if (['order_no', 'team_name', 'at_user', 'order_time', 'country', 'cname', 'contact',
-                                         'shipping_cost', 'invoice_amount', 'tax_amount', 
-                                         'debugging_cost', 'sales_commission', 'split_remarks', 
-                                         'owner_profit_rate', 'collaborator_profit_rate',
-                                         'source_port', 'amount_received', 'profit',
-                                         'margin_rate', 'client_company'].includes(col.field)) {
-                                        value = getExportFieldValue(item, col.field);
-                                    }
-                                    else if (col.field === 'invoice_type') {
-                                        value = getExportFieldValue(item, 'invoice_type');
-                                    }
-                                    else if (col.field === 'bank_account') {
-                                        value = getExportFieldValue(item, 'bank_account_name');
-                                        if (value === null) {
-                                            value = getExportFieldValue(item, 'bank_account');
-                                        }
-                                    }
-                                    else if (col.field === 'joint_person') {
-                                        value = getExportFieldValue(item, 'joint_person_names');
-                                        if (value === null) {
-                                            value = getExportFieldValue(item, 'joint_person');
-                                        }
-                                    }
-                                    else if (col.field === 'product_name_summary') {
-                                        value = getExportFieldValue(item, 'product_name');
-                                    }
-                                    else if (col.field === 'create_time_original') {
-                                        value = getExportFieldValue(item, 'original_creation_time');
-                                    }
-                                    else if (col.field === 'ut_time_original') {
-                                        value = getExportFieldValue(item, 'original_modification_time');
-                                    }
-                                    else if (col.field === 'old_crm_data') {
-                                        value = getExportFieldValue(item, 'old_crm_data');
-                                    }
-                                    else if (col.field === 'create_time') {
-                                        value = getExportFieldValue(item, 'create_time');
-                                    }
-                                    else if (col.field === 'ut_time') {
-                                        value = getExportFieldValue(item, 'ut_time');
-                                    }
-                                } else {
-                                    // 第二行及以后：合并区内订单字段写真正空白（null），不写空字符串
-                                    if (['order_no', 'team_name', 'at_user', 'order_time', 'country', 'cname', 'contact',
-                                         'shipping_cost', 'invoice_amount', 'tax_amount', 
-                                         'debugging_cost', 'sales_commission', 'split_remarks', 
-                                         'owner_profit_rate', 'collaborator_profit_rate',
-                                         'source_port', 'amount_received', 'profit',
-                                         'margin_rate', 'client_company', 'invoice_type',
-                                         'bank_account', 'joint_person', 'product_name_summary',
-                                         'create_time_original', 'ut_time_original', 'old_crm_data',
-                                         'create_time', 'ut_time'].includes(col.field)) {
-                                        value = null;
-                                        preserveEmpty = true;
-                                    }
-                                }
-                                
-                                // 产品明细字段 - 所有行都显示（金额/数量保留 0，空值不默认填 0）
-                                if (col.field === 'product_manager') {
-                                    value = getExportFieldValue(itemDetail, 'manager_name');
-                                }
-                                else if (col.field === 'product_name') {
-                                    value = getExportFieldValue(itemDetail, 'product_name');
-                                }
-                                else if (col.field === 'spec_model') {
-                                    value = getExportFieldValue(itemDetail, 'spec_model');
-                                }
-                                else if (col.field === 'supplier') {
-                                    value = getExportFieldValue(itemDetail, 'supplier');
-                                }
-                                else if (col.field === 'unit') {
-                                    value = getExportFieldValue(itemDetail, 'unit');
-                                }
-                                else if (col.field === 'qty') {
-                                    value = getExportFieldValue(itemDetail, 'qty');
-                                }
-                                else if (col.field === 'unit_price') {
-                                    value = getExportFieldValue(itemDetail, 'unit_price');
-                                }
-                                else if (col.field === 'total_price') {
-                                    value = getExportFieldValue(itemDetail, 'total_price');
-                                }
-                                else if (col.field === 'purchase_price') {
-                                    value = getExportFieldValue(itemDetail, 'purchase_price');
-                                }
-                                
-                                // 格式化数字：可解析→数值；空→真正空白；非法非空文本原样保留
-                                if (col.type === 'number') {
-                                    if (preserveEmpty) {
-                                        value = null;
-                                    } else {
-                                        const parsed = parseExportNumber(value);
-                                        if (parsed.ok) {
-                                            value = parsed.num;
-                                        } else if (parsed.empty) {
-                                            value = null;
-                                        } else {
-                                            value = parsed.raw;
-                                        }
-                                    }
-                                }
-                                // 格式化占比：库内存 100=100%，写数值 + 字面量%格式，避免 10000%
-                                if (col.type === 'percent') {
-                                    if (preserveEmpty) {
-                                        value = null;
-                                    } else {
-                                        const defaultPercent = col.field === 'owner_profit_rate' ? 100 : 0;
-                                        value = toExportPercentNumber(value, defaultPercent);
-                                    }
-                                }
-                                // 格式化日期
-                                if (col.type === 'date' && value) {
-                                    // 成交日期只精确到年月日（前10个字符：YYYY-MM-DD）
-                                    if (col.field === 'order_time') {
-                                        value = value.toString().substring(0, 10);
-                                    } else {
-                                        // 其他日期字段保持完整格式（包含时分秒）
-                                        value = value.toString().substring(0, 19);
-                                    }
-                                }
-                                
-                                return value;
-                            });
-                            rows.push(row);
-                        });
-                    } else {
-                        // 如果没有产品明细，只导出订单主表数据，产品相关字段为空
-                        const row = columns.map(col => {
-                            let value = null;
-                            
-                            // 订单主表字段（保留数字 0）
-                            if (['order_no', 'team_name', 'at_user', 'order_time', 'country', 'cname', 'contact',
-                                 'shipping_cost', 'invoice_amount', 'tax_amount', 
-                                 'debugging_cost', 'sales_commission', 'split_remarks', 
-                                 'owner_profit_rate', 'collaborator_profit_rate',
-                                 'source_port', 'amount_received', 'profit',
-                                 'margin_rate', 'client_company'].includes(col.field)) {
-                                value = getExportFieldValue(item, col.field);
-                            }
-                            else if (col.field === 'invoice_type') {
-                                value = getExportFieldValue(item, 'invoice_type');
-                            }
-                            else if (col.field === 'bank_account') {
-                                value = getExportFieldValue(item, 'bank_account_name');
-                                if (value === null) {
-                                    value = getExportFieldValue(item, 'bank_account');
-                                }
-                            }
-                            else if (col.field === 'joint_person') {
-                                value = getExportFieldValue(item, 'joint_person_names');
-                                if (value === null) {
-                                    value = getExportFieldValue(item, 'joint_person');
-                                }
-                            }
-                            else if (col.field === 'product_name_summary') {
-                                value = getExportFieldValue(item, 'product_name');
-                            }
-                            else if (col.field === 'create_time_original') {
-                                value = getExportFieldValue(item, 'original_creation_time');
-                            }
-                            else if (col.field === 'ut_time_original') {
-                                value = getExportFieldValue(item, 'original_modification_time');
-                            }
-                            else if (col.field === 'old_crm_data') {
-                                value = getExportFieldValue(item, 'old_crm_data');
-                            }
-                            else if (col.field === 'create_time') {
-                                value = getExportFieldValue(item, 'create_time');
-                            }
-                            else if (col.field === 'ut_time') {
-                                value = getExportFieldValue(item, 'ut_time');
-                            }
-                            // 产品明细字段留空（没有产品）→ null 真正空白
-                            
-                            // 格式化数字：可解析→数值；空→真正空白；非法非空文本原样保留
-                            if (col.type === 'number') {
-                                const parsed = parseExportNumber(value);
-                                if (parsed.ok) {
-                                    value = parsed.num;
-                                } else if (parsed.empty) {
-                                    value = null;
-                                } else {
-                                    value = parsed.raw;
-                                }
-                            }
-                            // 格式化占比：库内存 100=100%，写数值
-                            if (col.type === 'percent') {
-                                const defaultPercent = col.field === 'owner_profit_rate' ? 100 : 0;
-                                value = toExportPercentNumber(value, defaultPercent);
-                            }
-                            // 格式化日期
-                            if (col.type === 'date' && value) {
-                                // 成交日期只显示年月日
-                                if (col.field === 'order_time') {
-                                    value = value.toString().substring(0, 10);
-                                } else {
-                                    // 其他时间字段显示完整时间
-                                    value = value.toString().substring(0, 19);
-                                }
-                            }
-                            
-                            return value;
-                        });
-                        rows.push(row);
-                        currentRow++; // 没有产品明细的订单占1行
-                    }
-                });
-
-                // 创建工作簿
-                const wb = XLSX.utils.book_new();
-                
-                // 创建工作表数据
-                const wsData = [headers, ...rows];
-                
-                // 创建工作表
-                const ws = XLSX.utils.aoa_to_sheet(wsData);
-                
-                // 应用合并单元格
-                if (mergeRanges.length > 0) {
-                    ws['!merges'] = mergeRanges;
+            /**
+             * 校验 XLSX (ZIP) 容器基础完整性：
+             * 1. 检查文件头必须为 ZIP Local File Header (PK\x03\x04)；
+             * 2. 检查文件尾必须存在合法的 ZIP End of Central Directory (EOCD, PK\x05\x06)，
+             *    且注释长度精确对齐文件末尾、中央目录偏移与大小不越界。
+             * 能力边界：仅检查 PK 开头无法证明文件完整；补充 EOCD 尾部校验可拦截尾部截断与尾部拼接脏数据，
+             * 但在无法获取 Content-Length/X-Export-File-Size 时，不解压校验全部条目 CRC32 仍无法保证压缩流中部字节未静默损坏。
+             */
+            async function verifyXlsxZipStructure(blob) {
+                if (!blob || blob.size < 22) {
+                    return { ok: false, reason: 'too_small' };
                 }
-                
-                // 设置列宽
-                ws['!cols'] = columns.map(col => ({ wch: col.width }));
-                
-                // 设置冻结首行（视图选项）
-                ws['!freeze'] = { xSplit: 0, ySplit: 1, topLeftCell: 'A2', activePane: 'bottomLeft', state: 'frozen' };
-                
-                // 设置表头样式（尝试使用 xlsx-js-style 或标准格式）
-                const range = XLSX.utils.decode_range(ws['!ref']);
-                
-                // 遍历表头单元格设置样式和格式
-                for (let col = 0; col < columns.length; col++) {
-                    const cellAddress = XLSX.utils.encode_cell({ r: 0, c: col });
-                    if (!ws[cellAddress]) {
-                        ws[cellAddress] = { t: 's', v: headers[col] };
+                try {
+                    const headBytes = await readBlobSliceAsBytes(blob, 0, 4);
+                    if (
+                        headBytes.length < 4 ||
+                        headBytes[0] !== 0x50 ||
+                        headBytes[1] !== 0x4B ||
+                        headBytes[2] !== 0x03 ||
+                        headBytes[3] !== 0x04
+                    ) {
+                        return { ok: false, reason: 'invalid_zip_header' };
                     }
-                    
-                    // 设置表头单元格样式（如果支持）
-                    if (ws[cellAddress].s === undefined) {
-                        ws[cellAddress].s = {};
+
+                    const tailLen = Math.min(blob.size, 65557);
+                    const tailStart = blob.size - tailLen;
+                    const tailBytes = await readBlobSliceAsBytes(blob, tailStart, blob.size);
+                    if (tailBytes.length < 22) {
+                        return { ok: false, reason: 'invalid_zip_tail' };
                     }
-                    
-                    // 尝试设置样式（需要 xlsx-js-style 库支持）
-                    try {
-                        ws[cellAddress].s = {
-                            font: { bold: true, color: { rgb: 'FFFFFF' } },
-                            fill: { fgColor: { rgb: '4472C4' } },
-                            alignment: { horizontal: 'center', vertical: 'center', wrapText: true },
-                            border: {
-                                top: { style: 'thin', color: { rgb: '000000' } },
-                                bottom: { style: 'thin', color: { rgb: '000000' } },
-                                left: { style: 'thin', color: { rgb: '000000' } },
-                                right: { style: 'thin', color: { rgb: '000000' } }
+
+                    for (let i = tailBytes.length - 22; i >= 0; i--) {
+                        if (
+                            tailBytes[i] === 0x50 &&
+                            tailBytes[i + 1] === 0x4B &&
+                            tailBytes[i + 2] === 0x05 &&
+                            tailBytes[i + 3] === 0x06
+                        ) {
+                            const commentLen = tailBytes[i + 20] | (tailBytes[i + 21] << 8);
+                            if (i + 22 + commentLen !== tailBytes.length) {
+                                continue;
                             }
-                        };
-                    } catch (e) {
-                        // 如果不支持样式，至少设置格式
-                        ws[cellAddress].s = { font: { bold: true } };
+                            const cdSize = (
+                                tailBytes[i + 12] |
+                                (tailBytes[i + 13] << 8) |
+                                (tailBytes[i + 14] << 16) |
+                                (tailBytes[i + 15] << 24)
+                            ) >>> 0;
+                            const cdOffset = (
+                                tailBytes[i + 16] |
+                                (tailBytes[i + 17] << 8) |
+                                (tailBytes[i + 18] << 16) |
+                                (tailBytes[i + 19] << 24)
+                            ) >>> 0;
+                            const eocdAbsOffset = tailStart + i;
+                            const isZip64 = (cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF);
+                            if (!isZip64 && (cdSize === 0 || cdOffset === 0 || (cdOffset + cdSize) > eocdAbsOffset)) {
+                                return { ok: false, reason: 'invalid_central_directory' };
+                            }
+                            return { ok: true, reason: 'ok' };
+                        }
                     }
+
+                    return { ok: false, reason: 'missing_eocd' };
+                } catch (e) {
+                    return { ok: false, reason: 'read_error' };
                 }
-                
-                // 设置数据行样式和格式；清扫空字符串文本格（避免公式 #VALUE!）
-                for (let row = 1; row <= rows.length; row++) {
-                    for (let col = 0; col < columns.length; col++) {
-                        const cellAddress = XLSX.utils.encode_cell({ r: row, c: col });
-                        if (!ws[cellAddress]) continue;
+            }
 
-                        // 双保险：删除空字符串单元格，改为真正空白
-                        if (ws[cellAddress].t === 's' && ws[cellAddress].v === '') {
-                            delete ws[cellAddress];
-                            continue;
-                        }
-                        
-                        const colConfig = columns[col];
-                        
-                        // 设置数字格式（含千分位字符串安全解析）
-                        if (colConfig.type === 'number') {
-                            ws[cellAddress].z = '#,##0.00';
-                            if (typeof ws[cellAddress].v === 'number' && !isNaN(ws[cellAddress].v)) {
-                                ws[cellAddress].t = 'n';
-                            } else if (typeof ws[cellAddress].v === 'string') {
-                                const parsed = parseExportNumber(ws[cellAddress].v);
-                                if (parsed.ok) {
-                                    ws[cellAddress].v = parsed.num;
-                                    ws[cellAddress].t = 'n';
-                                }
-                                // 无法识别的非空文本保持原样，不得转 0
-                            }
-                        }
+            // 服务端分批流式导出（单次请求直接返回完整单文件 .xlsx，不再提交数千 order_ids）
+            async function exportBeautifiedExcel() {
+                if (isExportingOrders) {
+                    layer.msg('订单导出正在处理中，请勿重复点击', { icon: 0, time: 1800 });
+                    return;
+                }
 
-                        // 占比：数值型 + 字面量 % 显示（库内 100 → 显示 100%，不会变成 10000%）
-                        if (colConfig.type === 'percent') {
-                            ws[cellAddress].z = '0"%"';
-                            if (typeof ws[cellAddress].v === 'number' && !isNaN(ws[cellAddress].v)) {
-                                ws[cellAddress].t = 'n';
-                            } else if (typeof ws[cellAddress].v === 'string') {
-                                const percentNum = toExportPercentNumber(ws[cellAddress].v, 0);
-                                ws[cellAddress].v = percentNum;
-                                ws[cellAddress].t = 'n';
-                            }
-                        }
-                        
-                        // 设置单元格样式（如果支持）
-                        if (ws[cellAddress].s === undefined) {
-                            ws[cellAddress].s = {};
-                        }
+                isExportingOrders = true;
+                const $exportBtn = $('#exportBtn');
+                const originalBtnHtml = $exportBtn.length ? $exportBtn.html() : '';
+                if ($exportBtn.length) {
+                    $exportBtn.prop('disabled', true).addClass('layui-btn-disabled')
+                        .html('<i class="layui-icon layui-icon-loading layui-anim layui-anim-rotate layui-anim-loop"></i>导出中...');
+                }
+                const loading = layer.load(1, { shade: [0.15, '#fff'] });
 
-                        const alignRight = (colConfig.type === 'number' || colConfig.type === 'percent');
-                        
+                try {
+                    const exportParams = collectCurrentExportParams();
+                    const bodyParams = new URLSearchParams();
+                    Object.keys(exportParams).forEach(function (key) {
+                        const value = exportParams[key];
+                        if (value !== '' && value !== null && value !== undefined) {
+                            bodyParams.append('keyword[' + key + ']', String(value));
+                        }
+                    });
+
+                    const response = await fetch("{:url('Order/exportOrders')}", {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: {
+                            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                            'X-Requested-With': 'XMLHttpRequest'
+                        },
+                        body: bodyParams.toString()
+                    });
+
+                    const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
+
+                    if (contentType.indexOf('application/json') !== -1) {
+                        let errData = null;
                         try {
-                            ws[cellAddress].s = {
-                                alignment: { 
-                                    horizontal: alignRight ? 'right' : 'left', 
-                                    vertical: 'center',
-                                    wrapText: true
-                                },
-                                border: {
-                                    top: { style: 'thin', color: { rgb: 'CCCCCC' } },
-                                    bottom: { style: 'thin', color: { rgb: 'CCCCCC' } },
-                                    left: { style: 'thin', color: { rgb: 'CCCCCC' } },
-                                    right: { style: 'thin', color: { rgb: 'CCCCCC' } }
-                                }
-                            };
+                            errData = await response.json();
                         } catch (e) {
-                            // 如果不支持样式，至少设置对齐
-                            ws[cellAddress].s = {
-                                alignment: { horizontal: alignRight ? 'right' : 'left' }
-                            };
+                            errData = null;
                         }
+                        const errMsg = (errData && errData.msg) ? errData.msg : ('导出失败（HTTP ' + response.status + '）');
+                        layer.msg(errMsg, { icon: 2, time: 3000 });
+                        return;
                     }
+
+                    if (!response.ok || contentType.indexOf('spreadsheetml') === -1) {
+                        layer.msg('导出失败：登录状态可能已失效或服务器返回异常，请刷新页面后重试', { icon: 2, time: 3500 });
+                        return;
+                    }
+
+                    const rawContentLength = response.headers.get('Content-Length');
+                    const rawExportFileSize = response.headers.get('X-Export-File-Size');
+                    const contentLength = parsePositiveIntHeader(rawContentLength);
+                    const exportFileSize = parsePositiveIntHeader(rawExportFileSize);
+
+                    if (rawContentLength !== null && contentLength === null) {
+                        layer.msg('导出失败：响应长度头异常，无法确认文件完整性，请稍后重试', { icon: 2, time: 3500 });
+                        return;
+                    }
+                    if (contentLength !== null && exportFileSize !== null && contentLength !== exportFileSize) {
+                        layer.msg('导出失败：响应长度头不一致，文件可能已损坏，请稍后重试', { icon: 2, time: 3500 });
+                        return;
+                    }
+                    const expectedLength = contentLength !== null ? contentLength : exportFileSize;
+
+                    const blob = await response.blob();
+                    if (!blob || blob.size <= 0) {
+                        layer.msg('导出失败：下载的文件为空，请稍后重试', { icon: 2, time: 3500 });
+                        return;
+                    }
+
+                    if (expectedLength !== null && blob.size !== expectedLength) {
+                        layer.msg(
+                            '导出失败：文件下载不完整（预期 ' + expectedLength + ' 字节，实际接收 ' + blob.size + ' 字节），请稍后重试',
+                            { icon: 2, time: 4000 }
+                        );
+                        return;
+                    }
+
+                    const zipCheck = await verifyXlsxZipStructure(blob);
+                    if (!zipCheck.ok) {
+                        const msg = (zipCheck.reason === 'missing_eocd' || zipCheck.reason === 'invalid_central_directory')
+                            ? '导出失败：文件结构不完整或已被截断，请稍后重试'
+                            : '导出失败：生成的文件格式异常，请稍后重试';
+                        layer.msg(msg, { icon: 2, time: 4000 });
+                        return;
+                    }
+
+                    const fileName = parseDownloadFileName(response.headers.get('Content-Disposition') || '');
+                    const downloadUrl = window.URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = downloadUrl;
+                    link.download = fileName;
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                    setTimeout(function () {
+                        window.URL.revokeObjectURL(downloadUrl);
+                    }, 3000);
+
+                    layer.msg('导出成功！', { icon: 1, time: 1500 });
+                } catch (err) {
+                    layer.msg('导出失败：网络异常或下载中断，请稍后重试', { icon: 2, time: 3500 });
+                } finally {
+                    layer.close(loading);
+                    if ($exportBtn.length) {
+                        $exportBtn.prop('disabled', false).removeClass('layui-btn-disabled').html(originalBtnHtml);
+                    }
+                    isExportingOrders = false;
                 }
-                
-                // 设置行高（表头）
-                if (!ws['!rows']) ws['!rows'] = [];
-                ws['!rows'][0] = { hpt: 25 };
-                
-                // 添加工作表到工作簿
-                XLSX.utils.book_append_sheet(wb, ws, '订单数据');
-                
-                // 生成文件名
-                const fileName = '订单导出_' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.xlsx';
-                
-                // 导出文件
-                XLSX.writeFile(wb, fileName);
-                
-                layer.msg('导出成功！', { icon: 1, time: 1500 });
             }
 
             // 初始化表格
