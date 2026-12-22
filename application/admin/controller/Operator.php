@@ -13,6 +13,7 @@ use app\admin\service\OrderProductProfitAllocationService;
 use app\admin\service\PhonePrivacyService;
 use app\admin\service\OperatorInquiryExportService;
 use app\admin\service\OperatorExportTaskService;
+use app\admin\service\OperatorInquiryScopeService;
 
 class Operator extends Common
 {
@@ -150,38 +151,11 @@ $this->assign('adminResult', $adminResult);
             }
         }
         
-        // 根据当前运营人员的 inquiry_id 和 port_id 匹配询盘数据
+        // 根据当前运营人员的统一询盘范围规则匹配询盘数据（刘彪整 C 端特例 / 已配端口交集 / 其他空端口返回空）
         $current_admin = Admin::getMyInfo();
         $current_admin_info = Db::table('admin')->where('admin_id', $current_admin['admin_id'])->find();
-        
-        // 如果配置了 inquiry_id，则按渠道过滤
-        if (!empty($current_admin_info['inquiry_id'])) {
-            // 匹配渠道ID - 明确指定表别名 c（crm_leads）
-            $query->where('c.inquiry_id', '=', $current_admin_info['inquiry_id']);
-            
-            // 如果同时配置了 port_id，则进一步按端口过滤
-            if (!empty($current_admin_info['port_id'])) {
-                // port_id 是逗号分隔的多选值，需要检查交集 - 明确指定表别名 c
-                $admin_port_ids = array_filter(explode(',', $current_admin_info['port_id']));
-                $port_conditions = [];
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_conditions[] = "FIND_IN_SET('{$port_id}', c.port_id) > 0";
-                    }
-                }
-                
-                if (!empty($port_conditions)) {
-                    $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                    $query->whereRaw($port_where);
-                }
-                // 如果 port_id 配置了但为空，不添加端口过滤条件，只按渠道过滤
-            }
-            // 如果只配置了 inquiry_id 没有配置 port_id，只按渠道过滤
-        } else {
-            // 如果没有配置 inquiry_id，返回空结果（运营人员必须配置渠道）
-            $query->where('1=0');
-        }
+        $scope = OperatorInquiryScopeService::resolveScope(is_array($current_admin_info) ? $current_admin_info : []);
+        OperatorInquiryScopeService::applyScopeToQuery($query, $scope, 'c', 'per_search_scope');
         
         return $query;
     }, $page, $limit);
@@ -641,32 +615,18 @@ $this->assign('adminResult', $adminResult);
             $current_admin_info_cache = Db::table('admin')->where('admin_id', $current_admin['admin_id'])->find();
         }
         $current_admin_info = $current_admin_info_cache;
+        $personalScope = OperatorInquiryScopeService::resolveScope(is_array($current_admin_info) ? $current_admin_info : []);
         $result = [];
         
-        if (!empty($current_admin_info['inquiry_id']) && !empty($current_admin_info['port_id'])) {
-            // port_id 是逗号分隔的多选值，需要检查交集
-            $admin_port_ids = !empty($current_admin_info['port_id']) ? explode(',', $current_admin_info['port_id']) : [];
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                }
-            }
-            
-            $result = [];
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-        $result = Db::table('crm_leads')
-            ->alias('l')
-            ->join('crm_comment c', 'c.leads_id = l.id')
-            ->join('admin a', 'c.user_id = a.admin_id')
-            ->field('l.id,l.pr_user,l.pr_user_id,l.status,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
-            ->order('c.create_date desc')
-                    ->where('l.inquiry_id', $current_admin_info['inquiry_id'])
-                    ->whereRaw($port_where)
-            ->limit(10)->select();
-            }
+        if ($personalScope['mode'] !== 'empty') {
+            $recentQuery = Db::table('crm_leads')
+                ->alias('l')
+                ->join('crm_comment c', 'c.leads_id = l.id')
+                ->join('admin a', 'c.user_id = a.admin_id')
+                ->field('l.id,l.pr_user,l.pr_user_id,l.status,a.username,a.avatar,l.kh_name,c.reply_msg,c.create_date')
+                ->order('c.create_date desc');
+            OperatorInquiryScopeService::applyScopeToQuery($recentQuery, $personalScope, 'l', 'main_recent');
+            $result = $recentQuery->limit(10)->select();
         }
         $result = PhonePrivacyService::maskClientList(is_array($result) ? $result : (array)$result);
         $this->assign('result', $result);
@@ -677,41 +637,24 @@ $this->assign('adminResult', $adminResult);
         //echo $strWenhou[(int)$strTimeToString[(int)date('G',time())]];
         $this->assign('wenhou', '尊敬的管理员' . $strWenhou[(int)$strTimeToString[(int)date('G', time())]]);
 
-        //跟进数据 - 根据当前运营人员的 inquiry_id 和 port_id 匹配
+        //跟进数据 - 按统一运营范围匹配（刘彪整 C 端特例 / 已配端口交集 / 超管全量 / 其他空端口为 0）
         $wheretoday = [];
         $wheretoday['status'] = 1;
         $wheretoday['issuccess'] = -1;
         
-        if (!empty($current_admin_info['inquiry_id']) && !empty($current_admin_info['port_id'])) {
-            $wheretoday['inquiry_id'] = $current_admin_info['inquiry_id'];
-            // port_id 是逗号分隔的多选值，需要检查交集
-            $admin_port_ids = !empty($current_admin_info['port_id']) ? explode(',', $current_admin_info['port_id']) : [];
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', port_id) > 0";
-                }
-            }
-            
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                $all_count = Db::table('crm_leads')
-                    ->where($wheretoday)
-                    ->whereRaw($port_where)
-                    ->count();
-                $today_count = Db::table('crm_leads')
-                    ->where($wheretoday)
-                    ->whereRaw($port_where)
-                    ->whereTime('last_up_time', 'today')
-                    ->count();
-            } else {
-                $all_count = 0;
-                $today_count = 0;
-            }
+        if ($personalScope['mode'] !== 'empty') {
+            $allCountQuery = Db::table('crm_leads')->where($wheretoday);
+            OperatorInquiryScopeService::applyScopeToQuery($allCountQuery, $personalScope, '', 'main_all_cnt');
+            $all_count = $allCountQuery->count();
+
+            $todayCountQuery = Db::table('crm_leads')
+                ->where($wheretoday)
+                ->whereTime('last_up_time', 'today');
+            OperatorInquiryScopeService::applyScopeToQuery($todayCountQuery, $personalScope, '', 'main_today_cnt');
+            $today_count = $todayCountQuery->count();
         } else {
-            // 超级管理员或没有配置 inquiry_id 和 port_id 的情况
-            $isSuper = (session('aid') == 1) || ($current_admin_info['group_id'] == 1) || ($current_admin_info['username'] === 'admin');
+            // 超级管理员或没有有效范围配置的情况
+            $isSuper = (session('aid') == 1) || (($current_admin_info['group_id'] ?? 0) == 1) || (($current_admin_info['username'] ?? '') === 'admin');
             if ($isSuper) {
                 // 超级管理员：统计全部数据
                 $all_count = Db::table('crm_leads')
@@ -722,7 +665,7 @@ $this->assign('adminResult', $adminResult);
                     ->whereTime('last_up_time', 'today')
                     ->count();
             } else {
-                // 如果没有配置 inquiry_id 和 port_id，返回0
+                // 没有有效范围配置（含非刘彪空端口运营），返回0
                 $all_count = 0;
                 $today_count = 0;
             }
@@ -948,10 +891,13 @@ $this->assign('adminResult', $adminResult);
             }
         }
 
-        // 个人询盘统计 - 根据当前运营人员的 inquiry_id 和 port_id 匹配
-        // 如果是超级管理员，则统计全部数据
-        // 使用缓存的 admin 信息，避免重复查询
-        $isSuper = (session('aid') == 1) || ($current_admin['group_id'] == 1) || ($current_admin['username'] === 'admin');
+        // 个人询盘统计 - 按统一运营范围匹配（刘彪整 C 端特例 / 已配端口交集 / 超管全量 / 其他空端口为 0）
+        // 实时从数据库读取最新账号配置，避免依赖未定义变量或过期 Session
+        $current_admin_info = Db::table('admin')->where('admin_id', $current_admin['admin_id'])->find();
+        if (!is_array($current_admin_info) || empty($current_admin_info)) {
+            $current_admin_info = is_array($current_admin) ? $current_admin : [];
+        }
+        $isSuper = (session('aid') == 1) || (($current_admin_info['group_id'] ?? $current_admin['group_id'] ?? 0) == 1) || (($current_admin_info['username'] ?? $current_admin['username'] ?? '') === 'admin');
         
         $xp_count = 0;
         $profit = 0;
@@ -966,32 +912,18 @@ $this->assign('adminResult', $adminResult);
                     $query->where([$time_where_at])->whereOr([$time_where_kh]);
                 })
                 ->count();
-        } elseif (!empty($current_admin_info['inquiry_id']) && !empty($current_admin_info['port_id'])) {
-            // 匹配当前运营人员的 inquiry_id 和 port_id
-            // port_id 是逗号分隔的多选值，需要检查交集
-            $admin_port_ids = !empty($current_admin_info['port_id']) ? explode(',', $current_admin_info['port_id']) : [];
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', port_id) > 0";
-                }
-            }
-            
-            $xp_count = 0;
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                // 直接使用 buildTimeWhere 构建时间条件，避免闭包问题
+        } else {
+            $panelScope = OperatorInquiryScopeService::resolveScope($current_admin_info);
+            if ($panelScope['mode'] !== 'empty') {
                 $time_where_at = $this->buildTimeWhere('month', 'at_time');
                 $time_where_kh = $this->buildTimeWhere('month', 'to_kh_time');
-                $xp_count = Db::table('crm_leads')
+                $xpQuery = Db::table('crm_leads')
                     ->where('status', 1)
                     ->where(function($query) use ($time_where_at, $time_where_kh) {
                         $query->where([$time_where_at])->whereOr([$time_where_kh]);
-                    })
-                    ->where('inquiry_id', $current_admin_info['inquiry_id'])
-                    ->whereRaw($port_where)
-                    ->count();
+                    });
+                OperatorInquiryScopeService::applyScopeToQuery($xpQuery, $panelScope, '', 'panel_xp');
+                $xp_count = $xpQuery->count();
             }
         }
 
@@ -1063,6 +995,7 @@ $this->assign('adminResult', $adminResult);
         // 判断当前用户是业务员还是运营人员
         $is_yw = in_array($current_admin_info['group_id'] ?? 0, [$this->ywgid, $this->ywzgid]);
         $is_yy = ($current_admin_info['group_id'] ?? 0) == $this->yygid;
+        $yyScope = null;
         
         // 对于子查询，使用不带别名的条件
         $l_where_sub = [['status', '=', 1]];
@@ -1074,28 +1007,14 @@ $this->assign('adminResult', $adminResult);
             // 业务员：通过 pr_user 或 oper_user 匹配
             $l_where_sub[] = ['pr_user', '=', $current_admin['username']];
             $l_where[] = ['l.pr_user', '=', $current_admin['username']];
-        } elseif ($is_yy && !empty($current_admin_info['inquiry_id']) && !empty($current_admin_info['port_id'])) {
-            // 运营人员：通过 inquiry_id 和 port_id 匹配
-            $admin_port_ids = !empty($current_admin_info['port_id']) ? array_filter(explode(',', $current_admin_info['port_id'])) : [];
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', port_id) > 0";
-                }
-            }
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                // 对于子查询，使用闭包处理复杂条件
-                $l_where_sub[] = function($query) use ($current_admin_info, $port_where) {
-                    $query->where('inquiry_id', $current_admin_info['inquiry_id'])
-                        ->whereRaw($port_where);
-                };
-                // 对于主查询，直接添加条件
-                $l_where[] = ['l.inquiry_id', '=', $current_admin_info['inquiry_id']];
-                $l_where[] = function($query) use ($port_where) {
-                    $query->whereRaw(str_replace('port_id', 'l.port_id', $port_where));
-                };
+        } elseif ($is_yy) {
+            // 运营人员：统一使用 OperatorInquiryScopeService（刘彪整 C 端特例 / 已配端口交集 / 其他空端口返回空）
+            $yyScope = OperatorInquiryScopeService::resolveScope(is_array($current_admin_info) ? $current_admin_info : []);
+            if ($yyScope['mode'] === 'empty') {
+                $data['yw_data']['list'] = [];
+                $data['yw_data']['total'] = [];
+                $data['product_data']['oper_prod'] = [];
+                return $data;
             }
         }
         
@@ -1123,16 +1042,30 @@ $this->assign('adminResult', $adminResult);
 
         //业务询盘数据 - 只显示业务员的数据
         $yw_where = array_merge($where, [['group_id', 'in', [$this->ywgid, $this->ywzgid]]]);
-        $ywData = $this->getLeadsSubQuery($l_where_sub, 'pr_user')->where($yw_where)->group('a.username,a.team_name')->field('a.username,a.team_name,count(l.id) as yw_num')->order('yw_num desc')->order('a.team_name')->order('a.username')->select();
+        $ywData = $this->getLeadsSubQuery($l_where_sub, 'pr_user', $yyScope)->where($yw_where)->group('a.username,a.team_name')->field('a.username,a.team_name,count(l.id) as yw_num')->order('yw_num desc')->order('a.team_name')->order('a.username')->select();
         // 团队汇总：空团队统一归并到“未分组”（不改变统计口径：仍 count(l.id)）
         $ywTeamExpr = "CASE WHEN a.team_name IS NULL OR TRIM(a.team_name) = '' THEN '未分组' ELSE TRIM(a.team_name) END";
-        $ywData_total = $this->getLeadsSubQuery($l_where_sub, 'pr_user')
+        $ywData_total = $this->getLeadsSubQuery($l_where_sub, 'pr_user', $yyScope)
             ->where($yw_where)
             ->group($ywTeamExpr)
             ->field($ywTeamExpr . ' as team_name,count(l.id) as yw_num')
             ->order('yw_num desc')
             ->order('team_name')
             ->select();
+
+        // 刘彪 C 端管理特例：补充非 10/11 启用业务员跟进的 C 端有效询盘（归类为“其他角色/历史跟进人”），不影响其他账号
+        if ($is_yy && is_array($yyScope) && !empty($yyScope['is_c_end_manager'])) {
+            $mergedYw = OperatorInquiryScopeService::appendOtherFollowerRowsForCEndManager(
+                is_array($ywData) ? $ywData : (array)$ywData,
+                is_array($ywData_total) ? $ywData_total : (array)$ywData_total,
+                $l_where,
+                (string)($current_admin['org'] ?? ''),
+                [$this->ywgid, $this->ywzgid],
+                $yyScope
+            );
+            $ywData = $mergedYw['list'];
+            $ywData_total = $mergedYw['total'];
+        }
 
         //询盘产品数据 - 根据当前用户的类型匹配
         $oper_prod = [];
@@ -1148,32 +1081,20 @@ $this->assign('adminResult', $adminResult);
                 ->field('IFNULL(p.product_name, l.product_name) as product_name,count(l.id) as count')
                 ->order('count', 'desc')
                 ->select();
-        } elseif ($is_yy && !empty($current_admin_info['inquiry_id']) && !empty($current_admin_info['port_id'])) {
-            // 运营人员：通过 inquiry_id 和 port_id 匹配
-            $admin_port_ids = !empty($current_admin_info['port_id']) ? array_filter(explode(',', $current_admin_info['port_id'])) : [];
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                }
-            }
-            
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                $oper_prod = Db::table('crm_leads')
-                    ->alias('l')
-                    ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
-                    ->where($l_where)
-                    ->where('l.inquiry_id', $current_admin_info['inquiry_id'])
-                    ->whereRaw($port_where)
-                    ->where('l.product_name', '<>', '')
-                    ->where('l.product_name', '<>', null)
-                    ->group('IFNULL(p.product_name, l.product_name)')
-                    ->field('IFNULL(p.product_name, l.product_name) as product_name,count(l.id) as count')
-                    ->order('count', 'desc')
-                    ->select();
-            }
+        } elseif ($is_yy && is_array($yyScope) && $yyScope['mode'] !== 'empty') {
+            // 运营人员：在顶层 Query 直接施加参数化范围条件，与左侧保持完全一致的 status/时间/范围口径，保留软删产品原有计数口径
+            $operProdQuery = Db::table('crm_leads')
+                ->alias('l')
+                ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
+                ->where($l_where)
+                ->where('l.product_name', '<>', '')
+                ->where('l.product_name', '<>', null);
+            OperatorInquiryScopeService::applyScopeToQuery($operProdQuery, $yyScope, 'l', 'per_panel_prod');
+            $oper_prod = $operProdQuery
+                ->group('IFNULL(p.product_name, l.product_name)')
+                ->field('IFNULL(p.product_name, l.product_name) as product_name,count(l.id) as count')
+                ->order('count', 'desc')
+                ->select();
         }
         
         $data['yw_data']['list'] = $ywData;
@@ -1182,7 +1103,7 @@ $this->assign('adminResult', $adminResult);
         return $data;
     }
 
-    private function getLeadsSubQuery($where, $field = 'pr_user')
+    private function getLeadsSubQuery($where, $field = 'pr_user', ?array $scope = null)
     {
         $current_admin = Admin::getMyInfo();
         $users = Db::table('admin')->where($this->getOrgWhere($current_admin['org']))->column('username');
@@ -1230,9 +1151,12 @@ $this->assign('adminResult', $adminResult);
             }
         }
         // 构建子查询，使用 * 选择所有字段以确保包含 id 字段
-        $subQuery = Db::table('crm_leads')
-            ->where($sub_where)->where($field,'in',$users)
-            ->buildSql();
+        $subQueryBuilder = Db::table('crm_leads')
+            ->where($sub_where)->where($field, 'in', $users);
+        if (is_array($scope)) {
+            OperatorInquiryScopeService::applyScopeToQuery($subQueryBuilder, $scope, '', 'leads_sub');
+        }
+        $subQuery = $subQueryBuilder->buildSql();
         return Db::table('admin')->alias('a')
             ->leftJoin([$subQuery => 'l'], 'a.username = l.' . $field);
     }

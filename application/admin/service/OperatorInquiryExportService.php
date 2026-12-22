@@ -305,32 +305,12 @@ class OperatorInquiryExportService
             }
         }
 
-        // 9. 运营人员强约束：必须实时按数据库最新 inquiry_id 与 port_id 过滤
-        $inquiryId = trim((string)($operatorCtx['inquiry_id'] ?? ''));
-        $portIdRaw = trim((string)($operatorCtx['port_id'] ?? ''));
-        if ($inquiryId !== '') {
-            $query->where('c.inquiry_id', '=', $inquiryId);
-            if ($portIdRaw !== '') {
-                $adminPortIds = array_filter(array_map('trim', explode(',', $portIdRaw)), function ($v) {
-                    return $v !== '';
-                });
-                $portConditions = [];
-                $portBinds = [];
-                $idx = 0;
-                foreach ($adminPortIds as $pid) {
-                    $bindKey = 'exp_port_' . $idx;
-                    $portConditions[] = "FIND_IN_SET(:{$bindKey}, c.port_id) > 0";
-                    $portBinds[$bindKey] = $pid;
-                    $idx++;
-                }
-                if (!empty($portConditions)) {
-                    $query->whereRaw('(' . implode(' OR ', $portConditions) . ')', $portBinds);
-                }
-            }
-        } else {
-            // 未配置 inquiry_id 的账号（含未配渠道的超管）严格返回 0 条
-            $query->where('1=0');
-        }
+        // 9. 运营人员强约束：统一使用 OperatorInquiryScopeService 实时按数据库最新身份与配置过滤
+        // - 刘彪(admin_id=317, group_id=12, is_open=1, inquiry_id=12)：整 C 端渠道（不限端口）
+        // - 已配端口运营：按本人 inquiry_id 与 port_id 交集（参数绑定）
+        // - 其他未配端口运营或未配渠道账号：严格返回空结果（1=0），不得放开整渠道
+        $scope = OperatorInquiryScopeService::resolveScope($operatorCtx);
+        OperatorInquiryScopeService::applyScopeToQuery($query, $scope, 'c', 'exp_scope');
 
         return $query;
     }
