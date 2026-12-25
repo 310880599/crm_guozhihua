@@ -402,6 +402,7 @@ class WangchunAchievementService
                 'MAX(o.audit_time) AS max_audit_time',
             ])
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.' . $timeField, '>=', $startTime)
             ->where('o.' . $timeField, '<=', $endTime)
             ->find();
@@ -438,6 +439,7 @@ class WangchunAchievementService
                 'MAX(o.audit_time) AS recent_max_audit_time',
             ])
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.' . $timeField, '>=', $startTime)
             ->where('o.' . $timeField, '<=', $endTime)
             ->where(function ($query) use ($recentStart) {

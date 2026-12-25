@@ -966,6 +966,7 @@ $this->assign('adminResult', $adminResult);
 
         $where = [];
         $where[] = ['check_status', '=', 2];
+        $where[] = ['is_deleted', '=', 0];
         $where[] = $this->buildTimeWhere('month', 'order_time');
 
         $query = Db::table('crm_client_order')->where($where);
@@ -1927,6 +1928,7 @@ $this->assign('adminResult', $adminResult);
             $where[] = ['team_name', '=', $profileTeamName];
         }
         $where[] = ['check_status', '=', 2];
+        $where[] = ['is_deleted', '=', 0];
 
         // 时间优先级统一：month_keys > at_time > timebucket > month
         $where[] = function ($query) use ($timebucket, $at_time, $month_keys) {
@@ -2237,6 +2239,7 @@ $this->assign('adminResult', $adminResult);
         $prefix = $fieldPrefix ? rtrim($fieldPrefix, '.') . '.' : '';
         $where = [];
         $where[] = [$prefix . 'check_status', '=', 2];
+        $where[] = [$prefix . 'is_deleted', '=', 0];
         // 时间优先级统一：month_keys > at_time > timebucket > month
         $where[] = function ($query) use ($prefix, $timebucket, $at_time, $month_keys) {
             $this->applyMonthShortcutTimeFilterSafe($query, $prefix . 'order_time', $timebucket, $at_time, $month_keys);
@@ -2901,7 +2904,8 @@ $this->assign('adminResult', $adminResult);
             ->join('crm_client_order o', 'oi.order_id = o.id', 'INNER')
             ->leftJoin('admin a', 'o.pr_user = a.username');
 
-        $query->where('o.check_status', '=', 2);
+        $query->where('o.check_status', '=', 2)
+            ->where('o.is_deleted', '=', 0);
         $this->applyOrderProductSummaryTimeFilter($query, $timebucket, $at_time, $month_keys);
         if (empty($orgUsernames)) {
             $query->whereRaw('1=0');

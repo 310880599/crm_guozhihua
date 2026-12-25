@@ -35,6 +35,7 @@ class OrderProfitAchievementService
             ->alias('o')
             ->field('o.id, o.order_no, o.pr_user_id, o.pr_user, o.joint_person, o.profit, o.owner_profit_rate, o.collaborator_profit_rate')
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.' . $timeField, '>=', $startTime)
             ->where('o.' . $timeField, $endOp, $endTime)
             ->select();

@@ -23,6 +23,7 @@ class ClientOrder extends Model
     public function paginatePersonSearch($where, $page, $limit, $knownTotal = null)
     {
         $query = $this->alias('o')
+            ->where('o.is_deleted', 0)
             ->where($where)
             ->order('o.order_time', 'desc');
 
@@ -51,6 +52,7 @@ class ClientOrder extends Model
     public function aggregateStatsByWhere(array $where): array
     {
         $row = $this->alias('o')
+            ->where('o.is_deleted', 0)
             ->where($where)
             ->field('COUNT(*) AS agg_count, SUM(o.money) AS agg_money, SUM(o.profit) AS agg_profit')
             ->find();
@@ -78,7 +80,7 @@ class ClientOrder extends Model
      */
     public function sumMoneyByWhere(array $where)
     {
-        return $this->alias('o')->where($where)->sum('o.money');
+        return $this->alias('o')->where('o.is_deleted', 0)->where($where)->sum('o.money');
     }
 
     /**
@@ -87,6 +89,6 @@ class ClientOrder extends Model
      */
     public function sumProfitByWhere(array $where)
     {
-        return $this->alias('o')->where($where)->sum('o.profit');
+        return $this->alias('o')->where('o.is_deleted', 0)->where($where)->sum('o.profit');
     }
 }

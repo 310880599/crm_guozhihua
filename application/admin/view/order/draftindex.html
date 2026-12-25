@@ -703,13 +703,27 @@
                 else if (obj.event === 'del') {
                     layer.confirm('确认删除草稿？', function (index) {
                         var loading = layer.load(1, { shade: [0.1, '#fff'] });
-                        $.post("{:url('deleteDraft')}", { id: data.id }, function (res) {
-                            layer.close(loading);
-                            if (res.code === 0) {
-                                layer.msg(res.msg, { time: 1000, icon: 1 });
-                                tableIn.reload();
-                            } else {
-                                layer.msg(res.msg || '操作失败', { time: 1000, icon: 2 });
+                        $.ajax({
+                            url: "{:url('deleteDraft')}",
+                            type: 'POST',
+                            dataType: 'json',
+                            data: {
+                                id: data.id,
+                                csrf_token: "{$orderRecycleCsrfToken|default=''}"
+                            },
+                            success: function (res) {
+                                layer.close(loading);
+                                if (res && res.code === 0) {
+                                    layer.msg(res.msg, { time: 1000, icon: 1 });
+                                    tableIn.reload();
+                                } else {
+                                    layer.msg((res && res.msg) ? res.msg : '操作失败', { time: 1500, icon: 2 });
+                                }
+                            },
+                            error: function (xhr) {
+                                layer.close(loading);
+                                var errMsg = (xhr && xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : '删除失败';
+                                layer.msg(errMsg, { time: 1500, icon: 2 });
                             }
                         });
                         layer.close(index);

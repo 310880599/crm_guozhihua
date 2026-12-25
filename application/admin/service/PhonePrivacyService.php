@@ -1202,7 +1202,7 @@ class PhonePrivacyService
         }
         return Db::name('crm_client_order')
             ->where('id', $orderId)
-            ->field('id,pr_user_id,pr_user,at_user_id,at_user,joint_person,team_name,contact,cphone,check_status')
+            ->field('id,pr_user_id,pr_user,at_user_id,at_user,joint_person,team_name,contact,cphone,check_status,is_deleted')
             ->find();
     }
 

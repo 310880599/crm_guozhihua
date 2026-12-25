@@ -201,7 +201,8 @@ class ShippingApplyService
         }
 
         $query = Db::name('crm_client_order')->alias('o')
-            ->where('o.check_status', 2);
+            ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0);
 
         if (!$this->isShippingApplySuperAdmin($adminId)) {
             $query->where(function ($q) use ($adminId) {
@@ -1427,6 +1428,9 @@ class ShippingApplyService
      */
     protected function validateOrderForApply($order, $adminId)
     {
+        if (!array_key_exists('is_deleted', (array)$order) || (int)$order['is_deleted'] !== 0) {
+            throw new Exception('该订单已移入订单回收或已删除，不能创建或提交发货申请。');
+        }
         if ((int)($order['check_status'] ?? -1) !== 2) {
             throw new Exception('订单尚未审核通过，不能创建发货申请。');
         }
@@ -2761,6 +2765,9 @@ class ShippingApplyService
             ->find();
         if (empty($order)) {
             throw new Exception('关联原订单不存在');
+        }
+        if (!array_key_exists('is_deleted', (array)$order) || (int)$order['is_deleted'] !== 0) {
+            throw new Exception('关联原订单已移入订单回收，不能执行替代授权操作');
         }
 
         $orderItem = Db::name('crm_order_item')

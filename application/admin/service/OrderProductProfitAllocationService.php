@@ -205,7 +205,8 @@ class OrderProductProfitAllocationService
             ->join('crm_client_order o', 'oi.order_id = o.id', 'INNER')
             ->leftJoin('admin a', 'o.pr_user = a.username');
 
-        $query->where('o.check_status', '=', 2);
+        $query->where('o.check_status', '=', 2)
+            ->where('o.is_deleted', '=', 0);
         $this->applyTimeFilter($query, $timebucket, $at_time, $month_keys);
 
         if (!empty($orgUsernames)) {

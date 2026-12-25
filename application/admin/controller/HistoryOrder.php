@@ -142,9 +142,13 @@ class HistoryOrder extends Common
                 if ($fromOrderId > 0) {
                     Db::name('crm_client_order')->where('id', $fromOrderId)->lock(true)->value('id');
                     $fromOrder = PhonePrivacyService::loadOrderOwnerRow($fromOrderId);
-                    if (empty($fromOrder) || !$this->canAccessSourceOrder($fromOrder, is_array($admin) ? $admin : [])) {
+                    if (empty($fromOrder)
+                        || !array_key_exists('is_deleted', $fromOrder)
+                        || (int)$fromOrder['is_deleted'] !== 0
+                        || !$this->canAccessSourceOrder($fromOrder, is_array($admin) ? $admin : [])
+                    ) {
                         Db::rollback();
-                        return json(['code' => -200, 'msg' => '来源订单不存在或无权限关联']);
+                        return json(['code' => -200, 'msg' => '来源订单不存在、已移入订单回收或无权限关联']);
                     }
 
                     $sourceContact = trim((string)($fromOrder['contact'] ?? ''));
@@ -264,8 +268,12 @@ class HistoryOrder extends Common
         $lockedPrUserIsOpen = 1;
         if ($fromOrderId > 0) {
             $fromOrder = PhonePrivacyService::loadOrderOwnerRow($fromOrderId);
-            if (empty($fromOrder) || !$this->canAccessSourceOrder($fromOrder, is_array($currentAdmin) ? $currentAdmin : [])) {
-                return $this->error('来源订单不存在或无权限关联');
+            if (empty($fromOrder)
+                || !array_key_exists('is_deleted', $fromOrder)
+                || (int)$fromOrder['is_deleted'] !== 0
+                || !$this->canAccessSourceOrder($fromOrder, is_array($currentAdmin) ? $currentAdmin : [])
+            ) {
+                return $this->error('来源订单不存在、已移入订单回收或无权限关联');
             }
             $canEditPhone = PhonePrivacyService::canViewFullOrderPhone($fromOrder) ? 1 : 0;
             $prefillPhone = (string)($fromOrder['contact'] ?? '');

@@ -33,10 +33,11 @@ class ClientOrderService
             return ['count' => 0, 'data' => []];
         }
 
-        // 第二步：按联系方式匹配已审核通过订单
+        // 第二步：按联系方式匹配已审核通过订单（排除已软删除订单）
         $baseQuery = Db::table('crm_client_order')
             ->whereIn('contact', $contacts)
-            ->where('check_status', 2);
+            ->where('check_status', 2)
+            ->where('is_deleted', 0);
 
         if ($excludeOrderId > 0) {
             $baseQuery->where('id', '<>', $excludeOrderId);
@@ -158,6 +159,7 @@ class ClientOrderService
             $row = Db::table('crm_client_order')
                 ->whereIn('contact', $contacts)
                 ->where('check_status', 2)
+                ->where('is_deleted', 0)
                 ->field('id,order_time,customer_type_flag,customer_type,client_company')
                 ->order('order_time', 'desc')
                 ->order('id', 'desc')

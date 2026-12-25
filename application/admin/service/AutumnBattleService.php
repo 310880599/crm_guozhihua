@@ -161,6 +161,7 @@ class AutumnBattleService
                 'MAX(o.audit_time) AS max_audit_time',
             ])
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.' . $timeField, '>=', $startTime)
             ->where('o.' . $timeField, '<', $endExclusive)
             ->find();
@@ -193,6 +194,7 @@ class AutumnBattleService
                 'MAX(o.audit_time) AS recent_max_audit_time',
             ])
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.' . $timeField, '>=', $startTime)
             ->where('o.' . $timeField, '<', $endExclusive)
             ->where(function ($query) use ($recentStart) {
@@ -292,6 +294,7 @@ class AutumnBattleService
                 'MAX(o.audit_time) AS max_audit_time',
             ])
             ->where('o.check_status', 2)
+            ->where('o.is_deleted', 0)
             ->where('o.order_time', '>=', self::AUTUMN_TOTAL_PROFIT_START)
             ->where('o.order_time', '<', self::AUTUMN_TOTAL_PROFIT_END_EXCLUSIVE)
             ->find();

@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>{:config('sys_name')} - 订单回收</title>
+    <meta name="renderer" content="webkit">
+    <meta http-equiv="X-UA-Compatible" content="IE=edge,chrome=1">
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+    <link rel="stylesheet" href="/static/plugins/layui/css/layui.css" media="all" />
+    <link rel="stylesheet" href="/static/admin/css/global.css" media="all" />
+    <link rel="stylesheet" href="/static/common/css/font.css" media="all" />
+    <style>
+        .recycle-notice {
+            margin: 0 0 12px 0;
+            padding: 10px 14px;
+            background: #f6f8fa;
+            border: 1px solid #e6e6e6;
+            border-left: 4px solid #1E9FFF;
+            border-radius: 4px;
+            color: #555;
+            font-size: 13px;
+            line-height: 1.6;
+        }
+        .recycle-filter-card {
+            background: #fff;
+            border: 1px solid #e6e6e6;
+            border-radius: 4px;
+            padding: 14px 14px 4px 14px;
+            margin-bottom: 12px;
+        }
+        .recycle-filter-card .layui-form-item {
+            margin-bottom: 10px;
+        }
+        .recycle-filter-card .layui-form-label {
+            width: 82px;
+            padding: 8px 8px;
+        }
+        .recycle-filter-card .layui-input-inline {
+            width: 175px;
+        }
+    </style>
+</head>
+<body class="skin-{$Think.cookie.skin|default='0'}">
+    <div class="admin-main layui-anim layui-anim-upbit">
+        <div class="recycle-notice">
+            <b>订单回收说明：</b>仅展示已软删除的审核通过订单；已回收订单不会计入常规订单列表、导出、业绩统计、客户聚合及新建发货选单，但既有历史发货记录仍保持可追溯。恢复订单将完整保留原订单状态、明细、附件与审核历史，不会重新审核或重发通知。
+        </div>
+
+        <div class="recycle-filter-card">
+            <form class="layui-form" id="recycleSearchForm" lay-filter="recycleSearchForm">
+                <div class="layui-form-item">
+                    <div class="layui-inline">
+                        <label class="layui-form-label">订单编号</label>
+                        <div class="layui-input-inline">
+                            <input type="text" name="order_no" placeholder="请输入订单编号" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label">客户名称</label>
+                        <div class="layui-input-inline">
+                            <input type="text" name="cname" placeholder="请输入客户名称" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    {if condition="!empty($canSearchRecyclePhone)"}
+                    <div class="layui-inline">
+                        <label class="layui-form-label">联系方式</label>
+                        <div class="layui-input-inline">
+                            <input type="text" name="contact" placeholder="完整手机号特权筛选" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    {/if}
+                    <div class="layui-inline">
+                        <label class="layui-form-label">负责人</label>
+                        <div class="layui-input-inline">
+                            <input type="text" name="pr_user" placeholder="请输入负责人" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label">团队</label>
+                        <div class="layui-input-inline">
+                            <select name="team_name" lay-search>
+                                <option value="">全部团队</option>
+                                {volist name="teamList" id="team"}
+                                {if condition="$team !== ''"}
+                                <option value="{$team|htmlentities}">{$team|htmlentities}</option>
+                                {/if}
+                                {/volist}
+                            </select>
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label">删除人</label>
+                        <div class="layui-input-inline">
+                            <input type="text" name="deleted_by_name" placeholder="请输入删除人" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label">删除时间</label>
+                        <div class="layui-input-inline" style="width:220px;">
+                            <input type="text" id="deletedAtRange" name="deleted_at_range" placeholder="选择删除日期范围" autocomplete="off" class="layui-input">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <button type="button" class="layui-btn layui-btn-normal" lay-submit lay-filter="recycleSearch">
+                            <i class="layui-icon layui-icon-search"></i> 查询
+                        </button>
+                        <button type="button" class="layui-btn layui-btn-primary" id="recycleResetBtn">重置</button>
+                    </div>
+                </div>
+            </form>
+        </div>
+
+        <table class="layui-table" id="recycle-table" lay-filter="recycle-table"></table>
+    </div>
+
+    <script type="text/html" id="recycleActionTpl">
+        <a class="layui-btn layui-btn-normal layui-btn-xs" lay-event="detail"><i class="layui-icon">&#xe615;</i> 详情</a>
+        <a class="layui-btn layui-btn-warm layui-btn-xs" lay-event="restore"><i class="layui-icon">&#xe669;</i> 恢复</a>
+        {if condition="!empty($canForceDeleteRecycle)"}
+        <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="forceDelete"><i class="layui-icon">&#xe640;</i> 永久删除</a>
+        {/if}
+    </script>
+
+    {include file="common/foot"/}
+    <script>
+        function escapeHtml(value) {
+            return String(value == null ? '' : value)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        layui.use(['table', 'form', 'laydate', 'layer'], function () {
+            var table = layui.table;
+            var form = layui.form;
+            var laydate = layui.laydate;
+            var layer = layui.layer;
+            var $ = layui.$;
+
+            var CSRF_TOKEN = "{$orderRecycleCsrfToken|default=''}";
+            var CAN_FORCE_DELETE = {:intval($canForceDeleteRecycle ?? 0)};
+
+            laydate.render({
+                elem: '#deletedAtRange',
+                range: ' - ',
+                type: 'date'
+            });
+
+            var tableIn = table.render({
+                elem: '#recycle-table',
+                url: "{:url('Order/recycleindex')}",
+                method: 'post',
+                page: { limits: [10, 20, 30, 50, 100] },
+                limit: 20,
+                cols: [[
+                    { field: 'id', title: 'ID', width: 80, hide: true },
+                    { field: 'order_no', title: '订单编号', width: 175, templet: function (d) { return escapeHtml(d.order_no); } },
+                    { field: 'status_text', title: '原状态', width: 110, templet: function (d) { return '<span class="layui-badge layui-bg-green">' + escapeHtml(d.status_text || '审核通过') + '</span>'; } },
+                    { field: 'cname', title: '客户名称', width: 165, templet: function (d) { return escapeHtml(d.cname); } },
+                    { field: 'contact', title: '联系方式', width: 145, templet: function (d) { return escapeHtml(d.contact); } },
+                    { field: 'item_summary', title: '产品明细摘要', minWidth: 190, templet: function (d) { return escapeHtml(d.item_summary || '-'); } },
+                    { field: 'money', title: '成交金额(￥)', width: 120, templet: function (d) { return escapeHtml(d.money); } },
+                    { field: 'profit', title: '利润(￥)', width: 110, templet: function (d) { return escapeHtml(d.profit); } },
+                    { field: 'pr_user', title: '负责人', width: 105, templet: function (d) { return escapeHtml(d.pr_user); } },
+                    { field: 'team_name', title: '团队', width: 110, templet: function (d) { return escapeHtml(d.team_name); } },
+                    { field: 'order_time', title: '成交时间', width: 165, templet: function (d) { return escapeHtml(d.order_time); } },
+                    { field: 'deleted_by_name', title: '删除人', width: 105, templet: function (d) { return escapeHtml(d.deleted_by_name || '-'); } },
+                    { field: 'deleted_at', title: '删除时间', width: 165, templet: function (d) { return escapeHtml(d.deleted_at || '-'); } },
+                    { field: 'delete_reason', title: '删除原因', minWidth: 180, templet: function (d) { return escapeHtml(d.delete_reason || '（未填写）'); } },
+                    { title: '操作', toolbar: '#recycleActionTpl', width: CAN_FORCE_DELETE ? 240 : 155, fixed: 'right', align: 'left' }
+                ]],
+                text: { none: '当前没有已移入订单回收的记录' }
+            });
+
+            form.on('submit(recycleSearch)', function (data) {
+                tableIn.reload({
+                    where: { keyword: data.field },
+                    page: { curr: 1 }
+                });
+                return false;
+            });
+
+            $('#recycleResetBtn').on('click', function () {
+                $('#recycleSearchForm')[0].reset();
+                form.render('select');
+                tableIn.reload({
+                    where: { keyword: {} },
+                    page: { curr: 1 }
+                });
+            });
+
+            table.on('tool(recycle-table)', function (obj) {
+                var data = obj.data || {};
+                var orderNoEsc = escapeHtml(data.order_no || ('#' + data.id));
+
+                if (obj.event === 'detail') {
+                    layer.open({
+                        type: 2,
+                        title: '订单回收只读详情 - ' + (data.order_no || data.id),
+                        closeBtn: 1,
+                        area: ['100%', '88%'],
+                        anim: 2,
+                        shadeClose: false,
+                        maxmin: true,
+                        content: "{:url('Order/recycleDetails')}?id=" + encodeURIComponent(data.id)
+                    });
+                    return;
+                }
+
+                if (obj.event === 'restore') {
+                    layer.open({
+                        type: 1,
+                        title: '恢复订单确认',
+                        area: ['440px', '275px'],
+                        content: '<div style="padding:18px 20px 8px;">'
+                            + '<div style="margin-bottom:10px;color:#333;line-height:1.6;">确认恢复订单 <b>' + orderNoEsc + '</b> 吗？<br><span style="color:#888;font-size:12px;">恢复后将保持原订单状态、编号、负责人、明细、附件与审核历史，不会重新审核或重发通知；原删除记录将保留在操作日志中。</span></div>'
+                            + '<textarea id="restoreNoteInput" class="layui-textarea" maxlength="500" placeholder="可选：请输入恢复备注（最多500字）" style="min-height:72px;"></textarea>'
+                            + '</div>',
+                        btn: ['确认恢复', '取消'],
+                        yes: function (idx, layero) {
+                            var noteVal = $.trim(layero.find('#restoreNoteInput').val() || '');
+                            var loading = layer.load(1, { shade: [0.1, '#fff'] });
+                            $.ajax({
+                                url: "{:url('Order/restore')}",
+                                type: 'POST',
+                                dataType: 'json',
+                                data: {
+                                    id: data.id,
+                                    restore_note: noteVal,
+                                    csrf_token: CSRF_TOKEN
+                                },
+                                success: function (res) {
+                                    layer.close(loading);
+                                    if (res && res.code === 0) {
+                                        layer.close(idx);
+                                        layer.msg(res.msg || '订单已恢复', { time: 1200, icon: 1 });
+                                        tableIn.reload();
+                                    } else {
+                                        layer.msg((res && res.msg) ? res.msg : '恢复失败', { time: 2500, icon: 2 });
+                                    }
+                                },
+                                error: function (xhr) {
+                                    layer.close(loading);
+                                    var errMsg = (xhr && xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : '恢复失败或无权限';
+                                    layer.msg(errMsg, { time: 2500, icon: 2 });
+                                }
+                            });
+                        }
+                    });
+                    return;
+                }
+
+                if (obj.event === 'forceDelete') {
+                    if (!CAN_FORCE_DELETE) {
+                        layer.msg('仅超级管理员可执行永久删除操作', { time: 2000, icon: 2 });
+                        return;
+                    }
+                    layer.open({
+                        type: 1,
+                        title: '永久删除二次确认（不可恢复）',
+                        area: ['480px', '330px'],
+                        content: '<div style="padding:18px 20px 8px;">'
+                            + '<div style="margin-bottom:10px;color:#d93025;font-weight:600;line-height:1.6;">高危操作：永久删除将从数据库中彻底清除该订单及产品明细，且无法恢复！</div>'
+                            + '<div style="margin-bottom:10px;color:#555;font-size:13px;line-height:1.6;">若存在任何关联发货申请（含已取消、已软删除），系统将自动阻断删除。请输入完整订单编号 <b>' + orderNoEsc + '</b> 以确认：</div>'
+                            + '<input type="text" id="confirmOrderNoInput" class="layui-input" autocomplete="off" placeholder="请输入完整订单编号：' + orderNoEsc + '" style="margin-bottom:10px;">'
+                            + '<textarea id="forceDeleteNoteInput" class="layui-textarea" maxlength="500" placeholder="可选：请输入永久删除说明（最多500字）" style="min-height:66px;"></textarea>'
+                            + '</div>',
+                        btn: ['确认永久删除', '取消'],
+                        yes: function (idx, layero) {
+                            var confirmNo = $.trim(layero.find('#confirmOrderNoInput').val() || '');
+                            var noteVal = $.trim(layero.find('#forceDeleteNoteInput').val() || '');
+                            if (!confirmNo) {
+                                layer.msg('请输入完整订单编号进行二次确认', { time: 1800, icon: 0 });
+                                return;
+                            }
+                            if (confirmNo !== String(data.order_no || '')) {
+                                layer.msg('输入的订单编号与目标订单不一致', { time: 2000, icon: 2 });
+                                return;
+                            }
+                            var loading = layer.load(1, { shade: [0.1, '#fff'] });
+                            $.ajax({
+                                url: "{:url('Order/forceDelete')}",
+                                type: 'POST',
+                                dataType: 'json',
+                                data: {
+                                    id: data.id,
+                                    confirm_order_no: confirmNo,
+                                    note: noteVal,
+                                    csrf_token: CSRF_TOKEN
+                                },
+                                success: function (res) {
+                                    layer.close(loading);
+                                    if (res && res.code === 0) {
+                                        layer.close(idx);
+                                        layer.msg(res.msg || '订单已永久删除', { time: 1400, icon: 1 });
+                                        tableIn.reload();
+                                    } else {
+                                        layer.msg((res && res.msg) ? res.msg : '永久删除失败', { time: 3000, icon: 2 });
+                                    }
+                                },
+                                error: function (xhr) {
+                                    layer.close(loading);
+                                    var errMsg = (xhr && xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : '永久删除失败或无权限';
+                                    layer.msg(errMsg, { time: 3000, icon: 2 });
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+        });
+    </script>
+</body>
+</html>

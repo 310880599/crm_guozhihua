@@ -1029,8 +1029,19 @@ class OrderContractAttachmentService
             if (!$orderRow || (int)($orderRow['id'] ?? 0) !== $orderId) {
                 return ['ok' => false, 'message' => '订单不存在'];
             }
-            if (!self::canAccessOrder($orderRow)) {
-                return ['ok' => false, 'message' => '无权限访问该合同附件'];
+            if (!array_key_exists('is_deleted', (array)$orderRow)) {
+                return ['ok' => false, 'message' => '订单状态异常，无权访问该合同附件'];
+            }
+            $isRecycledOrder = ((int)$orderRow['is_deleted'] === 1);
+            if ($isRecycledOrder) {
+                // 已移入订单回收的订单附件：仅允许订单回收专用白名单账号受控访问
+                if (!OrderRecycleService::canAccessRecycleBin()) {
+                    return ['ok' => false, 'message' => '无权限访问已回收订单的合同附件'];
+                }
+            } else {
+                if (!self::canAccessOrder($orderRow)) {
+                    return ['ok' => false, 'message' => '无权限访问该合同附件'];
+                }
             }
             $list = self::parseList($orderRow['contract_attachments'] ?? null);
             foreach ($list as $item) {
@@ -1041,6 +1052,9 @@ class OrderContractAttachmentService
                     }
                     return ['ok' => true, 'message' => '', 'item' => $item, 'path' => $path];
                 }
+            }
+            if ($isRecycledOrder) {
+                return ['ok' => false, 'message' => '附件不属于该已回收订单'];
             }
             // 添加/编辑/草稿里刚上传、尚未写入订单的附件：只允许上传者本人预览。
             // 必须同时满足会话归属和本次 order_id，避免拿任意 file_id 读取他人文件。

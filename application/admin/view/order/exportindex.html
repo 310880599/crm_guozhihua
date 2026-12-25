@@ -643,6 +643,8 @@
         <div id="row-action-panel" class="row-action-panel">
             {if condition="session('aid') eq 1 OR session('gid') eq 13 OR session('gid') eq 15"}
             <button type="button" class="layui-btn layui-btn-xs" data-action="edit"><i class="layui-icon">&#xe642;</i>编辑</button>
+            {/if}
+            {if condition="!empty($canDeleteApprovedOrder)"}
             <button type="button" class="layui-btn layui-btn-danger layui-btn-xs" data-action="del"><i class="layui-icon">&#xe640;</i>删除</button>
             {/if}
         </div>
@@ -653,6 +655,8 @@
     <!-- <a class="layui-btn  layui-btn-xs" lay-event="shenhe"><i class="layui-icon">&#xe642;</i>审核通过</a> -->
     {if condition="session('aid') eq 1 OR session('gid') eq 13 OR session('gid') eq 15"}
     <a class="layui-btn  layui-btn-xs" lay-event="edit"><i class="layui-icon">&#xe642;</i>编辑</a>
+    {/if}
+    {if condition="!empty($canDeleteApprovedOrder)"}
     <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="del"><i class="layui-icon">&#xe640;</i>删除</a>
     {/if}
     <!-- {/if} -->
@@ -672,18 +676,45 @@
             const actionPanel = $('#row-action-panel');
 
             const handleDelete = function (data) {
-                layer.confirm('您确定要删除这个订单吗？', { icon: 3, title: '提示' }, (index) => {
-                    const loading = layer.load(1, { shade: [0.1, '#fff'] });
-                    $.post("{:url('del')}", { id: data.id }, (res) => {
-                        layer.close(loading);
-                        if (res.code === 0) {
-                            layer.msg(res.msg, { time: 1000, icon: 1 });
-                            tableIn.reload();
-                        } else {
-                            layer.msg('操作失败！', { time: 1000, icon: 2 });
-                        }
-                    });
-                    layer.close(index);
+                var orderNoEsc = $('<div>').text(data.order_no || ('#' + data.id)).html();
+                layer.open({
+                    type: 1,
+                    title: '移入订单回收',
+                    area: ['440px', '280px'],
+                    content: '<div style="padding:18px 20px 8px;">'
+                        + '<div style="margin-bottom:10px;color:#333;line-height:1.6;">确认将已审核订单 <b>' + orderNoEsc + '</b> 移入「订单回收」吗？<br><span style="color:#888;font-size:12px;">订单明细、附件和历史发货记录将完整保留，后续可在订单回收中恢复。</span></div>'
+                        + '<textarea id="softDeleteReasonInput" class="layui-textarea" maxlength="500" placeholder="可选：请输入删除原因（最多500字，请勿填写客户完整手机号）" style="min-height:76px;"></textarea>'
+                        + '</div>',
+                    btn: ['确认移入回收', '取消'],
+                    yes: function (idx, layero) {
+                        var reasonVal = $.trim(layero.find('#softDeleteReasonInput').val() || '');
+                        const loading = layer.load(1, { shade: [0.1, '#fff'] });
+                        $.ajax({
+                            url: "{:url('del')}",
+                            type: 'POST',
+                            dataType: 'json',
+                            data: {
+                                id: data.id,
+                                delete_reason: reasonVal,
+                                csrf_token: "{$orderRecycleCsrfToken|default=''}"
+                            },
+                            success: function (res) {
+                                layer.close(loading);
+                                if (res && res.code === 0) {
+                                    layer.close(idx);
+                                    layer.msg(res.msg || '已移入订单回收', { time: 1200, icon: 1 });
+                                    tableIn.reload();
+                                } else {
+                                    layer.msg((res && res.msg) ? res.msg : '操作失败！', { time: 2000, icon: 2 });
+                                }
+                            },
+                            error: function (xhr) {
+                                layer.close(loading);
+                                var errMsg = (xhr && xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : '操作失败或无权限！';
+                                layer.msg(errMsg, { time: 2000, icon: 2 });
+                            }
+                        });
+                    }
                 });
             };
 

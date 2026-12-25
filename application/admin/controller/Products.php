@@ -747,6 +747,7 @@ class Products extends Common
         // 先查询 crm_client_order 中 product_name 不为空的记录
         $query1 = Db::table('crm_client_order')
             ->alias('o')
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where('o.product_name', '<>', '')
             ->where('o.product_name', '<>', null);
@@ -763,6 +764,7 @@ class Products extends Common
         $query2 = Db::table('crm_client_order')
             ->alias('o')
             ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where(function($query) {
                 $query->where('o.product_name', '=', '')
@@ -936,6 +938,7 @@ class Products extends Common
             ->join('crm_products p', 'o.product_name = p.product_name', 'LEFT')
             ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
             ->where([$this->getOrgWhere($org, 'p')])
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where('o.product_name', '<>', '')
             ->where('o.product_name', '<>', null)
@@ -958,6 +961,7 @@ class Products extends Common
             ->join('crm_products p', 'oi.product_name = p.product_name', 'LEFT')
             ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
             ->where([$this->getOrgWhere($org, 'p')])
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where(function($query) {
                 $query->where('o.product_name', '=', '')
@@ -1157,6 +1161,7 @@ class Products extends Common
         // 先查询 crm_client_order 中 product_name 不为空的记录
         // 查询province、city和country字段，在PHP层面组合
         $query1 = Db::table('crm_client_order o')
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where('o.product_name', '<>', '')
             ->where('o.product_name', '<>', null)
@@ -1183,6 +1188,7 @@ class Products extends Common
         // 再查询 crm_order_item 中的记录
         $query2 = Db::table('crm_client_order o')
             ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where(function($query) {
                 $query->where('o.product_name', '=', '')
@@ -1273,6 +1279,7 @@ class Products extends Common
             ->join('crm_products p', 'o.product_name = p.product_name', 'LEFT')
             ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
             ->where([$this->getOrgWhere($org, 'p')])
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where('o.product_name', '<>', '')
             ->where('o.product_name', '<>', null)
@@ -1296,6 +1303,7 @@ class Products extends Common
             ->join('crm_products p', 'oi.product_name = p.product_name', 'LEFT')
             ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
             ->where([$this->getOrgWhere($org, 'p')])
+            ->where('o.is_deleted', 0)
             ->where($o_where)
             ->where(function($query) {
                 $query->where('o.product_name', '=', '')

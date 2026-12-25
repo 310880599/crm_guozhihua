@@ -23,6 +23,7 @@ class SuccessClientOrderService
 
         return 'COALESCE((SELECT SUM(IFNULL(o.profit, 0)) FROM crm_client_order o'
             . ' WHERE o.check_status = 2'
+            . ' AND o.is_deleted = 0'
             . ' AND o.contact IN ('
             . 'SELECT c.contact_value FROM crm_contacts c'
             . ' WHERE c.leads_id = ' . $leadAlias . '.id'
@@ -47,7 +48,7 @@ class SuccessClientOrderService
     public function buildApprovedProfitAggregateQuery()
     {
         return Db::table('crm_contacts')->alias('c')
-            ->join('crm_client_order o', 'o.contact = c.contact_value AND o.check_status = 2', 'INNER')
+            ->join('crm_client_order o', 'o.contact = c.contact_value AND o.check_status = 2 AND o.is_deleted = 0', 'INNER')
             ->where('c.is_delete', 0)
             ->where('c.contact_type', 'in', [1, 3])
             ->where('c.contact_value', '<>', '')
@@ -352,6 +353,7 @@ class SuccessClientOrderService
             $orders = Db::table('crm_client_order')->alias('o')
                 ->whereRaw('o.contact IN (' . implode(',', $placeholders) . ')', $bind)
                 ->where('o.check_status', 2)
+                ->where('o.is_deleted', 0)
                 ->whereNotNull('o.order_time')
                 ->where('o.order_time', '<>', '0000-00-00 00:00:00')
                 ->where('o.order_time', '<>', '0000-00-00')
@@ -600,6 +602,9 @@ class SuccessClientOrderService
      */
     private function applyOrderValidityScope($query): void
     {
+        if ($this->hasOrderColumn('is_deleted')) {
+            $query->where('o.is_deleted', 0);
+        }
         if ($this->hasOrderColumn('is_delete')) {
             $query->where('o.is_delete', 0);
         }

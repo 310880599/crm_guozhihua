@@ -74,6 +74,7 @@ class CheckOrderService
         $client_where = [];
 
         $where[] = ['o.check_status', '=', 2];
+        $where[] = ['o.is_deleted', '=', 0];
 
         $visibleUsers = array_values(array_unique(array_filter(array_map('trim', $visibleUsers))));
         $currentUsername = trim($currentUsername);
@@ -778,7 +779,10 @@ class CheckOrderService
                 return false;
             }
 
-            // 仅审核通过；兼容整型 2 与字符串 '2'
+            // 仅未软删除且审核通过；兼容整型 2 与字符串 '2'；缺 is_deleted 字段按 fail-closed 拒绝
+            if (!array_key_exists('is_deleted', $order) || (int)$order['is_deleted'] !== 0) {
+                return false;
+            }
             if (!in_array($order['check_status'] ?? null, [2, '2'], true)) {
                 return false;
             }
@@ -963,6 +967,7 @@ class CheckOrderService
         $order = Db::table('crm_client_order')
             ->where('id', $orderId)
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->field('id,contact,pr_user')
             ->find();
 
@@ -1035,6 +1040,7 @@ class CheckOrderService
         $order = Db::table('crm_client_order')
             ->where('id', $orderId)
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->field('id,contact,pr_user')
             ->find();
         if (empty($order)) {
@@ -1155,6 +1161,7 @@ class CheckOrderService
         $rows = Db::table('crm_client_order')
             ->where('id', 'in', $orderIds)
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->where('pr_user', 'in', $teamNames)
             ->field('id,contact,pr_user')
             ->select();

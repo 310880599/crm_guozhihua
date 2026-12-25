@@ -504,7 +504,7 @@
     <a class="layui-btn layui-btn-xs layui-btn-normal" lay-event="resubmit">
         <i class="layui-icon">&#xe669;</i> 重新提交
     </a>
-    {if condition="session('aid') eq 1 OR session('gid') eq 15"}
+    {if condition="!empty($canDeleteFailedOrder)"}
     <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="del"><i class="layui-icon">&#xe640;</i>删除</a>
     {/if}
 
@@ -589,15 +589,30 @@
                 var data = obj.data;
 
                 if (obj.event === 'del') {
-                    layer.confirm('您确定要删除这个订单吗？', function (index) {
+                    var orderNoText = escapeHtml(data.order_no || ('#' + data.id));
+                    layer.confirm('确定要彻底删除审核失败订单 <b>' + orderNoText + '</b> 吗？<br><span style="color:#FF5722;">提示：审核失败订单将物理删除，不会进入「订单回收」且不可恢复！</span>', { icon: 3, title: '彻底删除确认' }, function (index) {
                         var loading = layer.load(1, { shade: [0.1, '#fff'] });
-                        $.post("{:url('del')}", { id: data.id }, function (res) {
-                            layer.close(loading);
-                            if (res.code === 0) {
-                                layer.msg(res.msg, { time: 1000, icon: 1 });
-                                tableIn.reload();
-                            } else {
-                                layer.msg('操作失败！', { time: 1000, icon: 2 });
+                        $.ajax({
+                            url: "{:url('del')}",
+                            type: 'POST',
+                            dataType: 'json',
+                            data: {
+                                id: data.id,
+                                csrf_token: "{$orderRecycleCsrfToken|default=''}"
+                            },
+                            success: function (res) {
+                                layer.close(loading);
+                                if (res && res.code === 0) {
+                                    layer.msg(res.msg || '删除成功', { time: 1200, icon: 1 });
+                                    tableIn.reload();
+                                } else {
+                                    layer.msg((res && res.msg) ? res.msg : '操作失败！', { time: 2500, icon: 2 });
+                                }
+                            },
+                            error: function (xhr) {
+                                layer.close(loading);
+                                var errMsg = (xhr && xhr.responseJSON && xhr.responseJSON.msg) ? xhr.responseJSON.msg : '操作失败或无权限！';
+                                layer.msg(errMsg, { time: 2500, icon: 2 });
                             }
                         });
                         layer.close(index);

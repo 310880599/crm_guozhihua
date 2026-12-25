@@ -305,6 +305,21 @@
 </head>
 <body class="skin-{$Think.cookie.skin|default='0'}">
     <div class="admin-main layui-anim layui-anim-upbit">
+        {if condition="!empty($isRecycledOrder)"}
+        <div style="margin-bottom:14px;padding:12px 16px;background:#fff7e6;border:1px solid #ffd591;border-left:4px solid #fa8c16;border-radius:4px;color:#613400;line-height:1.7;">
+            <div style="font-weight:600;font-size:14px;margin-bottom:4px;">
+                <i class="layui-icon layui-icon-tips" style="color:#fa8c16;margin-right:6px;"></i>该订单已移入「订单回收」（只读查看）
+            </div>
+            <div style="font-size:13px;">
+                <span style="margin-right:18px;"><b>订单编号：</b>{$orderInfo.order_no|default=''|htmlentities}</span>
+                <span style="margin-right:18px;"><b>删除人：</b>{$recycleMeta.deleted_by_name|default='-'|htmlentities}</span>
+                <span style="margin-right:18px;"><b>删除时间：</b>{$recycleMeta.deleted_at|default='-'|htmlentities}</span>
+            </div>
+            <div style="font-size:13px;margin-top:2px;word-break:break-all;">
+                <b>删除原因：</b>{if condition="!empty($recycleMeta.delete_reason)"}{$recycleMeta.delete_reason|htmlentities}{else /}（未填写）{/if}
+            </div>
+        </div>
+        {/if}
         <form class="layui-form layui-form-pane" lay-filter="orderForm">
             <!-- 【修改】隐藏域：订单ID -->
             <input type="hidden" name="id" value="{$orderInfo.id}">

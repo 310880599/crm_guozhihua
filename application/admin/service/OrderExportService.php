@@ -591,6 +591,7 @@ class OrderExportService
 
         $existingRows = Db::table($ordersTable)
             ->whereIn('id', $cleanIds)
+            ->where('is_deleted', 0)
             ->column('id');
         $existingIds = array_values(array_unique(array_map('intval', (array)$existingRows)));
 
@@ -729,8 +730,9 @@ class OrderExportService
             $query->where('o.team_name', '=', $forcedTeamName);
         }
 
-        // 仅导出审核通过订单（与 clientSearch 一致）
-        $query->where('o.check_status', '=', 2);
+        // 仅导出审核通过且未软删除订单（与 clientSearch 一致）
+        $query->where('o.check_status', '=', 2)
+            ->where('o.is_deleted', '=', 0);
 
         if (isset($keyword['order_no'])) {
             $query->where('o.order_no', 'like', '%' . $keyword['order_no'] . '%');

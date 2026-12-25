@@ -1137,6 +1137,7 @@ class Client extends Model
                   AND c.contact_value <> \'\'
                   AND o.contact <> \'\'
                   AND o.check_status = 2
+                  AND o.is_deleted = 0
                   AND o.order_time IS NOT NULL
                   AND o.order_time <> \'0000-00-00 00:00:00\'
                   AND o.order_time <> \'0000-00-00\'
@@ -1157,6 +1158,7 @@ class Client extends Model
                       AND c.contact_value <> \'\'
                       AND o.contact <> \'\'
                       AND o.check_status = 2
+                      AND o.is_deleted = 0
                       AND o.order_time IS NOT NULL
                       AND o.order_time <> \'0000-00-00 00:00:00\'
                       AND o.order_time <> \'0000-00-00\'

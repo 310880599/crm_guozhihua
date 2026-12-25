@@ -11,6 +11,7 @@ use app\admin\service\OrderImageService;
 use app\admin\service\OrderService;
 use app\admin\service\OrderExportService;
 use app\admin\service\OrderContractAttachmentService;
+use app\admin\service\OrderRecycleService;
 use app\admin\service\ClientOrderService;
 use app\admin\service\PhonePrivacyService;
 
@@ -512,12 +513,14 @@ class Order extends Common
         }
         $currentProductNames = $productQuery->group('p.product_name')->column('p.product_name');
 
-        // 历史订单明细产品名称补集（快照，不按 org 缩小选项）
-        $historyProductNames = Db::name('crm_order_item')
-            ->whereNotNull('product_name')
-            ->where('product_name', '<>', '')
+        // 历史订单明细产品名称补集（快照，仅纳入未软删除订单）
+        $historyProductNames = Db::name('crm_order_item')->alias('oi')
+            ->join('crm_client_order o', 'o.id = oi.order_id')
+            ->where('o.is_deleted', 0)
+            ->whereNotNull('oi.product_name')
+            ->where('oi.product_name', '<>', '')
             ->distinct(true)
-            ->column('product_name');
+            ->column('oi.product_name');
 
         $productNameMap = [];
         foreach (array_merge((array)$currentProductNames, (array)$historyProductNames) as $name) {
@@ -537,12 +540,14 @@ class Order extends Common
         }
         $currentSupplierNames = $supplierQuery->column('category_name');
 
-        // 历史订单明细供应商名称补集
-        $historySupplierNames = Db::name('crm_order_item')
-            ->whereNotNull('supplier_name')
-            ->where('supplier_name', '<>', '')
+        // 历史订单明细供应商名称补集（仅纳入未软删除订单）
+        $historySupplierNames = Db::name('crm_order_item')->alias('oi')
+            ->join('crm_client_order o', 'o.id = oi.order_id')
+            ->where('o.is_deleted', 0)
+            ->whereNotNull('oi.supplier_name')
+            ->where('oi.supplier_name', '<>', '')
             ->distinct(true)
-            ->column('supplier_name');
+            ->column('oi.supplier_name');
 
         $supplierNameMap = [];
         foreach (array_merge((array)$currentSupplierNames, (array)$historySupplierNames) as $name) {
@@ -554,8 +559,20 @@ class Order extends Common
         $supplierNameList = array_keys($supplierNameMap);
         sort($supplierNameList, SORT_STRING);
         $this->assign('supplierNameList', $supplierNameList);
+        $this->assignOrderDeleteCapabilities();
 
         return $this->fetch();
+    }
+
+    /**
+     * 下发订单删除与回收操作专用权限变量及 CSRF Token（仅服务端控制显隐，后端仍独立强校验）
+     */
+    protected function assignOrderDeleteCapabilities()
+    {
+        $op = OrderRecycleService::resolveCurrentOperator();
+        $this->assign('canDeleteApprovedOrder', OrderRecycleService::canDeleteApprovedOrder($op) ? 1 : 0);
+        $this->assign('canDeleteFailedOrder', OrderRecycleService::canDeleteFailedOrder($op) ? 1 : 0);
+        $this->assign('orderRecycleCsrfToken', OrderRecycleService::ensureCsrfToken());
     }
 
     // ================= 列宽记忆：读取 =================
@@ -911,6 +928,7 @@ class Order extends Common
         $sourceList = Db::name('crm_client_status')->distinct(true)->column('status_name');
         $this->assign('sourceList', $sourceList);
         $this->assign('customer_type', self::CUSTOMER_TYPE);
+        $this->assignOrderDeleteCapabilities();
         return $this->fetch();
     }
 
@@ -939,6 +957,7 @@ class Order extends Common
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
         $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assignOrderDeleteCapabilities();
         return $this->fetch();
     }
 
@@ -969,6 +988,7 @@ class Order extends Common
             }
             $this->assign('customer_type', self::CUSTOMER_TYPE);
             $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+            $this->assignOrderDeleteCapabilities();
             return $this->fetch();
         }
 
@@ -981,6 +1001,7 @@ class Order extends Common
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
         $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assignOrderDeleteCapabilities();
         return $this->fetch('order/collabindex');
     }
 
@@ -1044,6 +1065,7 @@ class Order extends Common
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
         $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assignOrderDeleteCapabilities();
         return $this->fetch();
     }
     
@@ -1319,8 +1341,8 @@ class Order extends Common
             $contractOrderIdHint = 0;
             $draftIdForContract = (int)Request::param('draft_id', 0);
             if ($draftIdForContract > 0) {
-                $draftRowForContract = Db::name('crm_client_order')->where('id', $draftIdForContract)->find();
-                if ($draftRowForContract && (int)$draftRowForContract['check_status'] === 0) {
+                $draftRowForContract = Db::name('crm_client_order')->where('id', $draftIdForContract)->where('is_deleted', 0)->find();
+                if ($draftRowForContract && OrderRecycleService::classifyOrderForDelete($draftRowForContract) === OrderRecycleService::CLASS_TRUE_DRAFT) {
                     $uname = Session::get('username') ?? '';
                     if ($uname && ($draftRowForContract['at_user'] === $uname || $draftRowForContract['pr_user'] === $uname)) {
                         $contractExistingOrder = $draftRowForContract;
@@ -1579,31 +1601,33 @@ class Order extends Common
             Db::startTrans();
             try {
                 $orderId = null;
-                // ====== 提交保存时：草稿转正（update），不 insert ======
+                // ====== 提交保存时：草稿转正（锁内复核真正草稿且未软删，再 update） ======
                 if (!$isDraft) {
                     $draftId = (int)Request::param('draft_id', 0);
                     $draftOrder = null;
-                    // 优先A：前端传了 draft_id，校验存在/草稿态/权限
+                    // 优先A：前端传了 draft_id，在事务内加行锁校验存在/真正草稿/未软删/权限
                     if ($draftId > 0) {
-                        $draftOrder = Db::name('crm_client_order')->where('id', $draftId)->find();
-                        if ($draftOrder && (int)$draftOrder['check_status'] === 0) {
+                        $lockedDraft = Db::name('crm_client_order')
+                            ->where('id', $draftId)
+                            ->where('check_status', 0)
+                            ->where('is_deleted', 0)
+                            ->lock(true)
+                            ->find();
+                        if ($lockedDraft && OrderRecycleService::classifyOrderForDelete($lockedDraft) === OrderRecycleService::CLASS_TRUE_DRAFT) {
                             $pr_user = Session::get('username') ?? '';
-                            if ($pr_user && ($draftOrder['at_user'] === $pr_user || $draftOrder['pr_user'] === $pr_user)) {
-                                // 校验通过，使用该草稿转正
-                            } else {
-                                $draftOrder = null;
+                            if ($pr_user && ($lockedDraft['at_user'] === $pr_user || $lockedDraft['pr_user'] === $pr_user)) {
+                                $draftOrder = $lockedDraft;
                             }
-                        } else {
-                            $draftOrder = null;
                         }
                     }
-                    // 兜底B：前端没传 draft_id，按 contact 匹配当前用户最新草稿
+                    // 兜底B：前端没传 draft_id，按 contact 匹配当前用户最新草稿并在事务内加行锁复核
                     if (!$draftOrder && $draftId <= 0) {
                         $username = Session::get('username') ?? '';
                         $contactNorm = OrderService::normalizeContact(Request::param('contact', ''));
                         if ($username !== '' && $contactNorm !== '') {
                             $drafts = Db::name('crm_client_order')
                                 ->where('check_status', 0)
+                                ->where('is_deleted', 0)
                                 ->where(function ($q) use ($username) {
                                     $q->where('at_user', $username)->whereOr('pr_user', $username);
                                 })
@@ -1614,20 +1638,36 @@ class Order extends Common
                                 $dContact = trim((string)($d['contact'] ?? ''));
                                 $dNorm = OrderService::normalizeContact($dContact);
                                 if ($dNorm === $contactNorm) {
-                                    $draftOrder = $d;
-                                    $draftId = (int)$d['id'];
-                                    break;
+                                    $candidateDraftId = (int)$d['id'];
+                                    $lockedCandidate = Db::name('crm_client_order')
+                                        ->where('id', $candidateDraftId)
+                                        ->where('check_status', 0)
+                                        ->where('is_deleted', 0)
+                                        ->lock(true)
+                                        ->find();
+                                    if ($lockedCandidate && OrderRecycleService::classifyOrderForDelete($lockedCandidate) === OrderRecycleService::CLASS_TRUE_DRAFT) {
+                                        $draftOrder = $lockedCandidate;
+                                        $draftId = $candidateDraftId;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
                     if ($draftOrder && $draftId > 0) {
-                        // 草稿转正：update 主表，重建明细表
+                        // 草稿转正：条件 update 主表（check_status=0 AND is_deleted=0），再重建明细表
                         unset($data['create_time']);
                         $data['check_status'] = 1;
                         $data['status'] = '待审核';
                         $data['ut_time'] = date('Y-m-d H:i:s');
-                        Db::name('crm_client_order')->where('id', $draftId)->update($data);
+                        $draftUpdateAffected = Db::name('crm_client_order')
+                            ->where('id', $draftId)
+                            ->where('check_status', 0)
+                            ->where('is_deleted', 0)
+                            ->update($data);
+                        if ($draftUpdateAffected === false || (int)$draftUpdateAffected < 1) {
+                            throw new \Exception('草稿状态已变化或已删除，请刷新页面后重试');
+                        }
                         Db::name('crm_order_item')->where('order_id', $draftId)->delete();
                         if (!empty($itemsData)) {
                             foreach ($itemsData as &$item) {
@@ -1828,6 +1868,7 @@ class Order extends Common
             ->select();
         
         $this->assign('managerList', $managerList);
+        $this->assignOrderDeleteCapabilities();
         
 
         return $this->fetch('order/add');
@@ -2213,6 +2254,7 @@ class Order extends Common
         $hasFormalOrder = Db::name('crm_client_order')
             ->where('contact', $contact)
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->limit(1)
             ->find();
 
@@ -2329,9 +2371,9 @@ class Order extends Common
                 return json(['code' => -200, 'msg' => '缺少订单ID参数']);
             }
 
-            $existingOrderForPhone = Db::name('crm_client_order')->where('id', $id)->find();
+            $existingOrderForPhone = Db::name('crm_client_order')->where('id', $id)->where('is_deleted', 0)->find();
             if (!$existingOrderForPhone) {
-                return json(['code' => -200, 'msg' => '订单不存在或已删除']);
+                return json(['code' => -200, 'msg' => '订单不存在或已移入订单回收']);
             }
             $canEditOrderPhone = PhonePrivacyService::canEditOrderPhone($existingOrderForPhone);
 
@@ -2456,7 +2498,7 @@ class Order extends Common
             
             // 【收款账户快照模式】根据 bank_account ID 查询账户名称并更新快照字段
             // 先查出当前订单原来的快照字段做兜底；同时取出历史客户类别/公司类别供祖父条款判断
-            $originalOrder = Db::name('crm_client_order')->where('id', $id)->field('bank_account_name,customer_type_flag,customer_type')->find();
+            $originalOrder = Db::name('crm_client_order')->where('id', $id)->where('is_deleted', 0)->field('bank_account_name,customer_type_flag,customer_type')->find();
             $originalBankAccountName = $originalOrder['bank_account_name'] ?? '';
 
             // 祖父条款：仅当客户类别或公司类别被主动修改时，才按新规则校验
@@ -2556,9 +2598,10 @@ class Order extends Common
             // ====== 编辑场景：读取原订单并统一重算利润 + 凭证校验 ======
             $originalOrder = Db::name('crm_client_order')
                 ->where('id', $id)
+                ->where('is_deleted', 0)
                 ->find();
             if (!$originalOrder) {
-                $originalOrder = [];
+                return json(['code' => -200, 'msg' => '订单不存在或已移入订单回收']);
             }
 
             // P1：渠道启停用保存保护（保留原停用快照 / 拒绝主动改选其他停用渠道）
@@ -2887,8 +2930,11 @@ class Order extends Common
                 }
 
                 $lockedOrderForPhone = Db::name('crm_client_order')->where('id', $id)->lock(true)->find();
-                if (empty($lockedOrderForPhone)) {
-                    throw new \Exception('订单不存在或已删除');
+                if (empty($lockedOrderForPhone) || (int)($lockedOrderForPhone['is_deleted'] ?? 0) !== 0) {
+                    throw new \Exception('订单不存在或已移入订单回收');
+                }
+                if ($autoSubmitFromDraft && OrderRecycleService::classifyOrderForDelete($lockedOrderForPhone) !== OrderRecycleService::CLASS_TRUE_DRAFT) {
+                    throw new \Exception('提交审核失败，草稿保持原状态');
                 }
                 unset($data['pr_user_id']);
                 if (!$canEditOrderPhone
@@ -2911,8 +2957,10 @@ class Order extends Common
                     $data['cname'] = $lockedOrderCname;
                 }
 
-                // 更新订单主表数据（含 from=draft 时的 check_status 提审字段）
-                $mainUpdate = Db::name('crm_client_order')->where('id', $id);
+                // 更新订单主表数据（含 from=draft 时的 check_status 提审字段，注意普通保存允许 MySQL 返回 0 表示值未变化）
+                $mainUpdate = Db::name('crm_client_order')
+                    ->where('id', $id)
+                    ->where('is_deleted', 0);
                 if ($autoSubmitFromDraft) {
                     $mainUpdate->where('check_status', 0);
                 }
@@ -2944,22 +2992,26 @@ class Order extends Common
                 }
 
                 return json(['code' => 0, 'msg' => '编辑成功！']);
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 Db::rollback();
                 // ===== 防重复提交：BEGIN =====
                 if ($submitLockKey !== '') {
                     OrderService::releaseSubmitLock($submitLockKey);
                 }
                 // ===== 防重复提交：END =====
+                $lockInfo = OrderRecycleService::detectLockException($e);
+                if ($lockInfo['deadlock'] || $lockInfo['lock_timeout']) {
+                    return json(['code' => -200, 'msg' => '当前订单正被其他操作处理中，请稍后重试']);
+                }
                 return json(['code' => -200, 'msg' => '编辑失败！' . $e->getMessage()]);
             }
         }
 
         // ====== GET 请求：加载编辑页面 ======
         $orderId = Request::param('id/d');
-        $order = Db::name('crm_client_order')->where('id', $orderId)->find();
+        $order = Db::name('crm_client_order')->where('id', $orderId)->where('is_deleted', 0)->find();
         if (!$order) {
-            $this->error('订单不存在或已删除');
+            $this->error('该订单不存在或已移入订单回收');
         }
         // 编辑页占比回显字段兜底，确保 orderInfo 中不会丢失
         if (!array_key_exists('owner_profit_rate', $order) || $order['owner_profit_rate'] === null || $order['owner_profit_rate'] === '') {
@@ -3448,7 +3500,7 @@ class Order extends Common
     }
 
 
-    // 显示订单详情
+    // 显示订单详情（仅限未软删除订单；已移入订单回收的订单须走 Order/recycleDetails）
     public function details()
     {
         if (request()->isPost()) {
@@ -3458,12 +3510,55 @@ class Order extends Common
             ]);
         }
 
-        // ====== GET 请求：加载编辑页面 ======
+        // ====== GET 请求：加载只读详情页面 ======
         $orderId = Request::param('id/d');
-        $order = Db::name('crm_client_order')->where('id', $orderId)->find();
+        $order = Db::name('crm_client_order')
+            ->where('id', $orderId)
+            ->where('is_deleted', 0)
+            ->find();
         if (!$order) {
-            $this->error('订单不存在或已删除');
+            $this->error('该订单不存在或已移入订单回收');
         }
+
+        return $this->renderOrderReadonlyDetail($order, false, []);
+    }
+
+    /**
+     * 订单回收只读详情（仅 admin 与白名单账号可访问，且仅允许查看 is_deleted=1 订单）
+     */
+    public function recycleDetails()
+    {
+        if (request()->isPost()) {
+            return json([
+                'code' => -200,
+                'msg'  => '订单回收详情页为只读页面，不允许保存修改',
+            ], 405);
+        }
+
+        $orderId = Request::param('id/d', 0);
+        $res = OrderRecycleService::getRecycleOrderForReadonlyDetail((int)$orderId);
+        if (empty($res['ok'])) {
+            $httpStatus = (int)($res['http_status'] ?? 403);
+            if (request()->isAjax()) {
+                return json(['code' => -200, 'msg' => $res['msg']], $httpStatus);
+            }
+            $this->error($res['msg']);
+        }
+
+        return $this->renderOrderReadonlyDetail($res['order'], true, $res['meta'] ?? []);
+    }
+
+    /**
+     * 渲染只读订单详情模板（普通订单详情与订单回收只读详情共用）
+     *
+     * @param array $order
+     * @param bool $isRecycled
+     * @param array $recycleMeta
+     * @return mixed
+     */
+    protected function renderOrderReadonlyDetail(array $order, bool $isRecycled = false, array $recycleMeta = [])
+    {
+        $orderId = (int)($order['id'] ?? 0);
         // 询盘来源等字段规范化，避免前后空格导致下拉无法选中
         $order['source'] = trim((string)($order['source'] ?? ''));
         if (isset($order['source_port'])) {
@@ -3697,68 +3792,131 @@ class Order extends Common
         // 将订单主表和明细数据分配给模板
         $this->assign('orderInfo', $order);
         $this->assign('orderItems', $items);
+        $this->assign('isRecycledOrder', $isRecycled ? 1 : 0);
+        $this->assign('recycleMeta', [
+            'deleted_by_name' => (string)($recycleMeta['deleted_by_name'] ?? ''),
+            'deleted_at'      => (string)($recycleMeta['deleted_at'] ?? ''),
+            'delete_reason'   => (string)($recycleMeta['delete_reason'] ?? ''),
+        ]);
         return $this->fetch('order/details');
     }
 
 
     /**
-     * 删除订单：删除指定ID的订单，并级联删除相关子项
+     * 删除订单（仅 POST + CSRF + 服务端白名单与状态从严分流）：
+     * - 审核通过 → 软删除进入订单回收
+     * - 真正审核失败 → 关联阻断检查通过后物理删除
+     * - 待审核 / 草稿 / 未知冲突状态 → 拒绝
      */
     public function del()
     {
-        $id = (int)Request::param('id');
-        if ($id <= 0) {
-            return json(['code' => -200, 'msg' => '参数错误']);
-        }
-        $adminInfo = \app\admin\model\Admin::getMyInfo();
-        $canManageAllOrders = OrderService::canManageAllOrders($adminInfo);
-        $order = Db::table('crm_client_order')
-            ->where('id', $id)
-            ->field('id,pr_user,at_user')
-            ->find();
-        if (empty($order)) {
-            return json(['code' => -200, 'msg' => '订单不存在']);
-        }
-        if (!$canManageAllOrders) {
-            $currentUsername = (string)Session::get('username');
-            $canDeleteCurrent = $currentUsername !== ''
-                && (
-                    ($order['pr_user'] ?? '') === $currentUsername
-                    || ($order['at_user'] ?? '') === $currentUsername
-                );
-            if (!$canDeleteCurrent) {
-                return json(['code' => -200, 'msg' => '无权限删除该订单']);
-            }
+        if (!request()->isPost()) {
+            return json(['code' => -200, 'msg' => '非法请求，仅支持 POST 提交'], 405);
         }
 
-        // 开启事务
-        Db::startTrans();
-        try {
-            // 查询订单信息，获取客户手机号
-            // $order = Db::table('crm_client_order')->where('id', $id)->find();
-            // if (!$order) {
-            //     // 未找到订单记录，抛出异常以回滚事务
-            //     throw new \Exception('订单不存在');
-            // }
-            // $custPhone = $order['cphone'];
-            // 将对应线索表 (crm_leads) 中该客户的状态更新为 -1（未成交）
-            //Db::table('crm_leads')->where('phone', $custPhone)->update(['issuccess' => -1]);
-            // 删除订单关联的所有明细记录 (crm_order_item 表)
-            Db::table('crm_order_item')->where('order_id', $id)->delete();
-            // 删除订单主表记录 (crm_client_order 表)
-            $result = Db::table('crm_client_order')->where('id', $id)->delete();
-            if (!$result) {
-                // 如果删除失败，抛出异常回滚事务
-                throw new \Exception('删除订单失败');
-            }
-            // 提交事务
-            Db::commit();
-            return json(['code' => 0, 'msg' => '删除成功！']);
-        } catch (\Exception $e) {
-            // 捕获异常，回滚事务
-            Db::rollback();
-            return json(['code' => -200, 'msg' => '删除失败！']);
+        $csrfCheck = OrderRecycleService::validateCsrfToken(Request::post('csrf_token'));
+        if (empty($csrfCheck['ok'])) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg']]);
         }
+
+        $id = (int)Request::post('id', 0);
+        $reason = (string)Request::post('delete_reason', Request::post('reason', ''));
+
+        $res = OrderRecycleService::deleteOrder($id, $reason);
+        $httpStatus = (int)($res['http_status'] ?? 200);
+        unset($res['http_status']);
+        if ($httpStatus === 401 || $httpStatus === 403) {
+            return json($res, $httpStatus);
+        }
+        return json($res);
+    }
+
+    /**
+     * 业绩订单 → 订单回收页面与分页检索接口（仅 admin 与白名单账号可访问）
+     */
+    public function recycleindex()
+    {
+        $op = OrderRecycleService::resolveCurrentOperator();
+        if (empty($op['valid']) || !OrderRecycleService::canAccessRecycleBin($op)) {
+            if (request()->isPost() || request()->isAjax()) {
+                return json(['code' => 403, 'msg' => '您无权访问订单回收', 'count' => 0, 'data' => []], 403);
+            }
+            $this->error('您无权访问订单回收');
+        }
+
+        if (request()->isPost() || request()->isAjax()) {
+            $res = OrderRecycleService::searchRecycleList(Request::param());
+            $httpStatus = (int)($res['http_status'] ?? 200);
+            unset($res['http_status']);
+            if ($httpStatus === 401 || $httpStatus === 403) {
+                return json($res, $httpStatus);
+            }
+            return json($res);
+        }
+
+        $teamList = $this->getTeamList();
+        $this->assign('teamList', $teamList);
+        $this->assign('canForceDeleteRecycle', OrderRecycleService::canForceDeleteOrder($op) ? 1 : 0);
+        $this->assign('canSearchRecyclePhone', PhonePrivacyService::hasFullPhonePrivilege() ? 1 : 0);
+        $this->assign('orderRecycleCsrfToken', OrderRecycleService::ensureCsrfToken());
+        return $this->fetch('order/recycleindex');
+    }
+
+    /**
+     * 订单回收 → 恢复已软删除订单（仅 POST + CSRF + 白名单）
+     */
+    public function restore()
+    {
+        if (!request()->isPost()) {
+            return json(['code' => -200, 'msg' => '非法请求，仅支持 POST 提交'], 405);
+        }
+
+        $csrfCheck = OrderRecycleService::validateCsrfToken(Request::post('csrf_token'));
+        if (empty($csrfCheck['ok'])) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg']]);
+        }
+
+        $id = (int)Request::post('id', 0);
+        $note = (string)Request::post('restore_note', Request::post('note', ''));
+
+        $res = OrderRecycleService::restoreOrder($id, $note);
+        $httpStatus = (int)($res['http_status'] ?? 200);
+        unset($res['http_status']);
+        if ($httpStatus === 401 || $httpStatus === 403) {
+            return json($res, $httpStatus);
+        }
+        return json($res);
+    }
+
+    /**
+     * 订单回收 → 永久删除（仅 POST + CSRF + 超级管理员 admin(1) + 完整订单号二次确认 + 关联硬阻断）
+     */
+    public function forceDelete()
+    {
+        if (!request()->isPost()) {
+            return json(['code' => -200, 'msg' => '非法请求，仅支持 POST 提交'], 405);
+        }
+
+        if (!OrderRecycleService::canForceDeleteOrder()) {
+            return json(['code' => -200, 'msg' => '仅超级管理员可执行永久删除操作'], 403);
+        }
+
+        $csrfCheck = OrderRecycleService::validateCsrfToken(Request::post('csrf_token'));
+        if (empty($csrfCheck['ok'])) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg']]);
+        }
+
+        $id = (int)Request::post('id', 0);
+        $confirmOrderNo = (string)Request::post('confirm_order_no', '');
+        $note = (string)Request::post('note', '');
+
+        $res = OrderRecycleService::forceDeleteOrder($id, $confirmOrderNo, $note);
+        $httpStatus = (int)($res['http_status'] ?? 200);
+        unset($res['http_status']);
+        if ($httpStatus === 401 || $httpStatus === 403) {
+            return json($res, $httpStatus);
+        }
+        return json($res);
     }
 
 
@@ -3858,9 +4016,9 @@ class Order extends Common
             return ['success' => false, 'msg' => '参数错误', 'data' => []];
         }
 
-        $orderinfo = Db::table('crm_client_order')->where('id', $orderId)->find();
+        $orderinfo = Db::table('crm_client_order')->where('id', $orderId)->where('is_deleted', 0)->find();
         if (!$orderinfo) {
-            return ['success' => false, 'msg' => '订单不存在', 'data' => []];
+            return ['success' => false, 'msg' => '订单不存在或已移入订单回收', 'data' => []];
         }
 
         // 权限校验：与 pendingClientSearch 可见规则保持一致
@@ -3903,10 +4061,11 @@ class Order extends Common
 
         Db::startTrans();
         try {
-            // 防并发：带上 check_status=1，避免重复审核
+            // 防并发：带上 check_status=1 且 is_deleted=0，避免重复审核或审核已删除订单
             $result = Db::table('crm_client_order')
                 ->where('id', $orderId)
                 ->where('check_status', 1)
+                ->where('is_deleted', 0)
                 ->update([
                     'check_status'  => 2,
                     'audit_user_id' => $auditUserId,
@@ -4054,11 +4213,12 @@ class Order extends Common
         $adminId = (int)session('aid');
         $currentUsername = (string)Session::get('username');  // 当前登录用户名，用于对比 pr_user/at_user
 
-        // 【修改】B. 查询订单时补充 pr_user 和 at_user 字段
-        // 先确认这条订单确实是"审核失败"状态，并获取 pr_user 和 at_user
+        // 【修改】B. 查询订单时补充 pr_user、at_user、is_deleted 字段
+        // 先确认这条订单确实是未软删的"审核失败"状态，并获取 pr_user 和 at_user
         $order = Db::name('crm_client_order')
             ->where('id', $id)
-            ->field('id,check_status,pr_user,at_user,create_time,first_create_time')
+            ->where('is_deleted', 0)
+            ->field('id,check_status,is_deleted,pr_user,at_user,create_time,first_create_time')
             ->find();
 
         if (!$order) {
@@ -4131,22 +4291,41 @@ class Order extends Common
         }
         // 如果 first_create_time 不为空，则不修改它（只更新 create_time）
 
-        // 使用数据库事务包裹更新操作
+        // 使用数据库事务 + 行锁包裹更新操作，与审核失败物理删除严格串行化
         Db::startTrans();
         try {
+            $lockedOrder = Db::name('crm_client_order')
+                ->where('id', $id)
+                ->lock(true)
+                ->find();
+            if (empty($lockedOrder) || (int)($lockedOrder['is_deleted'] ?? 0) !== 0) {
+                Db::rollback();
+                return json(['code' => 0, 'msg' => '订单不存在或已删除']);
+            }
+            if ((int)($lockedOrder['check_status'] ?? -1) !== 3) {
+                Db::rollback();
+                return json(['code' => 0, 'msg' => '订单状态已变化，无法重新提交']);
+            }
+
             $res = Db::name('crm_client_order')
                 ->where('id', $id)
+                ->where('check_status', 3)
+                ->where('is_deleted', 0)
                 ->update($updateData);
 
-            if ($res !== false) {
+            if ($res !== false && (int)$res === 1) {
                 Db::commit();
                 return json(['code' => 1, 'msg' => '重新提交成功，该订单已回到待审核列表']);
             } else {
                 Db::rollback();
-                return json(['code' => 0, 'msg' => '重新提交失败，请重试']);
+                return json(['code' => 0, 'msg' => '订单状态已变化，重新提交未生效']);
             }
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             Db::rollback();
+            $lockInfo = OrderRecycleService::detectLockException($e);
+            if ($lockInfo['deadlock'] || $lockInfo['lock_timeout']) {
+                return json(['code' => 0, 'msg' => '当前订单正被其他操作处理中，请稍后重试']);
+            }
             return json(['code' => 0, 'msg' => '重新提交失败：' . $e->getMessage()]);
         }
     }
@@ -4172,6 +4351,7 @@ class Order extends Common
             ->leftJoin('admin a', 'a.admin_id = o.audit_user_id')
             ->field('o.id,o.check_status,o.pr_user,o.at_user,o.audit_remark,o.audit_time,a.username as audit_user_name')
             ->where('o.id', $id)
+            ->where('o.is_deleted', 0)
             ->find();
 
         if (!$info) {
@@ -4216,9 +4396,12 @@ class Order extends Common
 
     public function shenhe()
     {
-        $id = Request::param('id');
+        $id = (int)Request::param('id');
 
-        $orderinfo = Db::table('crm_client_order')->where('id', $id)->find();
+        $orderinfo = Db::table('crm_client_order')->where('id', $id)->where('is_deleted', 0)->find();
+        if (empty($orderinfo)) {
+            return json(['code' => -200, 'msg' => '订单不存在或已移入订单回收', 'data' => []]);
+        }
         $custphone = OrderService::normalizeContact($orderinfo['cphone'] ?? '');
         $coninfo = Db::name('crm_contacts')->where('is_delete', 0)->where('contact_value', $custphone)->find();
         if (!$coninfo) {
@@ -4235,8 +4418,25 @@ class Order extends Common
         $updatearr = [];
         $updatearr['issuccess'] = 1;
 
-        Db::table('crm_leads')->where('id', $custinfo['id'])->update($updatearr);
-        $result = Db::table('crm_client_order')->where('id', $id)->update(['status' => '审核通过']);
+        Db::startTrans();
+        try {
+            $lockedOrder = Db::table('crm_client_order')->where('id', $id)->lock(true)->find();
+            if (empty($lockedOrder) || (int)($lockedOrder['is_deleted'] ?? 1) !== 0) {
+                Db::rollback();
+                return json(['code' => -200, 'msg' => '订单不存在或已移入订单回收', 'data' => []]);
+            }
+
+            $result = Db::table('crm_client_order')->where('id', $id)->where('is_deleted', 0)->update(['status' => '审核通过']);
+            Db::table('crm_leads')->where('id', $custinfo['id'])->update($updatearr);
+            Db::commit();
+        } catch (\Throwable $e) {
+            Db::rollback();
+            $lockInfo = OrderRecycleService::detectLockException($e);
+            if (!empty($lockInfo['deadlock']) || !empty($lockInfo['lock_timeout'])) {
+                return json(['code' => -200, 'msg' => '当前订单正被其他操作处理中，请稍后重试', 'data' => []]);
+            }
+            return json(['code' => -200, 'msg' => '审核失败，请稍后重试', 'data' => []]);
+        }
 
         if ($result) {
             $msg = ['code' => 0, 'msg' => '审核成功', 'data' => []];
@@ -4364,6 +4564,7 @@ class Order extends Common
             $where[] = ['pr_user', '=', $keyword['pr_user']];
             $client_where[] = ['pr_user', '=', $keyword['pr_user']];
         }
+        $where[] = ['is_deleted', '=', 0];
 
         $listQuery = Db::table('crm_client_order')->where($where);
         $this->applyOrderItemSnapshotSearch($listQuery, $productName, $supplierName);
@@ -4486,7 +4687,7 @@ class Order extends Common
      */
     private function getSum($where, $field, $productName = '', $supplierName = '')
     {
-        $query = Db::table('crm_client_order')->where($where);
+        $query = Db::table('crm_client_order')->where('is_deleted', 0)->where($where);
         $this->applyOrderItemSnapshotSearch($query, $productName, $supplierName);
         return $query->sum($field);
     }
@@ -4624,6 +4825,7 @@ class Order extends Common
         // }
         $mapPrUser['pr_user'] =  Session::get('username');
         $list  = Db::table('crm_client_order')
+            ->where('is_deleted', 0)
             ->where($mapKhName)
             ->where($mapXsSource)
             ->where($mapPrUser)
@@ -4669,6 +4871,7 @@ class Order extends Common
         if ($keyword) $keyword = array_filter($keyword);
 
         $where[] = ['check_status', '=', 2];
+        $where[] = ['is_deleted', '=', 0];
         if (isset($keyword['order_no'])) $where[] = ['order_no', 'like', "%{$keyword['order_no']}%"];
         // 时间筛选优先级：非空 timebucket > 非空 at_time（自定义日期范围）
         $timeCondition = null;
@@ -4939,6 +5142,7 @@ class Order extends Common
             $kh_source = strtolower($keyword['source']);
             $client_where[] = ['kh_status', 'like', "%$kh_source%"];
         }
+        $where[] = ['is_deleted', '=', 0];
         $list = Db::table('crm_client_order')
             ->where($where)
             ->order('create_time desc,id desc')
@@ -5064,11 +5268,11 @@ class Order extends Common
             return json(['code' => 2, 'msg' => '参数错误']);
         }
         $pr_user = Session::get('username') ?? '';
-        $order = Db::table('crm_client_order')->where('id', $id)->find();
+        $order = Db::table('crm_client_order')->where('id', $id)->where('is_deleted', 0)->find();
         if (!$order) {
             return json(['code' => 2, 'msg' => '订单不存在']);
         }
-        if ((int)$order['check_status'] !== 0) {
+        if (OrderRecycleService::classifyOrderForDelete($order) !== OrderRecycleService::CLASS_TRUE_DRAFT) {
             return json(['code' => 2, 'msg' => '仅草稿可提交审核']);
         }
         if ($pr_user && $order['at_user'] !== $pr_user && $order['pr_user'] !== $pr_user) {
@@ -5106,8 +5310,13 @@ class Order extends Common
 
         Db::startTrans();
         try {
-            $fresh = Db::table('crm_client_order')->where('id', $id)->where('check_status', 0)->lock(true)->find();
-            if (!$fresh) {
+            $fresh = Db::table('crm_client_order')
+                ->where('id', $id)
+                ->where('check_status', 0)
+                ->where('is_deleted', 0)
+                ->lock(true)
+                ->find();
+            if (!$fresh || OrderRecycleService::classifyOrderForDelete($fresh) !== OrderRecycleService::CLASS_TRUE_DRAFT) {
                 throw new \Exception('提交审核失败，草稿保持原状态');
             }
             $freshEncoded = OrderContractAttachmentService::encodeList(
@@ -5127,6 +5336,7 @@ class Order extends Common
             $affected = Db::table('crm_client_order')
                 ->where('id', $id)
                 ->where('check_status', 0)
+                ->where('is_deleted', 0)
                 ->update($update);
             if ($affected === false || (int)$affected < 1) {
                 throw new \Exception('提交审核失败，草稿保持原状态');
@@ -5324,6 +5534,7 @@ class Order extends Common
         }
         $row = Db::name('crm_client_order')
             ->where('check_status', 0)
+            ->where('is_deleted', 0)
             ->where('pr_user_id', $aid)
             ->orderRaw('COALESCE(ut_time, create_time) DESC, id DESC')
             ->find();
@@ -5344,7 +5555,7 @@ class Order extends Common
         if ($draftId <= 0) {
             return json(['code' => 0, 'msg' => 'ok', 'data' => null]);
         }
-        $order = Db::table('crm_client_order')->where('id', $draftId)->find();
+        $order = Db::table('crm_client_order')->where('id', $draftId)->where('is_deleted', 0)->find();
         if (!$order) {
             return json(['code' => 0, 'msg' => 'ok', 'data' => null]);
         }
@@ -5536,8 +5747,8 @@ class Order extends Common
                 }
             }
         }
-        $order = Db::table('crm_client_order')->where('id', $draftId)->find();
-        if (!$order || (int)$order['check_status'] !== 0 || (int)($order['pr_user_id'] ?? 0) !== $aid) {
+        $order = Db::table('crm_client_order')->where('id', $draftId)->where('is_deleted', 0)->find();
+        if (!$order || OrderRecycleService::classifyOrderForDelete($order) !== OrderRecycleService::CLASS_TRUE_DRAFT || (int)($order['pr_user_id'] ?? 0) !== $aid) {
             $draftId = $this->findUserDraftId($aid);
             if ($draftId <= 0) {
                 Db::startTrans();
@@ -5577,7 +5788,7 @@ class Order extends Common
         $now = date('Y-m-d H:i:s');
         $data = [];
         $submittedContact = OrderService::normalizeContact(Request::param('contact', ''));
-        $draftOrderForPhone = Db::table('crm_client_order')->where('id', $draftId)->find();
+        $draftOrderForPhone = Db::table('crm_client_order')->where('id', $draftId)->where('is_deleted', 0)->find();
         $originalDraftContact = (string)(($draftOrderForPhone['contact'] ?? ''));
         $canEditDraftPhone = $draftOrderForPhone ? PhonePrivacyService::canEditOrderPhone($draftOrderForPhone) : true;
         if (!$canEditDraftPhone || PhonePrivacyService::containsMaskedPhone($submittedContact) || PhonePrivacyService::containsMaskedPhone(Request::param('contact', ''))) {
@@ -5686,8 +5897,8 @@ class Order extends Common
             'debugging_cost' => $data['debugging_cost'] ?? 0,
             'sales_commission' => $data['sales_commission'] ?? 0,
         ];
-        $draftOrderForContract = Db::table('crm_client_order')->where('id', $draftId)->find();
-        if (!$draftOrderForContract || (int)$draftOrderForContract['check_status'] !== 0) {
+        $draftOrderForContract = Db::table('crm_client_order')->where('id', $draftId)->where('is_deleted', 0)->find();
+        if (!$draftOrderForContract || OrderRecycleService::classifyOrderForDelete($draftOrderForContract) !== OrderRecycleService::CLASS_TRUE_DRAFT) {
             return json(['code' => 1, 'msg' => '草稿不存在']);
         }
         $contractResolve = $this->resolveContractAttachmentsForSave(
@@ -5798,9 +6009,13 @@ class Order extends Common
             $lockedDraft = Db::name('crm_client_order')
                 ->where('id', $draftId)
                 ->where('check_status', 0)
+                ->where('is_deleted', 0)
                 ->lock(true)
                 ->find();
-            if (empty($lockedDraft) || (int)($lockedDraft['pr_user_id'] ?? 0) !== (int)$aid) {
+            if (empty($lockedDraft)
+                || OrderRecycleService::classifyOrderForDelete($lockedDraft) !== OrderRecycleService::CLASS_TRUE_DRAFT
+                || (int)($lockedDraft['pr_user_id'] ?? 0) !== (int)$aid
+            ) {
                 throw new \Exception('draft_already_submitted');
             }
             if (!PhonePrivacyService::canEditOrderPhone($lockedDraft)
@@ -5819,11 +6034,16 @@ class Order extends Common
             $affected = Db::name('crm_client_order')
                 ->where('id', $draftId)
                 ->where('check_status', 0)
+                ->where('is_deleted', 0)
                 ->update($data);
             if ($affected === false) {
                 throw new \Exception('autosave_failed');
             }
-            $stillDraft = (int)Db::name('crm_client_order')->where('id', $draftId)->where('check_status', 0)->value('id');
+            $stillDraft = (int)Db::name('crm_client_order')
+                ->where('id', $draftId)
+                ->where('check_status', 0)
+                ->where('is_deleted', 0)
+                ->value('id');
             if ($stillDraft !== (int)$draftId) {
                 throw new \Exception('draft_already_submitted');
             }
@@ -5833,24 +6053,34 @@ class Order extends Common
             }
             Db::commit();
             return json(['code' => 0, 'msg' => 'ok', 'draft_id' => $draftId]);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             Db::rollback();
             return json(['code' => 1, 'msg' => 'autosave_failed']);
         }
     }
 
     /**
-     * 删除草稿：传 id 时校验 owner=aid 且 check_status=0；未传 id 则删 findUserDraftId 唯一草稿
+     * 删除草稿（仅 POST + CSRF + 事务锁内二次确认本人、真正草稿、未软删、无异常关联）：
+     * 传 id / draft_id 时校验 owner=aid 且 CLASS_TRUE_DRAFT；未传 id 则兼容回退 findUserDraftId 唯一草稿
      */
     public function deleteDraft()
     {
+        if (!request()->isPost()) {
+            return json(['code' => 1, 'msg' => '非法请求，仅支持 POST 提交'], 405);
+        }
+
+        $csrfCheck = OrderRecycleService::validateCsrfToken(Request::post('csrf_token'));
+        if (empty($csrfCheck['ok'])) {
+            return json(['code' => 1, 'msg' => $csrfCheck['msg']]);
+        }
+
         $aid = $this->getDraftOwnerId();
         if ($aid <= 0) {
-            return json(['code' => 1, 'msg' => '未登录']);
+            return json(['code' => 1, 'msg' => '未登录'], 401);
         }
-        $id = (int)Request::param('id', 0);
+        $id = (int)Request::post('id', Request::param('id', 0));
         if ($id <= 0) {
-            $id = (int)Request::param('draft_id', 0);
+            $id = (int)Request::post('draft_id', Request::param('draft_id', 0));
         }
         if ($id <= 0) {
             $id = $this->findUserDraftId($aid);
@@ -5858,20 +6088,14 @@ class Order extends Common
         if ($id <= 0) {
             return json(['code' => 0, 'msg' => '已删除']);
         }
-        $order = Db::table('crm_client_order')->where('id', $id)->find();
-        if (!$order || (int)$order['check_status'] !== 0 || (int)($order['pr_user_id'] ?? 0) !== $aid) {
-            return json(['code' => 1, 'msg' => '无权限操作该草稿']);
+
+        $res = OrderRecycleService::deleteDraft($id);
+        $httpStatus = (int)($res['http_status'] ?? 200);
+        unset($res['http_status']);
+        if ($httpStatus === 401 || $httpStatus === 403) {
+            return json($res, $httpStatus);
         }
-        Db::startTrans();
-        try {
-            Db::table('crm_order_item')->where('order_id', $id)->delete();
-            Db::table('crm_client_order')->where('id', $id)->delete();
-            Db::commit();
-            return json(['code' => 0, 'msg' => '已删除']);
-        } catch (\Exception $e) {
-            Db::rollback();
-            return json(['code' => 1, 'msg' => '删除失败']);
-        }
+        return json($res);
     }
 
     // 协同人订单搜索接口（已改造为只展示协同人订单）
@@ -5921,7 +6145,8 @@ class Order extends Common
             $where[] = ['source', '=', $keyword['source']];
         }
         
-        // 列表查询保持不变（crm_client_order）
+        // 列表查询保持不变（crm_client_order，排除已软删除订单）
+        $where[] = ['is_deleted', '=', 0];
         $list = Db::table('crm_client_order')
             ->where($where)
             ->order('create_time desc,id desc')
@@ -6100,7 +6325,8 @@ class Order extends Common
             $kh_source = strtolower($keyword['source']);
             $client_where[] = ['kh_status', 'like', "%$kh_source%"];
         }
-        // 构造基础查询
+        // 构造基础查询（防御性排除已软删除订单）
+        $where[] = ['is_deleted', '=', 0];
         $query = Db::table('crm_client_order')->where($where);
 
         // 应用排序：数值字段使用 CAST + orderRaw，普通字段使用链式 order
@@ -6323,6 +6549,7 @@ class Order extends Common
             $kh_source = strtolower($keyword['source']);
             $client_where[] = ['kh_status', 'like', "%$kh_source%"];
         }
+        $where[] = ['is_deleted', '=', 0];
         $metaRows = Db::table('crm_client_order')
             ->where($where)
             ->field('id,audit_time,audit_remark')
@@ -6349,7 +6576,7 @@ class Order extends Common
         }
         $fullMap = [];
         if ($orderedIds) {
-            $fullRows = Db::table('crm_client_order')->whereIn('id', $orderedIds)->select();
+            $fullRows = Db::table('crm_client_order')->where('is_deleted', 0)->whereIn('id', $orderedIds)->select();
             if ($fullRows instanceof \think\Collection) {
                 $fullRows = $fullRows->toArray();
             }
@@ -6979,9 +7206,9 @@ class Order extends Common
         }
         $orderId = (int)Request::param('order_id', 0);
         if ($orderId > 0) {
-            $order = Db::name('crm_client_order')->where('id', $orderId)->find();
+            $order = Db::name('crm_client_order')->where('id', $orderId)->where('is_deleted', 0)->find();
             if (!$order) {
-                return json(['code' => 0, 'msg' => '订单不存在']);
+                return json(['code' => 0, 'msg' => '订单不存在或已移入订单回收']);
             }
             // 上传需编辑权限；同团队只读可预览但不可上传
             if (!OrderContractAttachmentService::canEditOrder($order)) {

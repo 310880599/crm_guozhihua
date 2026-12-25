@@ -1538,7 +1538,10 @@
                         // 第三个按钮：删除草稿
                         btn3: function (idx, layero) {
                             // 用后端兜底：优先传 id；即使不传，后端也能删“最新草稿”
-                            $.post("{:url('Order/deleteDraft')}", { id: id }, function (delRes) {
+                            $.post("{:url('Order/deleteDraft')}", {
+                                id: id,
+                                csrf_token: "{$orderRecycleCsrfToken|default=''}"
+                            }, function (delRes) {
                                 if (delRes && delRes.code === 0) {
                                     layer.msg('已删除草稿', { time: 800 });
                                     window.__draftId = null;

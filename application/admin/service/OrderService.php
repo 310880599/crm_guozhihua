@@ -368,6 +368,7 @@ class OrderService
         $order = Db::table('crm_client_order')
             ->where('id', $orderId)
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->where(function ($query) use ($username) {
                 $query->where('at_user', '=', $username)
                     ->whereOr('pr_user', '=', $username);
@@ -454,7 +455,8 @@ class OrderService
 
         $query = Db::table('crm_client_order')
             ->where('id', $orderId)
-            ->where('check_status', 1);
+            ->where('check_status', 1)
+            ->where('is_deleted', 0);
 
         if (!$canManageAll) {
             $query->where(function ($q) use ($username) {
@@ -706,6 +708,7 @@ class OrderService
 
         $query = Db::name('crm_client_order')
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->where(function ($q) use ($phones, $normalizedSql) {
                 $q->whereIn('contact', $phones);
                 if (!empty($normalizedSql) && $normalizedSql !== "''") {
@@ -2058,7 +2061,7 @@ class OrderService
         }
 
         try {
-            $order = Db::name('crm_client_order')->where('id', $orderId)->find();
+            $order = Db::name('crm_client_order')->where('id', $orderId)->where('is_deleted', 0)->find();
         } catch (\Throwable $e) {
             self::logOrderReject('查询待拒绝订单失败：' . $e->getMessage());
             return ['success' => false, 'msg' => '审核拒绝失败，请稍后重试'];
@@ -2076,6 +2079,7 @@ class OrderService
             $affected = Db::name('crm_client_order')
                 ->where('id', $orderId)
                 ->where('check_status', 1)
+                ->where('is_deleted', 0)
                 ->update([
                     'check_status'  => 3,
                     'audit_remark'  => $reason,
@@ -2212,6 +2216,7 @@ LIMIT 10";
 
         $rows = Db::name('crm_client_order')
             ->where('check_status', 3)
+            ->where('is_deleted', 0)
             ->where(function ($query) use ($username) {
                 $query->where('pr_user', '=', $username)
                     ->whereOr('at_user', '=', $username);

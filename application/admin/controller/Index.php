@@ -3,6 +3,7 @@
 namespace app\admin\controller;
 
 use app\admin\model\Admin;
+use app\admin\service\OrderRecycleService;
 use app\admin\service\OrderService;
 use app\admin\service\PhonePrivacyService;
 use think\Db;
@@ -27,24 +28,37 @@ class Index extends Common
         //}
 
         $authRule = db('auth_rule')->where('menustatus=1')->order('sort')->select();
+        $canAccessOrderRecycle = OrderRecycleService::canAccessRecycleBin();
 
         //声明数组
         $menus = array();
         foreach ($authRule as $key => $val) {
+            $rawHref = ltrim(strtolower(trim((string)($val['href'] ?? ''))), '/');
+            $authRule[$key]['_raw_href'] = $rawHref;
             $authRule[$key]['href'] = url($val['href']);
             if ($val['pid'] == 0) {
+                $topItem = $val;
+                $topItem['href'] = $authRule[$key]['href'];
                 if (session('aid') != 1) {
                     if (in_array($val['id'], $this->adminRules)) {
-                        $menus[] = $val;
+                        $menus[] = $topItem;
                     }
                 } else {
-                    $menus[] = $val;
+                    $menus[] = $topItem;
                 }
             }
         }
         foreach ($menus as $k => $v) {
             foreach ($authRule as $kk => $vv) {
                 if ($v['id'] == $vv['pid']) {
+                    $childRawHref = (string)($vv['_raw_href'] ?? '');
+                    unset($vv['_raw_href']);
+                    if ($childRawHref === 'order/recycleindex') {
+                        if ($canAccessOrderRecycle) {
+                            $menus[$k]['children'][] = $vv;
+                        }
+                        continue;
+                    }
                     if (session('aid') != 1) {
                         if (in_array($vv['id'], $this->adminRules)) {
                             $menus[$k]['children'][] = $vv;
@@ -88,7 +102,7 @@ class Index extends Common
         $start_time = date('Y-m-01', $time);
         $user_info = Admin::getMyInfo();
         $where = [['pr_user' ,'=', Session::get('username')],['at_time','between',[$start_time.' 00:00:00',$end_time.' 23:59:59']]];
-        $whereOrder = [['create_time','between',[$start_time.' 00:00:00',$end_time.' 23:59:59']]];
+        $whereOrder = [['create_time','between',[$start_time.' 00:00:00',$end_time.' 23:59:59']], ['is_deleted', '=', 0]];
         $whereAdmin =[['group_id', 'in',[$this->ywzgid,$this->ywgid]],['org','=',$user_info['org']]];
 
 
@@ -138,6 +152,7 @@ class Index extends Common
             $wheretoday = [];
             $wheretoday['pr_user'] = $value['username'];
             $wheretoday['status'] = '审核通过';
+            $wheretoday['is_deleted'] = 0;
             $money_month = Db::name('crm_client_order')
                 ->where($wheretoday)
                 ->whereTime('create_time', 'month')
@@ -174,6 +189,7 @@ class Index extends Common
             $wheretoday = [];
             $wheretoday['pr_user'] = $username;
             $wheretoday['status'] = '审核通过';
+            $wheretoday['is_deleted'] = 0;
 
             $money_month = Db::name('crm_client_order')
                 ->where($wheretoday)

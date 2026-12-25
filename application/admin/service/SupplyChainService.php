@@ -466,7 +466,8 @@ class SupplyChainService
         $query = Db::table('crm_order_item')->alias('oi')
             ->join('crm_client_order o', 'oi.order_id = o.id', 'INNER');
 
-        $query->where('o.check_status', '=', 2);
+        $query->where('o.check_status', '=', 2)
+            ->where('o.is_deleted', '=', 0);
         $this->applyTimeFilter(
             $query,
             (string)($params['timebucket'] ?? ''),
@@ -701,7 +702,8 @@ class SupplyChainService
         $query = Db::table('crm_order_item')->alias('oi')
             ->join('crm_client_order o', 'oi.order_id = o.id', 'INNER');
 
-        $query->where('o.check_status', '=', 2);
+        $query->where('o.check_status', '=', 2)
+            ->where('o.is_deleted', '=', 0);
         $this->applyTimeFilter(
             $query,
             (string)($params['timebucket'] ?? ''),

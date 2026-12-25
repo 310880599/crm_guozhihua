@@ -51,6 +51,7 @@ class Common extends Controller
                 && !$this->shouldBypassFirstTimeoutChildAuth()
                 && !$this->shouldBypassOperatorExportChildAuth()
                 && !$this->shouldBypassOrderExportChildAuth()
+                && !$this->shouldBypassOrderRecycleAuth()
             ) {
                 $this->HrefId = db('auth_rule')->where('href', MODULE_NAME . '/' . ACTION_NAME)->value('id');
                 //当前管理员权限
@@ -204,6 +205,39 @@ class Common extends Controller
         }
 
         return \app\admin\service\OrderExportService::hasExportMenuPermission((int)session('aid'));
+    }
+
+    /**
+     * 「业绩订单 → 订单回收」及配套子接口权限对齐：
+     * 仅 OrderRecycleService::canAccessRecycleBin()（admin 与指定白名单账号）允许放行节点检查；
+     * forceDelete 仍由 Order::forceDelete 与 OrderRecycleService::forceDeleteOrder 额外强制校验仅 admin(1)。
+     * 即使后台误给其他角色勾选了 Order/recycleindex 菜单节点，服务端仍按白名单拒绝。
+     *
+     * @return bool
+     */
+    protected function shouldBypassOrderRecycleAuth()
+    {
+        $currentController = strtolower((string)request()->controller());
+        $currentAction = strtolower((string)request()->action());
+        if ($currentController !== 'order') {
+            return false;
+        }
+
+        $allowedActions = [
+            'recycleindex',
+            'recycledetails',
+            'restore',
+            'forcedelete',
+        ];
+        if (!in_array($currentAction, $allowedActions, true)) {
+            return false;
+        }
+
+        if ($currentAction === 'forcedelete') {
+            return \app\admin\service\OrderRecycleService::canForceDeleteOrder();
+        }
+
+        return \app\admin\service\OrderRecycleService::canAccessRecycleBin();
     }
     //空操作
     public function _empty()

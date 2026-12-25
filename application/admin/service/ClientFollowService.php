@@ -683,6 +683,7 @@ class ClientFollowService
 
         $orderId = Db::table('crm_client_order')
             ->where('check_status', 2)
+            ->where('is_deleted', 0)
             ->where('pr_user', 'in', $allowedUsernames)
             ->where(function ($query) use ($uniqueRaw, $uniqueNormalized) {
                 if (!empty($uniqueRaw)) {
