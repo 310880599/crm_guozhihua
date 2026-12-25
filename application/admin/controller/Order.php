@@ -1079,6 +1079,18 @@ class Order extends Common
             $saveType = Request::param('save_type', 'submit');
             $isDraft = ($saveType === 'draft');
             $submitLockKey = '';
+
+            // 严格区分“未指定草稿新建”与“显式指定草稿转正”，拒绝非空非法 draft_id
+            $allAddParams = Request::param();
+            $hasDraftIdParam = is_array($allAddParams) && array_key_exists('draft_id', $allAddParams);
+            $rawDraftIdParam = $hasDraftIdParam ? $allAddParams['draft_id'] : null;
+            $draftParamParsed = OrderRecycleService::parseDraftIdParam($rawDraftIdParam, $hasDraftIdParam);
+            if (!$isDraft && empty($draftParamParsed['ok'])) {
+                return json(['code' => -200, 'msg' => (string)$draftParamParsed['msg']]);
+            }
+            $hasExplicitDraftId = !$isDraft && !empty($draftParamParsed['explicit']);
+            $explicitDraftId = $hasExplicitDraftId ? (int)$draftParamParsed['draft_id'] : 0;
+
             $adminInfo = \app\admin\model\Admin::getMyInfo();
             $canManageAllOrders = OrderService::canManageAllOrders($adminInfo);
 
@@ -1339,7 +1351,9 @@ class Order extends Common
             $contractAttachPendingList = [];
             $contractExistingOrder = [];
             $contractOrderIdHint = 0;
-            $draftIdForContract = (int)Request::param('draft_id', 0);
+            $draftIdForContract = (!empty($draftParamParsed['ok']) && !empty($draftParamParsed['explicit']))
+                ? (int)$draftParamParsed['draft_id']
+                : 0;
             if ($draftIdForContract > 0) {
                 $draftRowForContract = Db::name('crm_client_order')->where('id', $draftIdForContract)->where('is_deleted', 0)->find();
                 if ($draftRowForContract && OrderRecycleService::classifyOrderForDelete($draftRowForContract) === OrderRecycleService::CLASS_TRUE_DRAFT) {
@@ -1603,25 +1617,41 @@ class Order extends Common
                 $orderId = null;
                 // ====== 提交保存时：草稿转正（锁内复核真正草稿且未软删，再 update） ======
                 if (!$isDraft) {
-                    $draftId = (int)Request::param('draft_id', 0);
+                    $draftId = $hasExplicitDraftId ? $explicitDraftId : 0;
                     $draftOrder = null;
-                    // 优先A：前端传了 draft_id，在事务内加行锁校验存在/真正草稿/未软删/权限
-                    if ($draftId > 0) {
+                    // 优先A：用户显式指定 draft_id，在事务内加行锁严格校验；任一校验失败直接中止，绝不回退匹配其他草稿或新建订单
+                    if ($hasExplicitDraftId && $draftId > 0) {
                         $lockedDraft = Db::name('crm_client_order')
                             ->where('id', $draftId)
-                            ->where('check_status', 0)
-                            ->where('is_deleted', 0)
                             ->lock(true)
                             ->find();
-                        if ($lockedDraft && OrderRecycleService::classifyOrderForDelete($lockedDraft) === OrderRecycleService::CLASS_TRUE_DRAFT) {
-                            $pr_user = Session::get('username') ?? '';
-                            if ($pr_user && ($lockedDraft['at_user'] === $pr_user || $lockedDraft['pr_user'] === $pr_user)) {
-                                $draftOrder = $lockedDraft;
-                            }
+                        if (empty($lockedDraft)) {
+                            throw new \Exception('指定的草稿不存在或已被删除，无法转正提交');
                         }
+                        $pr_user = Session::get('username') ?? '';
+                        if ($pr_user === '' || ($lockedDraft['at_user'] !== $pr_user && $lockedDraft['pr_user'] !== $pr_user)) {
+                            throw new \Exception('您无权限操作该草稿，无法转正提交');
+                        }
+                        $draftClass = OrderRecycleService::classifyOrderForDelete($lockedDraft);
+                        if ($draftClass !== OrderRecycleService::CLASS_TRUE_DRAFT) {
+                            if ($draftClass === OrderRecycleService::CLASS_ALREADY_DELETED) {
+                                throw new \Exception('该订单已移入订单回收，无法作为草稿转正提交');
+                            }
+                            if ($draftClass === OrderRecycleService::CLASS_PENDING) {
+                                throw new \Exception('该草稿已提交审核，请勿重复提交');
+                            }
+                            if ($draftClass === OrderRecycleService::CLASS_APPROVED) {
+                                throw new \Exception('该订单已审核通过，无法作为草稿转正提交');
+                            }
+                            if ($draftClass === OrderRecycleService::CLASS_TRUE_FAILED) {
+                                throw new \Exception('该订单已非草稿状态，无法转正提交');
+                            }
+                            throw new \Exception('该草稿状态异常，已拒绝转正提交，请联系管理员核查');
+                        }
+                        $draftOrder = $lockedDraft;
                     }
-                    // 兜底B：前端没传 draft_id，按 contact 匹配当前用户最新草稿并在事务内加行锁复核
-                    if (!$draftOrder && $draftId <= 0) {
+                    // 兜底B：用户未指定 draft_id（未传/空/0），保留按 contact 匹配当前用户最新草稿并在事务内加行锁复核
+                    if (!$hasExplicitDraftId && !$draftOrder) {
                         $username = Session::get('username') ?? '';
                         $contactNorm = OrderService::normalizeContact(Request::param('contact', ''));
                         if ($username !== '' && $contactNorm !== '') {

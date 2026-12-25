@@ -155,6 +155,9 @@ class OrderRecycleService
      * 获取允许删除审核通过/审核失败订单及访问订单回收的账号白名单 ID。
      * 严禁按 group_id（例如财务整组 group_id=15）兜底放行。
      *
+     * 注意：当配置为空数组 [] 或非数组时，此方法会兜底返回 [1]（admin），因此 [] 不是禁用开关；
+     * 仅配置 [1] 也只会移除郭海波权限，admin(1) 仍可操作；永久删除另由 canForceDeleteOrder() 独立校验。
+     *
      * @return int[]
      */
     public static function getApprovedDeleteWhitelistIds(): array
@@ -370,6 +373,49 @@ class OrderRecycleService
         }
 
         return self::CLASS_UNKNOWN_CONFLICT;
+    }
+
+    /**
+     * 严格解析 Order::add() 传入的 draft_id 参数，区分：
+     * - 未指定草稿（未传、null、空字符串、0 / '0'）→ ok=true, explicit=false, draft_id=0
+     * - 显式指定有效正整数草稿（int > 0 或纯正整数字符串）→ ok=true, explicit=true, draft_id>0
+     * - 非法非空参数（数组、负数、小数、含非数字字符、前导零等）→ ok=false
+     *
+     * @param mixed $raw
+     * @param bool $hasParam
+     * @return array{ok:bool,explicit:bool,draft_id:int,msg:string}
+     */
+    public static function parseDraftIdParam($raw, bool $hasParam): array
+    {
+        if (!$hasParam || $raw === null) {
+            return ['ok' => true, 'explicit' => false, 'draft_id' => 0, 'msg' => ''];
+        }
+        if (is_array($raw) || is_object($raw) || is_bool($raw)) {
+            return ['ok' => false, 'explicit' => false, 'draft_id' => 0, 'msg' => '草稿ID参数无效，请刷新页面后重试'];
+        }
+        if (is_int($raw)) {
+            if ($raw === 0) {
+                return ['ok' => true, 'explicit' => false, 'draft_id' => 0, 'msg' => ''];
+            }
+            if ($raw > 0) {
+                return ['ok' => true, 'explicit' => true, 'draft_id' => $raw, 'msg' => ''];
+            }
+            return ['ok' => false, 'explicit' => false, 'draft_id' => 0, 'msg' => '草稿ID参数无效，请刷新页面后重试'];
+        }
+        if (is_string($raw)) {
+            $trimmed = trim($raw);
+            if ($trimmed === '' || $trimmed === '0') {
+                return ['ok' => true, 'explicit' => false, 'draft_id' => 0, 'msg' => ''];
+            }
+            if (preg_match('/^[1-9]\d*$/', $trimmed) === 1) {
+                $intVal = (int)$trimmed;
+                if ($intVal > 0 && (string)$intVal === $trimmed) {
+                    return ['ok' => true, 'explicit' => true, 'draft_id' => $intVal, 'msg' => ''];
+                }
+            }
+            return ['ok' => false, 'explicit' => false, 'draft_id' => 0, 'msg' => '草稿ID参数无效，请刷新页面后重试'];
+        }
+        return ['ok' => false, 'explicit' => false, 'draft_id' => 0, 'msg' => '草稿ID参数无效，请刷新页面后重试'];
     }
 
     /**

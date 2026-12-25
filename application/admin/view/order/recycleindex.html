@@ -38,6 +38,18 @@
         .recycle-filter-card .layui-input-inline {
             width: 175px;
         }
+        .recycle-action-btns {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+        }
+        .recycle-action-btns .layui-btn + .layui-btn {
+            margin-left: 0;
+        }
+        .recycle-action-btns .layui-btn {
+            flex-shrink: 0;
+        }
     </style>
 </head>
 <body class="skin-{$Think.cookie.skin|default='0'}">
@@ -114,11 +126,13 @@
     </div>
 
     <script type="text/html" id="recycleActionTpl">
-        <a class="layui-btn layui-btn-normal layui-btn-xs" lay-event="detail"><i class="layui-icon">&#xe615;</i> 详情</a>
-        <a class="layui-btn layui-btn-warm layui-btn-xs" lay-event="restore"><i class="layui-icon">&#xe669;</i> 恢复</a>
-        {if condition="!empty($canForceDeleteRecycle)"}
-        <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="forceDelete"><i class="layui-icon">&#xe640;</i> 永久删除</a>
-        {/if}
+        <div class="recycle-action-btns">
+            <a class="layui-btn layui-btn-normal layui-btn-xs" lay-event="detail"><i class="layui-icon">&#xe615;</i> 详情</a>
+            <a class="layui-btn layui-btn-warm layui-btn-xs" lay-event="restore"><i class="layui-icon">&#xe669;</i> 恢复</a>
+            {if condition="!empty($canForceDeleteRecycle)"}
+            <a class="layui-btn layui-btn-danger layui-btn-xs" lay-event="forceDelete"><i class="layui-icon">&#xe640;</i> 永久删除</a>
+            {/if}
+        </div>
     </script>
 
     {include file="common/foot"/}
@@ -141,6 +155,7 @@
 
             var CSRF_TOKEN = "{$orderRecycleCsrfToken|default=''}";
             var CAN_FORCE_DELETE = {:intval($canForceDeleteRecycle ?? 0)};
+            var ACTION_COL_WIDTH = CAN_FORCE_DELETE ? 300 : 180;
 
             laydate.render({
                 elem: '#deletedAtRange',
@@ -169,7 +184,7 @@
                     { field: 'deleted_by_name', title: '删除人', width: 105, templet: function (d) { return escapeHtml(d.deleted_by_name || '-'); } },
                     { field: 'deleted_at', title: '删除时间', width: 165, templet: function (d) { return escapeHtml(d.deleted_at || '-'); } },
                     { field: 'delete_reason', title: '删除原因', minWidth: 180, templet: function (d) { return escapeHtml(d.delete_reason || '（未填写）'); } },
-                    { title: '操作', toolbar: '#recycleActionTpl', width: CAN_FORCE_DELETE ? 240 : 155, fixed: 'right', align: 'left' }
+                    { title: '操作', toolbar: '#recycleActionTpl', width: ACTION_COL_WIDTH, minWidth: ACTION_COL_WIDTH, fixed: 'right', align: 'left' }
                 ]],
                 text: { none: '当前没有已移入订单回收的记录' }
             });

@@ -254,11 +254,15 @@
 #### 场景 A：尚未产生任何 `is_deleted = 1` 数据（核验 `SELECT COUNT(*) FROM crm_client_order WHERE is_deleted = 1` 结果为 `0`）
 - 可安全回退全部 32 个修改文件并移除新增的 3 个生产文件，清 `runtime/temp/` 并 reload PHP-FPM；数据库 4 个软删除字段与索引保持保留（默认值 `0`/`NULL` 与旧代码完全兼容，无需 `DROP COLUMN`）。
 
-#### 场景 B：已产生 `is_deleted = 1` 数据，但发现订单回收或删除流程存在非预期问题（**推荐止血方案：保留过滤 + 暂停写入入口，而非回退旧代码**）
-1. **立即止血（保留全站 `is_deleted = 0` 过滤，阻断任何新增删除/永久删除风险）**：
-   - 保留所有已上线的 `is_deleted = 0` 查询过滤文件（20 个 Service/Model/Controller + `Order.php` 读过滤 + `Index.php` 统计过滤），**不回退到无过滤旧版**；
-   - 临时将 `config/order_recycle.php` 中 `approved_delete_whitelist_ids` 设为 `[]`（或仅留 `[1]`），或在 `Order::del()` / `Order::forceDelete()` / `Order::restore()` 入口临时返回「功能维护中，暂不可操作」，同时视情况临时停用宝塔定时任务 `clear_order_drafts.php`；
-   - 如此既保证已软删订单**不会重回正常报表和发货选单**，又保证**不会继续触发任何误删或物理删除**。
+#### 场景 B：已产生 `is_deleted = 1` 数据，但发现订单回收或删除流程存在非预期问题（**推荐止血方案：保留过滤 + 应急补丁暂停写入入口，而非回退旧代码**）
+1. **立即止血（保留全站 `is_deleted = 0` 软删除过滤与历史发货追溯读取，阻断任何新增删除/恢复/永久删除写入）**：
+   - 保留所有已上线的 `is_deleted = 0` 查询过滤文件（20 个 Service/Model/Controller + `Order.php` 读过滤 + `Index.php` 统计过滤）以及历史发货追溯读取逻辑，**不回退到无过滤旧版**；
+   - **明确注意事项（不可仅靠改白名单止血）**：
+     - 将 `config/order_recycle.php` 中 `approved_delete_whitelist_ids` 设为 `[]` 时，`OrderRecycleService::getApprovedDeleteWhitelistIds()` 会兜底返回 `[1]`，**不是禁用开关**；
+     - 设为 `[1]` 只会移除郭海波（`393`）的权限，超级管理员 `admin(1)` 仍可执行软删除、审核失败单物理删除与恢复；
+     - 回收站永久删除由 `OrderRecycleService::canForceDeleteOrder()` 独立校验 `admin(1)`（且 `username === 'admin'`），不依赖 `approved_delete_whitelist_ids`。
+   - **正确应急补丁步骤**：临时在删除（`Order::del()`）、恢复（`Order::restore()`）、永久删除（`Order::forceDelete()`）等变更入口统一拒绝执行并返回维护提示，必要时另行在宝塔面板暂停草稿清理计划任务 `public/cron/clear_order_drafts.php`（切勿仅修改白名单配置就认定已停止写入）；
+   - 如此既保证已软删订单**不会重回正常报表和发货选单**且历史发货追溯不断裂，又保证**不会继续触发任何误删、误恢复或永久删除**。
 2. **定向热修复或有序恢复**：
    - 定位具体问题后，在当前分支上打最小热修复补丁上线；
    - 如业务决定彻底放弃软删除并回到旧版逻辑，**必须先由 `admin` 通过 `Order/restore`（或经审批的 SQL）将全部 `is_deleted = 1` 订单核实处理完毕（全部恢复为 `is_deleted = 0` 并确认业务口径一致）**，再次确认 `SELECT COUNT(*) FROM crm_client_order WHERE is_deleted = 1` 为 `0` 后，才允许回退旧代码。
