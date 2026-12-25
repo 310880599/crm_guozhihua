@@ -40,8 +40,8 @@ class CheckOrderService
     public function getPageAssignData(array $allowedUsernames, callable $teamListProvider): array
     {
         return [
-            'channelList' => CrmInquiry::listEnabledNames(),
-            'portList'      => CrmInquiryPort::listEnabledNames(),
+            'channelList' => CrmInquiry::listAllForFilter(),
+            'portList'      => CrmInquiryPort::listAllForFilter(),
             'adminResult'   => Admin::listByUsernamesForSelect($allowedUsernames),
             'teamList'      => $teamListProvider(),
         ];
@@ -85,8 +85,10 @@ class CheckOrderService
             $visibleUsers = [$currentUsername];
         }
 
-        if ($keyword) {
-            $keyword = array_filter($keyword);
+        if (is_array($keyword)) {
+            $keyword = array_filter($keyword, function ($v) {
+                return $v !== '' && $v !== null;
+            });
         }
 
         if (isset($keyword['order_no'])) {
@@ -169,9 +171,14 @@ class CheckOrderService
         }
 
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $inquiryIds = CrmInquiry::findIdsByName($sourceName);
+            if (!empty($inquiryIds)) {
+                $client_where[] = ['l.inquiry_id', 'in', $inquiryIds];
+            } else {
+                $client_where[] = ['l.id', '=', 0];
+            }
         }
         if (isset($keyword['source_port'])) {
             $where[] = ['source_port', '=', $keyword['source_port']];

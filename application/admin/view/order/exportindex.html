@@ -578,7 +578,7 @@
                                                 <select name="source" id="source" lay-search="">
                                                     <option value="">请选择询盘来源</option>
                                                     {volist name='sourceList' id='vo'}
-                                                    <option value="{$vo}">{$vo}</option>
+                                                    <option value="{$vo.value|default=$vo}">{$vo.label|default=$vo}</option>
                                                     {/volist}
                                                 </select>
                                             </div>
@@ -1378,34 +1378,27 @@
 
             // 监听搜索
             form.on('submit(LAY-app-contlist-search)', function (data) {
-                // 收集所有搜索条件，确保AND逻辑（所有非空条件都必须满足）
+                // 保留所有表单键（空值置为 ''），防止 Layui 2.x deep merge 残留上次查询的嵌套 keyword 键
                 const searchParams = {};
-                
-                // 处理所有表单字段，过滤空值
                 Object.keys(data.field).forEach(function(key) {
                     const value = data.field[key];
-                    // 过滤空值：空字符串、null、undefined都不传递
-                    if (value !== '' && value !== null && value !== undefined) {
-                        searchParams[key] = value;
-                    }
+                    searchParams[key] = (value === null || value === undefined) ? '' : value;
                 });
-                
+
                 // 处理时间查询字段的互斥逻辑
-                // 如果选择了快捷时间，优先使用快捷时间，忽略自定义时间
                 if (searchParams['order_timebucket']) {
-                    delete searchParams['order_time'];
+                    searchParams['order_time'] = '';
                 } else if (searchParams['order_time']) {
-                    delete searchParams['order_timebucket'];
+                    searchParams['order_timebucket'] = '';
                 }
-                
+
                 if (searchParams['create_timebucket']) {
-                    delete searchParams['create_time'];
+                    searchParams['create_time'] = '';
                 } else if (searchParams['create_time']) {
-                    delete searchParams['create_timebucket'];
+                    searchParams['create_timebucket'] = '';
                 }
-                
+
                 // 重新加载表格，传递所有搜索条件
-                // 后端会使用AND逻辑组合所有条件，只有同时满足所有条件的订单才会被查询出来
                 table.reload('table-list', {
                     url: "{:url('Order/clientSearch')}",
                     where: { keyword: searchParams },
@@ -1466,7 +1459,16 @@
             });
         }
         function resetForm() {
-            document.getElementById('searchForm').reset();
+            var formEl = document.getElementById('searchForm');
+            if (formEl) {
+                formEl.reset();
+            }
+            $('#order_time').val('').hide();
+            $('#create_time').val('').hide();
+            if (typeof layui !== 'undefined' && layui.form) {
+                layui.form.render('select');
+            }
+            $('#searchForm button[lay-filter="LAY-app-contlist-search"]').trigger('click');
         }
     </script>
 </body>

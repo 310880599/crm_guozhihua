@@ -102,7 +102,11 @@ class Index extends Common
         $start_time = date('Y-m-01', $time);
         $user_info = Admin::getMyInfo();
         $where = [['pr_user' ,'=', Session::get('username')],['at_time','between',[$start_time.' 00:00:00',$end_time.' 23:59:59']]];
-        $whereOrder = [['create_time','between',[$start_time.' 00:00:00',$end_time.' 23:59:59']], ['is_deleted', '=', 0]];
+        $whereOrder = [
+            ['order_time', 'between', [$start_time . ' 00:00:00', $end_time . ' 23:59:59']],
+            ['check_status', '=', 2],
+            ['is_deleted', '=', 0],
+        ];
         $whereAdmin =[['group_id', 'in',[$this->ywzgid,$this->ywgid]],['org','=',$user_info['org']]];
 
 
@@ -144,77 +148,67 @@ class Index extends Common
         //月度排名（名）、月目标（元）、已成交（元）、完成率（%）、已成交（单）、提成点（%），
         //管理员添加业绩设置权限。
         $userlist = Db::name('admin')->where($whereAdmin)->field('admin_id,username,mubiao,ticheng')->select();
+        $userlist = is_array($userlist) ? $userlist : (array)$userlist;
 
+        $usernames = [];
+        foreach ($userlist as $uRow) {
+            $uname = trim((string)($uRow['username'] ?? ''));
+            if ($uname !== '') {
+                $usernames[] = $uname;
+            }
+        }
+        $usernames = array_values(array_unique($usernames));
 
-
-        //所有业务员
-        foreach ($userlist as $key => $value) {
-            $wheretoday = [];
-            $wheretoday['pr_user'] = $value['username'];
-            $wheretoday['status'] = '审核通过';
-            $wheretoday['is_deleted'] = 0;
-            $money_month = Db::name('crm_client_order')
-                ->where($wheretoday)
-                ->whereTime('create_time', 'month')
-                ->sum('money');
-
-            $value['money_month'] = $money_month;
-            if ($value['mubiao'] > 0) {
-                $value['wanchenglv'] = round($money_month / $value['mubiao'] * 100, 2);
-            } else {
-                $value['wanchenglv'] = 0;
+        $monthClientCountMap = [];
+        $monthOrderStatsMap = [];
+        if (!empty($usernames)) {
+            // 批量查询当月客户数量（保持 status=1 与 at_time 询盘时间口径）
+            $leadRows = Db::table('crm_leads')
+                ->where('pr_user', 'in', $usernames)
+                ->where('status', '=', 1)
+                ->whereTime('at_time', 'month')
+                ->field('pr_user, COUNT(id) AS cnt')
+                ->group('pr_user')
+                ->select();
+            foreach ((array)$leadRows as $lr) {
+                $monthClientCountMap[(string)$lr['pr_user']] = (int)($lr['cnt'] ?? 0);
             }
 
-            $number_month = Db::table('crm_client_order')->where($wheretoday)->whereTime('create_time', 'month')->count('id');
-            $value['number_month'] = $number_month;
-            $userlist[$key] = $value;
+            // 批量查询当月有效成交订单（统一使用 check_status=2, is_deleted=0, order_time 本月）
+            $orderRows = Db::table('crm_client_order')
+                ->where('pr_user', 'in', $usernames)
+                ->where('check_status', '=', 2)
+                ->where('is_deleted', '=', 0)
+                ->whereTime('order_time', 'month')
+                ->field('pr_user, SUM(money) AS money_month, COUNT(id) AS number_month')
+                ->group('pr_user')
+                ->select();
+            foreach ((array)$orderRows as $or) {
+                $monthOrderStatsMap[(string)$or['pr_user']] = [
+                    'money_month' => (float)($or['money_month'] ?? 0),
+                    'number_month' => (int)($or['number_month'] ?? 0),
+                ];
+            }
         }
-        // 获取所有业务员
-        $userlist = Db::name('admin')->where($whereAdmin)->field('admin_id,username,mubiao,ticheng')->select();
-
 
         foreach ($userlist as $key => $value) {
-            $username = $value['username'];
+            $username = (string)($value['username'] ?? '');
+            $value['client_count_month'] = $monthClientCountMap[$username] ?? 0;
 
-            // ✅ 查询当月客户数量
-            $clientCountMonth = Db::table('crm_leads')
-                ->where(['pr_user' => $username, 'status' => 1])
-                ->whereTime('at_time', 'month') // 根据你的创建时间字段调整
-                ->count();
-
-            // 添加字段
-            $value['client_count_month'] = $clientCountMonth;
-
-            // 已有逻辑保留
-            $wheretoday = [];
-            $wheretoday['pr_user'] = $username;
-            $wheretoday['status'] = '审核通过';
-            $wheretoday['is_deleted'] = 0;
-
-            $money_month = Db::name('crm_client_order')
-                ->where($wheretoday)
-                ->whereTime('create_time', 'month')
-                ->sum('money');
+            $money_month = $monthOrderStatsMap[$username]['money_month'] ?? 0;
+            $number_month = $monthOrderStatsMap[$username]['number_month'] ?? 0;
 
             $value['money_month'] = $money_month ?: 0;
-            $value['wanchenglv'] = $value['mubiao'] > 0 ? round($money_month / $value['mubiao'] * 100, 2) : 0;
-
-            $number_month = Db::table('crm_client_order')
-                ->where($wheretoday)
-                ->whereTime('create_time', 'month')
-                ->count('id');
-
+            $value['wanchenglv'] = ($value['mubiao'] > 0) ? round($money_month / $value['mubiao'] * 100, 2) : 0;
             $value['number_month'] = $number_month;
 
             $userlist[$key] = $value;
         }
 
         // 排序
-        array_multisort(array_column($userlist, 'money_month'), SORT_DESC, $userlist);
-
-        $this->assign('userlist', $userlist);
-        // 数组排序
-        array_multisort(array_column($userlist, 'money_month'), SORT_DESC, $userlist);
+        if (!empty($userlist)) {
+            array_multisort(array_column($userlist, 'money_month'), SORT_DESC, $userlist);
+        }
 
         $this->assign('userlist', $userlist);
 

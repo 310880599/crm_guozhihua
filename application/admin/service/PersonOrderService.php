@@ -4,6 +4,7 @@ namespace app\admin\service;
 
 use app\admin\model\Admin;
 use app\admin\model\ClientOrder;
+use app\admin\model\CrmInquiry;
 use app\admin\model\OrderItem;
 use think\Db;
 
@@ -33,7 +34,10 @@ class PersonOrderService
      */
     public function search(array $params, $page, $limit, callable $buildTimeWhere, callable $getOrgWhere)
     {
-        $where = [];
+        $where = [
+            ['o.check_status', '=', 2],
+            ['o.is_deleted', '=', 0],
+        ];
         $client_where = [];
 
         $current_admin = Admin::getMyInfo();
@@ -47,8 +51,10 @@ class PersonOrderService
         );
 
         $keyword = $params['keyword'] ?? null;
-        if ($keyword) {
-            $keyword = array_filter($keyword);
+        if (is_array($keyword)) {
+            $keyword = array_filter($keyword, function ($v) {
+                return $v !== '' && $v !== null;
+            });
         }
 
         if (isset($keyword['order_no'])) {
@@ -151,9 +157,14 @@ class PersonOrderService
         }
 
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $inquiryIds = CrmInquiry::findIdsByName($sourceName);
+            if (!empty($inquiryIds)) {
+                $client_where[] = ['l.inquiry_id', 'in', $inquiryIds];
+            } else {
+                $client_where[] = ['l.id', '=', 0];
+            }
         }
         if (isset($keyword['source_port'])) {
             $where[] = ['source_port', '=', $keyword['source_port']];

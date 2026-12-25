@@ -4,12 +4,19 @@ namespace app\admin\controller;
 use think\Db;
 use think\facade\Request;
 use app\admin\model\Admin;
+use app\admin\model\CrmInquiry;
+use app\admin\model\CrmInquiryPort;
 use app\admin\service\BusinessPerformanceSplitService;
+use app\admin\service\OperatorInquiryScopeService;
 use app\admin\service\OrderProductProfitAllocationService;
 use app\admin\service\PhonePrivacyService;
 
 class DataStatistics extends Common
 {
+    /**
+     * 虚拟分组名称：历史已停用／未分配端口（非真实员工账号，与真实 admin_id 隔离）
+     */
+    const VIRTUAL_UNASSIGNED_OPERATOR_GROUP = '历史已停用／未分配端口';
     /**
      * 权限边界约定：
      * 1) 保留菜单层权限（本文件不实现）与 initialize() 模块访问权限判断；
@@ -125,10 +132,6 @@ class DataStatistics extends Common
         $nonRepeatMap = $this->buildPerformanceNonRepeatOrderCountByUserMap((array)$orders);
         $inquiryMap = $this->buildPerformanceInquiryCountByUserMap($timebucket, $at_time, $month_keys, $filter_username);
 
-        $sum_profit_all = round((float)($aggregate['total_profit'] ?? 0), 2);
-        $sum_money_all = round((float)($aggregate['total_money'] ?? 0), 2);
-        $sum_rate_all = $sum_money_all > 0 ? round(($sum_profit_all / $sum_money_all) * 100, 2) : 0;
-
         // 3) 补零：仅展示用（启用 + 业务组），不参与上面的 SUM
         $business_users_query = Db::table('admin')
             ->where('group_id', 'in', [$this->ywgid, $this->ywzgid, $this->pdgid, 14])
@@ -165,6 +168,8 @@ class DataStatistics extends Common
         $sum_inquiry_visible = 0;
         $sum_order_visible = 0;
         $sum_non_repeat_visible = 0;
+        $sum_profit_visible = 0.0;
+        $sum_money_visible = 0.0;
 
         $result = [];
         foreach ($agg_map as $bucket => $row) {
@@ -187,6 +192,8 @@ class DataStatistics extends Common
 
             $total_profit = (float)($row['total_profit'] ?? 0);
             $total_money = (float)($row['total_money'] ?? 0);
+            $sum_profit_visible = round($sum_profit_visible + $total_profit, 2);
+            $sum_money_visible = round($sum_money_visible + $total_money, 2);
             if ($total_money > 0) {
                 $profit_rate = round(($total_profit / $total_money) * 100, 2);
                 $profit_rate_display = number_format($profit_rate, 2);
@@ -231,6 +238,9 @@ class DataStatistics extends Common
         $sum_conversion_visible = $sum_inquiry_visible > 0
             ? round(($sum_non_repeat_visible / $sum_inquiry_visible) * 100, 2)
             : 0;
+        $sum_rate_visible = $sum_money_visible > 0
+            ? round(($sum_profit_visible / $sum_money_visible) * 100, 2)
+            : 0;
 
         usort($result, function ($a, $b) {
             return ((float)$b['profit_raw']) <=> ((float)$a['profit_raw']);
@@ -247,9 +257,9 @@ class DataStatistics extends Common
             'msg' => '获取成功',
             'data' => $result,
             'summary' => [
-                'total_profit' => number_format($sum_profit_all, 2),
-                'total_money' => number_format($sum_money_all, 2),
-                'profit_rate' => number_format($sum_rate_all, 2),
+                'total_profit' => number_format($sum_profit_visible, 2),
+                'total_money' => number_format($sum_money_visible, 2),
+                'profit_rate' => number_format($sum_rate_visible, 2),
                 'total_inquiry_count' => $sum_inquiry_visible,
                 'total_order_count' => $sum_order_visible,
                 'total_non_repeat_order_count' => $sum_non_repeat_visible,
@@ -1278,27 +1288,111 @@ class DataStatistics extends Common
         }
 
         $baseQuery = $this->buildPerformanceOrderQuery($timebucket, $at_time, [], '', $month_keys);
-        // 其余 Sheet 仍按订单快照排除指定业务员；团队汇总已与页面口径对齐
-        $this->applyTeamPerformanceExcludedUsers($baseQuery, $excludedUsers);
-
-        if ($teamName !== '') {
-            $normTeam = $teamName === '未分组' ? '未分组' : $teamName;
-            $baseQuery->whereRaw($teamExpr . " = :team_name", ['team_name' => $normTeam]);
-        }
-        if ($username !== '') {
-            $baseQuery->where('pr_user', '=', $username);
-        }
-
-        $memberRowsRaw = (clone $baseQuery)
-            ->whereRaw("TRIM(IFNULL(pr_user, '')) <> ''")
-            ->field($teamExpr . " as team_name, TRIM(pr_user) as username, COUNT(id) as order_count, SUM(profit) as total_profit, SUM(money) as total_money")
-            ->group($teamExpr . ',TRIM(pr_user)')
-            ->order('team_name asc, total_profit desc, username asc')
+        $orders = (clone $baseQuery)
+            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,pr_user_id,{$teamExpr} as team_name,money,profit,check_status,joint_person,owner_profit_rate,collaborator_profit_rate")
+            ->order('order_time desc,id desc')
+            ->limit(20000)
             ->select();
+
+        $adminRows = Db::table('admin')->field('admin_id,username,team_name')->select();
+        $adminMapById = [];
+        foreach ((array)$adminRows as $adminRow) {
+            $aid = (int)($adminRow['admin_id'] ?? 0);
+            if ($aid > 0) {
+                $adminMapById[$aid] = $adminRow;
+            }
+        }
+
+        $excludedUserMap = [];
+        foreach ((array)$excludedUsers as $eu) {
+            $eu = trim((string)$eu);
+            if ($eu !== '') {
+                $excludedUserMap[$eu] = true;
+            }
+        }
+
+        $service = new BusinessPerformanceSplitService();
+        $memberAgg = [];
+        $matchedOrderRows = [];
+        $matchedOrderIds = [];
+        foreach ((array)$orders as $order) {
+            $orderArr = (array)$order;
+            $splitRows = $service->splitOrderProfit($orderArr, $adminMapById);
+            $orderMatched = false;
+            $orderTime = (string)($orderArr['order_time'] ?? '');
+
+            foreach ($splitRows as $splitRow) {
+                $uname = trim((string)($splitRow['username'] ?? ''));
+                if ($uname === '' || isset($excludedUserMap[$uname])) {
+                    continue;
+                }
+                $splitAdminId = (int)($splitRow['admin_id'] ?? 0);
+                $splitTeam = '';
+                if ($splitAdminId > 0 && isset($adminMapById[$splitAdminId])) {
+                    $splitTeam = trim((string)($adminMapById[$splitAdminId]['team_name'] ?? ''));
+                }
+                if ($splitTeam === '') {
+                    $splitTeam = trim((string)($splitRow['team_name'] ?? ''));
+                }
+                if ($splitTeam === '') {
+                    $splitTeam = '未分组';
+                }
+
+                if ($teamName !== '' && $splitTeam !== $teamName) {
+                    continue;
+                }
+                if ($username !== '' && $uname !== $username) {
+                    continue;
+                }
+
+                $orderMatched = true;
+                $key = $splitTeam . '||' . $uname;
+                if (!isset($memberAgg[$key])) {
+                    $memberAgg[$key] = [
+                        'team_name' => $splitTeam,
+                        'username' => $uname,
+                        'order_count' => 0,
+                        'total_profit' => 0.0,
+                        'total_money' => 0.0,
+                        'latest_order_time' => '',
+                    ];
+                }
+                $memberAgg[$key]['order_count']++;
+                $memberAgg[$key]['total_profit'] = round($memberAgg[$key]['total_profit'] + round((float)($splitRow['profit'] ?? 0), 2), 2);
+                $memberAgg[$key]['total_money'] = round($memberAgg[$key]['total_money'] + round((float)($splitRow['money'] ?? 0), 2), 2);
+                if ($orderTime !== '' && ($memberAgg[$key]['latest_order_time'] === '' || strcmp($orderTime, $memberAgg[$key]['latest_order_time']) > 0)) {
+                    $memberAgg[$key]['latest_order_time'] = $orderTime;
+                }
+            }
+
+            if ($orderMatched) {
+                $oid = (int)($orderArr['id'] ?? 0);
+                if ($oid <= 0 || !isset($matchedOrderIds[$oid])) {
+                    if ($oid > 0) {
+                        $matchedOrderIds[$oid] = true;
+                    }
+                    $matchedOrderRows[] = $orderArr;
+                }
+            }
+        }
+
+        $memberAggList = array_values($memberAgg);
+        usort($memberAggList, function ($a, $b) {
+            $teamCmp = strcmp((string)$a['team_name'], (string)$b['team_name']);
+            if ($teamCmp !== 0) {
+                return $teamCmp;
+            }
+            $profitCmp = ((float)$b['total_profit']) <=> ((float)$a['total_profit']);
+            if ($profitCmp !== 0) {
+                return $profitCmp;
+            }
+            return strcmp((string)$a['username'], (string)$b['username']);
+        });
+
         $memberRows       = [];
         $memberDetailRows = [];
         $rankByTeam       = [];
-        foreach ((array)$memberRowsRaw as $row) {
+        foreach ($memberAggList as $row) {
             $team = (string)($row['team_name'] ?? '未分组');
             if (!isset($rankByTeam[$team])) {
                 $rankByTeam[$team] = 0;
@@ -1316,20 +1410,8 @@ class DataStatistics extends Common
                 number_format($money, 2, '.', ''),
                 number_format($rate, 2, '.', ''),
             ];
-        }
-
-        $detailRaw = (clone $baseQuery)
-            ->whereRaw("TRIM(IFNULL(pr_user, '')) <> ''")
-            ->field($teamExpr . " as team_name, TRIM(pr_user) as username, COUNT(id) as order_count, SUM(profit) as total_profit, SUM(money) as total_money, MAX(order_time) as latest_order_time")
-            ->group($teamExpr . ',TRIM(pr_user)')
-            ->order('team_name asc, total_profit desc, username asc')
-            ->select();
-        foreach ((array)$detailRaw as $row) {
-            $profit = (float)($row['total_profit'] ?? 0);
-            $money  = (float)($row['total_money'] ?? 0);
-            $rate   = $money > 0 ? round(($profit / $money) * 100, 2) : 0.0;
             $memberDetailRows[] = [
-                (string)($row['team_name'] ?? '未分组'),
+                $team,
                 (string)($row['username'] ?? ''),
                 (int)($row['order_count'] ?? 0),
                 number_format($profit, 2, '.', ''),
@@ -1339,12 +1421,7 @@ class DataStatistics extends Common
             ];
         }
 
-        $rawOrderRows = (clone $baseQuery)
-            ->fieldRaw("id,order_no,order_time,cname,TRIM(pr_user) as pr_user,pr_user_id,{$teamExpr} as team_name,money,profit,check_status")
-            ->order('order_time desc,id desc')
-            ->limit(20000)
-            ->select();
-        $rawOrderRows = PhonePrivacyService::maskOrderList((array)$rawOrderRows);
+        $rawOrderRows = PhonePrivacyService::maskOrderList($matchedOrderRows);
         $rawRows = [];
         foreach ((array)$rawOrderRows as $row) {
             $rawRows[] = [
@@ -1637,7 +1714,7 @@ class DataStatistics extends Common
             $inquiry_ids = array_values(array_unique($inquiry_ids));
             $inquiry_map = [];
             if (!empty($inquiry_ids)) {
-                $inquiry_map = Db::table('crm_inquiry')->where('id', 'in', $inquiry_ids)->column('inquiry_name', 'id');
+                $inquiry_map = CrmInquiry::getDisplayNameMapByIds($inquiry_ids);
             }
 
             $result = [];
@@ -1991,7 +2068,8 @@ class DataStatistics extends Common
      */
     private function buildInquirySummaryClientBaseQuery(string $timebucket = '', string $at_time = '', bool $excludeRepeatSource = true, string $month_keys = '')
     {
-        $clientBaseQuery = Db::table('crm_leads')->alias('l');
+        $clientBaseQuery = Db::table('crm_leads')->alias('l')
+            ->where('l.status', '=', 1);
         $leadColumns = $this->getInquirySummaryLeadsColumns();
         if (in_array('is_delete', $leadColumns, true)) {
             $clientBaseQuery->where('l.is_delete', '=', 0);
@@ -2461,7 +2539,7 @@ class DataStatistics extends Common
         $team_name = trim($team_name);
 
         $normalizedTeamExpr = "CASE WHEN a.team_name IS NULL OR TRIM(a.team_name) = '' THEN '未分组' ELSE TRIM(a.team_name) END";
-        $inquiryNameExpr = "CASE WHEN ci.inquiry_name IS NULL OR TRIM(ci.inquiry_name) = '' THEN '未知来源' ELSE TRIM(ci.inquiry_name) END";
+        $inquiryNameExpr = "CASE WHEN ci.inquiry_name IS NULL OR TRIM(ci.inquiry_name) = '' THEN '未知来源' WHEN ci.status <> 0 THEN CONCAT(TRIM(ci.inquiry_name), '（已停用）') ELSE TRIM(ci.inquiry_name) END";
 
         $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, true, $month_keys);
         $query = (clone $baseQuery)
@@ -2585,7 +2663,7 @@ class DataStatistics extends Common
         }
         $inquiryMap = [];
         if (!empty($inquiryIds)) {
-            $inquiryMap = Db::table('crm_inquiry')->where('id', 'in', array_values($inquiryIds))->column('inquiry_name', 'id');
+            $inquiryMap = CrmInquiry::getDisplayNameMapByIds(array_values($inquiryIds));
         }
         $channelRows = [];
         $channelRankByMember = [];
@@ -2650,8 +2728,8 @@ class DataStatistics extends Common
             'l.id as lead_id',
             $normalizedTeamExpr . ' as team_name',
             'l.pr_user as username',
-            "IFNULL(ci.inquiry_name, '') as inquiry_name",
-            "IFNULL(cp.port_name, '') as port_name",
+            "CASE WHEN ci.inquiry_name IS NULL OR TRIM(ci.inquiry_name) = '' THEN '' WHEN ci.status <> 0 THEN CONCAT(TRIM(ci.inquiry_name), '（已停用）') ELSE TRIM(ci.inquiry_name) END as inquiry_name",
+            "CASE WHEN cp.port_name IS NULL OR TRIM(cp.port_name) = '' THEN '' WHEN cp.status <> 0 THEN CONCAT(TRIM(cp.port_name), '（已停用）') ELSE TRIM(cp.port_name) END as port_name",
             "IFNULL(ct.contact_text, '') as contact_text",
             $hasKhName ? 'cl.kh_name as kh_name' : "'' as kh_name",
             $hasAtTime ? 'cl.at_time as at_time' : "'' as at_time",
@@ -2765,6 +2843,7 @@ class DataStatistics extends Common
             $month_keys = trim((string)Request::param('month_keys', ''));
 
             $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+            $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_src');
 
             $bucketExpr = 'CASE WHEN l.inquiry_id IS NULL OR l.inquiry_id = 0 OR TRIM(IFNULL(CAST(l.inquiry_id AS CHAR), \'\')) = \'\' THEN 0 ELSE CAST(l.inquiry_id AS UNSIGNED) END';
 
@@ -2784,7 +2863,7 @@ class DataStatistics extends Common
             })));
             $inquiry_map = [];
             if (!empty($buckets)) {
-                $inquiry_map = Db::table('crm_inquiry')->where('id', 'in', $buckets)->column('inquiry_name', 'id');
+                $inquiry_map = CrmInquiry::getDisplayNameMapByIds($buckets);
             }
 
             $result = [];
@@ -2839,19 +2918,13 @@ class DataStatistics extends Common
             $month_keys = trim((string)Request::param('month_keys', ''));
 
             $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+            $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_staff');
             $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiry_id);
 
-            // 关键修复：不能再按 leads.oper_user/pr_user 直接分组，否则会出现“未分配运营”误归类。
-            // 统一对齐控制面板口径：先取当前组织下、运营组、启用、且负责当前 inquiry_id 的真实运营账号，再按账号配置的 port_id 与 leads 交集计数。
+            // 关键修复：先取当前组织下、运营组、启用、且负责当前 inquiry_id 的真实运营账号，再按账号配置的 port_id 与 leads 交集计数；
+            // 对于未被任何活跃运营账号认领的历史停用端口、无人绑定端口、空端口等记录，统一归入虚拟分组「历史已停用／未分配端口」。
             $staffRows = $this->fetchOperationStaffRowsForInquirySummary($inquiry_id);
-            if (empty($staffRows)) {
-                return json([
-                    'code' => 0,
-                    'msg' => '获取成功',
-                    'data' => [],
-                    'summary' => ['total_count' => 0],
-                ]);
-            }
+            $allAssignedPortIds = $this->collectAssignedPortIdsForInquiryStaff($staffRows);
 
             $result = [];
             $total = 0;
@@ -2867,6 +2940,7 @@ class DataStatistics extends Common
                 $result[] = [
                     'username' => $uname,
                     'yw_num' => $cnt,
+                    'is_virtual_group' => 0,
                 ];
             }
 
@@ -2876,6 +2950,20 @@ class DataStatistics extends Common
                 }
                 return strcmp($a['username'], $b['username']);
             });
+
+            // 历史已停用／未分配端口分组（与真实员工互斥，避免重复计入）
+            $unassignedQuery = clone $baseQuery;
+            $this->applyOperationInquiryUnassignedPortWhere($unassignedQuery, $allAssignedPortIds);
+            $unassignedCount = (int)$unassignedQuery->count('l.id');
+            if ($unassignedCount > 0) {
+                $total += $unassignedCount;
+                $result[] = [
+                    'username' => self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP,
+                    'yw_num' => $unassignedCount,
+                    'is_virtual_group' => 1,
+                ];
+            }
+
             foreach ($result as $i => &$r) {
                 $r['rank'] = $i + 1;
             }
@@ -2911,12 +2999,17 @@ class DataStatistics extends Common
             $month_keys = trim((string)Request::param('month_keys', ''));
 
             $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+            $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_port');
             $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiry_id);
             $validPortMap = $this->getInquiryPortNameMapForSummary($inquiry_id);
             $leadScopeQuery = clone $baseQuery;
 
-            // 关键修复：第三屏必须先锁定“当前来源 + 当前运营人员配置端口”，不能仅按字符串用户名过滤 leads。
-            if ($username !== '') {
+            // 关键修复：第三屏先锁定“当前来源 + 当前运营人员配置端口”或虚拟分组「历史已停用／未分配端口」
+            if ($username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
+                $staffRows = $this->fetchOperationStaffRowsForInquirySummary($inquiry_id);
+                $allAssignedPortIds = $this->collectAssignedPortIdsForInquiryStaff($staffRows);
+                $this->applyOperationInquiryUnassignedPortWhere($leadScopeQuery, $allAssignedPortIds);
+            } elseif ($username !== '') {
                 $op = $this->findOperationStaffForPortSummary($username, $inquiry_id);
                 if ($op === null) {
                     return json([
@@ -2949,7 +3042,7 @@ class DataStatistics extends Common
             } else {
                 $leadRowsArr = iterator_to_array($leadRows);
             }
-            $portSummary = $this->buildOperationInquiryPortSummaryFromLeadRows($leadRowsArr, $validPortMap, '未分配端口');
+            $portSummary = $this->buildOperationInquiryPortSummaryFromLeadRows($leadRowsArr, $validPortMap, '未指定端口');
 
             return json([
                 'code' => 0,
@@ -2980,6 +3073,7 @@ class DataStatistics extends Common
             $month_keys = trim((string)Request::param('month_keys', ''));
 
             $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+            $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_unknown');
             $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiry_id);
 
             $leadsColumns = $this->getInquirySummaryLeadsColumns();
@@ -3305,6 +3399,48 @@ class DataStatistics extends Common
         return $ok ? $row : null;
     }
 
+    private function applyRegularOperatorInquiryScope($query, string $alias = 'l', string $tag = 'ds_op_inq')
+    {
+        $currentAdmin = Admin::getMyInfo();
+        $aid = (int)($currentAdmin['admin_id'] ?? session('aid') ?? 0);
+        $groupId = (int)($currentAdmin['group_id'] ?? 0);
+        $username = trim((string)($currentAdmin['username'] ?? ''));
+        $isSuper = ($aid === 1 || $groupId === 1 || $username === 'admin');
+        if ($isSuper || $groupId !== (int)$this->yygid) {
+            return $query;
+        }
+        $adminRow = $aid > 0 ? Db::table('admin')->where('admin_id', $aid)->find() : $currentAdmin;
+        $scope = OperatorInquiryScopeService::resolveScope(is_array($adminRow) ? $adminRow : []);
+        if (($scope['mode'] ?? 'empty') === 'empty') {
+            $query->where('1=0');
+            return $query;
+        }
+        OperatorInquiryScopeService::applyScopeToQuery($query, $scope, $alias, $tag);
+        return $query;
+    }
+
+    private function collectAssignedPortIdsForInquiryStaff(array $staffRows): array
+    {
+        $all = [];
+        foreach ($staffRows as $op) {
+            $ports = $this->parseCsvPortIdsForOperatorInquiry($op['port_id'] ?? '');
+            foreach ($ports as $pid) {
+                $all[$pid] = $pid;
+            }
+        }
+        return array_values($all);
+    }
+
+    private function applyOperationInquiryUnassignedPortWhere($query, array $allAssignedPortIds)
+    {
+        if (empty($allAssignedPortIds)) {
+            return $query;
+        }
+        $assignedWhere = $this->buildLeadPortIntersectAdminPortsWhere($allAssignedPortIds);
+        $query->whereRaw("(l.port_id IS NULL OR TRIM(l.port_id) = '' OR NOT ({$assignedWhere}))");
+        return $query;
+    }
+
     private function getInquiryPortNameMapForSummary(int $inquiryId): array
     {
         if ($inquiryId <= 0) {
@@ -3312,7 +3448,7 @@ class DataStatistics extends Common
         }
         $rows = Db::table('crm_inquiry_port')
             ->where('inquiry_id', '=', $inquiryId)
-            ->field('id,port_name')
+            ->field('id,port_name,status')
             ->select();
         $map = [];
         foreach ($rows as $row) {
@@ -3323,6 +3459,9 @@ class DataStatistics extends Common
             $name = trim((string)($row['port_name'] ?? ''));
             if ($name === '') {
                 $name = 'ID:' . $pid;
+            }
+            if ((int)($row['status'] ?? 0) !== 0 && mb_strpos($name, '已停用') === false) {
+                $name .= '（已停用）';
             }
             $map[$pid] = $name;
         }
@@ -3386,14 +3525,21 @@ class DataStatistics extends Common
         if ($inquiryId <= 0) {
             return '未知来源';
         }
-        $name = Db::table('crm_inquiry')->where('id', '=', $inquiryId)->value('inquiry_name');
-        $name = trim((string)$name);
-        return $name !== '' ? $name : ('来源ID:' . $inquiryId);
+        $row = Db::table('crm_inquiry')->where('id', '=', $inquiryId)->field('inquiry_name,status')->find();
+        $name = trim((string)($row['inquiry_name'] ?? ''));
+        if ($name === '') {
+            return '来源ID:' . $inquiryId;
+        }
+        if ((int)($row['status'] ?? 0) !== 0 && mb_strpos($name, '已停用') === false) {
+            $name .= '（已停用）';
+        }
+        return $name;
     }
 
     private function collectOperationInquiryExportData(string $timebucket = '', string $at_time = '', string $month_keys = '', int $inquiry_id = 0, string $username = ''): array
     {
         $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+        $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_exp');
         if ($inquiry_id > 0) {
             $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiry_id);
         }
@@ -3413,7 +3559,7 @@ class DataStatistics extends Common
         }
         $inquiryMap = [];
         if (!empty($bucketIds)) {
-            $inquiryMap = Db::table('crm_inquiry')->where('id', 'in', array_values($bucketIds))->column('inquiry_name', 'id');
+            $inquiryMap = CrmInquiry::getDisplayNameMapByIds(array_values($bucketIds));
         }
         $sourceRows = [];
         foreach ((array)$sourceRowsRaw as $idx => $row) {
@@ -3431,7 +3577,7 @@ class DataStatistics extends Common
             $sourceNameMap[(int)$sr[1]] = (string)$sr[2];
         }
         if ($inquiry_id > 0 && !isset($sourceNameMap[$inquiry_id])) {
-            $sourceNameMap[$inquiry_id] = '来源ID:' . $inquiry_id;
+            $sourceNameMap[$inquiry_id] = $this->resolveOperationInquiryNameById($inquiry_id);
         }
 
         $staffRows = [];
@@ -3467,7 +3613,11 @@ class DataStatistics extends Common
         if ($inquiry_id > 0) {
             $this->applyOperatorInquiryLeadsSourceBucket($detailQuery, $inquiry_id);
         }
-        if ($username !== '') {
+        if ($username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
+            $staffForRaw = $this->fetchOperationStaffRowsForInquirySummary($inquiry_id);
+            $allAssignedPortIds = $this->collectAssignedPortIdsForInquiryStaff($staffForRaw);
+            $this->applyOperationInquiryUnassignedPortWhere($detailQuery, $allAssignedPortIds);
+        } elseif ($username !== '') {
             // 导出与页面保持一致：按“运营账号配置端口”过滤，不再按 leads 的 oper_user/pr_user 文本过滤。
             $op = $this->findOperationStaffForPortSummary($username, $inquiry_id);
             if ($op === null) {
@@ -3496,8 +3646,8 @@ class DataStatistics extends Common
                 "IFNULL(ct.contact_text, '') as contact_text",
                 "IFNULL(l.pr_user, '') as username",
                 "CASE WHEN a.team_name IS NULL OR TRIM(a.team_name) = '' THEN '未分组' ELSE TRIM(a.team_name) END as team_name",
-                "IFNULL(ci.inquiry_name, '未知来源') as inquiry_name",
-                "IFNULL(cp.port_name, '') as port_name",
+                "CASE WHEN ci.inquiry_name IS NULL OR TRIM(ci.inquiry_name) = '' THEN '未知来源' WHEN ci.status <> 0 THEN CONCAT(TRIM(ci.inquiry_name), '（已停用）') ELSE TRIM(ci.inquiry_name) END as inquiry_name",
+                "CASE WHEN cp.port_name IS NULL OR TRIM(cp.port_name) = '' THEN '' WHEN cp.status <> 0 THEN CONCAT(TRIM(cp.port_name), '（已停用）') ELSE TRIM(cp.port_name) END as port_name",
                 "IFNULL(cl.at_time, '') as at_time",
                 "IFNULL(cl.to_kh_time, '') as to_kh_time",
             ])
@@ -3530,8 +3680,10 @@ class DataStatistics extends Common
     private function collectOperationStaffRowsForExport(int $inquiryId, string $timebucket = '', string $at_time = '', string $month_keys = '', string $username = ''): array
     {
         $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+        $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_exp_staff');
         $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiryId);
         $staffRowsRaw = $this->fetchOperationStaffRowsForInquirySummary($inquiryId);
+        $allAssignedPortIds = $this->collectAssignedPortIdsForInquiryStaff($staffRowsRaw);
         $sourceName = $this->resolveOperationInquiryNameById($inquiryId);
         $rows = [];
         foreach ((array)$staffRowsRaw as $row) {
@@ -3557,6 +3709,20 @@ class DataStatistics extends Common
             }
             return strcmp((string)$a['username'], (string)$b['username']);
         });
+
+        if ($username === '' || $username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
+            $unassignedQuery = clone $baseQuery;
+            $this->applyOperationInquiryUnassignedPortWhere($unassignedQuery, $allAssignedPortIds);
+            $unassignedCount = (int)$unassignedQuery->count('l.id');
+            if ($unassignedCount > 0) {
+                $rows[] = [
+                    'source_name' => $sourceName,
+                    'username' => self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP,
+                    'yw_num' => $unassignedCount,
+                ];
+            }
+        }
+
         $out = [];
         foreach ($rows as $idx => $row) {
             $out[] = [
@@ -3572,12 +3738,18 @@ class DataStatistics extends Common
     private function collectOperationPortRowsForExport(int $inquiryId, string $timebucket = '', string $at_time = '', string $month_keys = '', string $username = '', string $sourceName = ''): array
     {
         $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
+        $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'ds_op_exp_port');
         $this->applyOperatorInquiryLeadsSourceBucket($baseQuery, $inquiryId);
         $validPortMap = $this->getInquiryPortNameMapForSummary($inquiryId);
         $leadScopeQuery = clone $baseQuery;
         $displayUsername = '';
 
-        if ($username !== '') {
+        if ($username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
+            $displayUsername = self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP;
+            $staffRowsRaw = $this->fetchOperationStaffRowsForInquirySummary($inquiryId);
+            $allAssignedPortIds = $this->collectAssignedPortIdsForInquiryStaff($staffRowsRaw);
+            $this->applyOperationInquiryUnassignedPortWhere($leadScopeQuery, $allAssignedPortIds);
+        } elseif ($username !== '') {
             $op = $this->findOperationStaffForPortSummary($username, $inquiryId);
             if ($op === null) {
                 return [];
@@ -3595,7 +3767,7 @@ class DataStatistics extends Common
         $leadRowsArr = is_array($leadRows)
             ? $leadRows
             : ((is_object($leadRows) && method_exists($leadRows, 'toArray')) ? $leadRows->toArray() : iterator_to_array($leadRows));
-        $summary = $this->buildOperationInquiryPortSummaryFromLeadRows($leadRowsArr, $validPortMap, '未分配端口');
+        $summary = $this->buildOperationInquiryPortSummaryFromLeadRows($leadRowsArr, $validPortMap, '未指定端口');
 
         $rows = [];
         foreach ((array)($summary['data'] ?? []) as $row) {
@@ -3777,7 +3949,22 @@ class DataStatistics extends Common
             ];
         }
 
-        $ordersForRaw = PhonePrivacyService::maskOrderList((array)$orders);
+        $visibleOrdersForRaw = [];
+        foreach ((array)$orders as $ord) {
+            $splitParts = $service->splitOrderProfit((array)$ord, $adminMapById);
+            $hasVisibleParticipant = false;
+            foreach ($splitParts as $part) {
+                $pName = trim((string)($part['username'] ?? ''));
+                if ($pName !== '' && !isset($excludeMap[$pName])) {
+                    $hasVisibleParticipant = true;
+                    break;
+                }
+            }
+            if ($hasVisibleParticipant) {
+                $visibleOrdersForRaw[] = $ord;
+            }
+        }
+        $ordersForRaw = PhonePrivacyService::maskOrderList($visibleOrdersForRaw);
         $rawRows = [];
         foreach ($ordersForRaw as $r) {
             $jointIds = $service->parseJointPersonIds($r['joint_person'] ?? '');

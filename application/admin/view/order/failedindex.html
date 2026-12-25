@@ -454,7 +454,7 @@
                                                 <select name="source" id="source" lay-search="">
                                                     <option value="">请选择询盘来源</option>
                                                     {volist name='sourceList' id='vo'}
-                                                    <option value="{$vo}">{$vo}</option>
+                                                    <option value="{$vo.value|default=$vo}">{$vo.label|default=$vo}</option>
                                                     {/volist}
                                                 </select>
                                             </div>
@@ -865,7 +865,14 @@
         }
 
         function resetForm() {
-            document.getElementById('searchForm').reset();
+            var formEl = document.getElementById('searchForm');
+            if (formEl) {
+                formEl.reset();
+            }
+            if (typeof layui !== 'undefined' && layui.form) {
+                layui.form.render('select');
+            }
+            $('#searchForm button[lay-filter="LAY-app-contlist-search"]').trigger('click');
         }
     </script>
 

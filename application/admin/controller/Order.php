@@ -7,6 +7,7 @@ use think\facade\Log;
 use think\facade\Request;
 use think\facade\Session;
 use think\Container;
+use app\admin\model\CrmInquiry;
 use app\admin\service\OrderImageService;
 use app\admin\service\OrderService;
 use app\admin\service\OrderExportService;
@@ -492,8 +493,8 @@ class Order extends Common
         }
         $this->assign('orgList', $orgList);
 
-        //查询所有客户来源
-        $sourceList = Db::name('crm_client_status')->distinct(true)->column('status_name');
+        //查询所有客户来源（历史查询：包含启用与已停用来源，停用项标“（已停用）”）
+        $sourceList = $this->getHistorySourceFilterOptions();
         $this->assign('sourceList', $sourceList);
         $this->assign('customer_type', self::CUSTOMER_TYPE);
 
@@ -924,8 +925,8 @@ class Order extends Common
         }
         $this->assign('orgList', $orgList);
 
-        //查询所有客户来源
-        $sourceList = Db::name('crm_client_status')->distinct(true)->column('status_name');
+        //查询所有客户来源（历史查询：包含启用与已停用来源，停用项标“（已停用）”）
+        $sourceList = $this->getHistorySourceFilterOptions();
         $this->assign('sourceList', $sourceList);
         $this->assign('customer_type', self::CUSTOMER_TYPE);
         $this->assignOrderDeleteCapabilities();
@@ -956,7 +957,7 @@ class Order extends Common
             // return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
-        $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assign('sourceList', $this->getHistorySourceFilterOptions());
         $this->assignOrderDeleteCapabilities();
         return $this->fetch();
     }
@@ -987,7 +988,7 @@ class Order extends Common
                 // return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
             }
             $this->assign('customer_type', self::CUSTOMER_TYPE);
-            $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+            $this->assign('sourceList', $this->getHistorySourceFilterOptions());
             $this->assignOrderDeleteCapabilities();
             return $this->fetch();
         }
@@ -1000,7 +1001,7 @@ class Order extends Common
             return $this->collabSearch();
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
-        $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assign('sourceList', $this->getHistorySourceFilterOptions());
         $this->assignOrderDeleteCapabilities();
         return $this->fetch('order/collabindex');
     }
@@ -1042,7 +1043,7 @@ class Order extends Common
             // return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
-        $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assign('sourceList', $this->getHistorySourceFilterOptions());
         return $this->fetch();
     }
     
@@ -1064,7 +1065,7 @@ class Order extends Common
             // return $result = ['code' => 0, 'msg' => '获取成功!', 'data' => $list['data'], 'count' => $list['total'], 'rel' => 1];
         }
         $this->assign('customer_type', self::CUSTOMER_TYPE);
-        $this->assign('sourceList', Db::name('crm_client_status')->distinct(true)->column('status_name'));
+        $this->assign('sourceList', $this->getHistorySourceFilterOptions());
         $this->assignOrderDeleteCapabilities();
         return $this->fetch();
     }
@@ -4490,8 +4491,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
         
         // 兼容旧的时间查询字段（timebucket/at_time），优先使用新的字段
         if (isset($keyword['timebucket']) || isset($keyword['at_time'])) {
@@ -4579,16 +4580,14 @@ class Order extends Common
                 $where[] = ['pr_user', '=', time()];
             } else {
                 $client_where[] = ['pr_user', 'in', $usernames];
-                $client_where[] = ['oper_user', 'in', $usernames];
 
                 $where[] = ['pr_user', 'in', $usernames];
             }
         }
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            //兼容历史数据
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $client_where[] = $this->buildLeadsSourceWhereCondition($sourceName);
         }
         if (isset($keyword['pr_user'])) {
             $where[] = ['pr_user', '=', $keyword['pr_user']];
@@ -4706,6 +4705,55 @@ class Order extends Common
         ];
     }
 
+
+    /**
+     * 历史订单查询下拉：返回全量询盘来源（启用排前，已停用排后并标注“（已停用）”），
+     * 并补齐历史订单中已存在但字典表缺失的快照来源名。
+     *
+     * @return array<int, array{id:int,value:string,label:string,status:int}>
+     */
+    private function getHistorySourceFilterOptions(): array
+    {
+        $historySnapshots = Db::table('crm_client_order')
+            ->where('is_deleted', 0)
+            ->whereNotNull('source')
+            ->where('source', '<>', '')
+            ->distinct(true)
+            ->column('source');
+        return CrmInquiry::listAllForFilter(is_array($historySnapshots) ? $historySnapshots : []);
+    }
+
+    /**
+     * 过滤订单高级查询 keyword，仅剔除空字符串与 null，保留 '0' 与数字 0。
+     *
+     * @param mixed $keyword
+     * @return array
+     */
+    private function filterOrderSearchKeyword($keyword): array
+    {
+        if (!is_array($keyword)) {
+            return [];
+        }
+        return array_filter($keyword, function ($v) {
+            return $v !== '' && $v !== null;
+        });
+    }
+
+    /**
+     * 按询盘来源名称反查 crm_inquiry.id（含已停用 status=1），生成 crm_leads 筛选条件。
+     * 若未匹配到任何渠道 ID，则返回永假条件，避免忽略筛选返回全量询盘。
+     *
+     * @param string $sourceName
+     * @return array
+     */
+    private function buildLeadsSourceWhereCondition(string $sourceName): array
+    {
+        $inquiryIds = CrmInquiry::findIdsByName($sourceName);
+        if (!empty($inquiryIds)) {
+            return ['inquiry_id', 'in', $inquiryIds];
+        }
+        return ['id', '=', 0];
+    }
 
     /**
      * 获取指定字段的总和
@@ -4897,8 +4945,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
 
         $where[] = ['check_status', '=', 2];
         $where[] = ['is_deleted', '=', 0];
@@ -4940,10 +4988,9 @@ class Order extends Common
             $where[] = ['product_name', 'like', "%{$keyword['product_name']}%"];
         }
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            //兼容历史数据
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $client_where[] = $this->buildLeadsSourceWhereCondition($sourceName);
         }
         $list = Db::table('crm_client_order')
             ->where($where)
@@ -5132,8 +5179,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
 
         $where[] = ['check_status', '=', 0];
         if (isset($keyword['order_no'])) $where[] = ['order_no', 'like', "%{$keyword['order_no']}%"];
@@ -5167,10 +5214,9 @@ class Order extends Common
             $where[] = ['product_name', 'like', "%{$keyword['product_name']}%"];
         }
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            //兼容历史数据
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $client_where[] = $this->buildLeadsSourceWhereCondition($sourceName);
         }
         $where[] = ['is_deleted', '=', 0];
         $list = Db::table('crm_client_order')
@@ -6143,8 +6189,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
 
         // 筛选条件复用现有的 keyword 过滤逻辑
         $where[] = ['check_status', '=', 2];
@@ -6303,8 +6349,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
 
         // 表头排序：只允许白名单字段和 asc/desc，否则默认 create_time desc, id desc
         $sortField = input('field/s', '');
@@ -6350,10 +6396,9 @@ class Order extends Common
             $where[] = ['product_name', 'like', "%{$keyword['product_name']}%"];
         }
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            //兼容历史数据
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $client_where[] = $this->buildLeadsSourceWhereCondition($sourceName);
         }
         // 构造基础查询（防御性排除已软删除订单）
         $where[] = ['is_deleted', '=', 0];
@@ -6539,8 +6584,8 @@ class Order extends Common
         $page = input('page') ?? 1;
         $limit = input('limit') ?? config('pageSize');
         $keyword = Request::param('keyword');
-        // 过滤掉 null 元素
-        if ($keyword) $keyword = array_filter($keyword);
+        // 仅过滤空串与 null，保留 '0' 与 0（如 customer_type_flag='0' 公司、金额/利润区间 0）
+        $keyword = $this->filterOrderSearchKeyword($keyword);
 
         $where[] = ['check_status', '=', 3];
         if (isset($keyword['order_no'])) $where[] = ['order_no', 'like', "%{$keyword['order_no']}%"];
@@ -6574,10 +6619,9 @@ class Order extends Common
             $where[] = ['product_name', 'like', "%{$keyword['product_name']}%"];
         }
         if (isset($keyword['source'])) {
-            $where[] = ['source', '=', $keyword['source']];
-            //兼容历史数据
-            $kh_source = strtolower($keyword['source']);
-            $client_where[] = ['kh_status', 'like', "%$kh_source%"];
+            $sourceName = trim((string)$keyword['source']);
+            $where[] = ['source', '=', $sourceName];
+            $client_where[] = $this->buildLeadsSourceWhereCondition($sourceName);
         }
         $where[] = ['is_deleted', '=', 0];
         $metaRows = Db::table('crm_client_order')

@@ -7,6 +7,7 @@ use think\facade\Request;
 use think\Queue; 
 use think\facade\Session;
 use app\admin\model\Admin;
+use app\admin\service\OperatorInquiryScopeService;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class Products extends Common
@@ -584,782 +585,620 @@ class Products extends Common
 
     public function main()
     {
-
         $current_admin = Admin::getMyInfo();
-        $data['org'] = trim($current_admin['org'], $this->org_fgx);
+        $data['org'] = trim((string)($current_admin['org'] ?? ''), $this->org_fgx);
         if (request()->isPost()) {
             $keyword  = Request::param('keyword') ?? [];
             $timebucket = !empty($keyword['timebucket']) ? $keyword['timebucket'] : ($keyword['at_time'] ?? '');
-            
-            // 询盘产品排行 - 通过 inquiry_id 和 port_id 匹配运营人员
-            $oper_prod = $this->getOperProdData($current_admin['org'], $timebucket);
-            
-            // 销售产品排行 - 通过 source 和 source_port 匹配运营人员
-            $order_prod = $this->getOrderProdData($current_admin['org'], $timebucket);
-            
+            $operatorScope = $this->resolveProductAnalysisOperatorScope($current_admin);
+
+            // 询盘产品排行
+            $oper_prod = $this->getOperProdData($current_admin['org'], $timebucket, $operatorScope);
+
+            // 销售产品排行（优先 crm_order_item 明细，兼容无明细历史订单）
+            $order_prod = $this->getOrderProdData($current_admin['org'], $timebucket, $operatorScope);
+
             $data['product_data']['oper_prod'] = $oper_prod;
             $data['product_data']['order_prod'] = $order_prod;
-            $data['product_data'] = array_merge($data['product_data'], $this->productCategoryCount($current_admin['org'], $timebucket));
-            $data['product_data'] = array_merge($data['product_data'], $this->productCountryCount($current_admin['org'], $timebucket));
+            $data['product_data'] = array_merge($data['product_data'], $this->productCategoryCount($current_admin['org'], $timebucket, $operatorScope));
+            $data['product_data'] = array_merge($data['product_data'], $this->productCountryCount($current_admin['org'], $timebucket, $operatorScope));
             $this->assign('data', $data);
             return $this->fetch('main_content');
         }
         $this->assign('data', $data);
         return $this->fetch();
     }
-    
-    // 获取询盘产品排行数据
-    private function getOperProdData($org, $timebucket)
+
+    /**
+     * 解析当前登录人在「产品分析」页面的运营数据范围：
+     * - 超管、产品总监及其他非运营管理角色：返回 null（全局历史统计，不绑定当前活跃运营端口白名单）
+     * - 普通运营人员（group_id = yygid）：复用 OperatorInquiryScopeService（含刘彪整 C 端特例、普通空端口 fail-closed）
+     *
+     * @param array|null $currentAdmin
+     * @return array|null
+     */
+    private function resolveProductAnalysisOperatorScope(?array $currentAdmin = null): ?array
     {
-        // 构建查询条件
+        if ($currentAdmin === null) {
+            $currentAdmin = Admin::getMyInfo();
+        }
+        $adminId = (int)($currentAdmin['admin_id'] ?? session('aid'));
+        $adminInfo = $adminId > 0
+            ? Db::table('admin')->where('admin_id', $adminId)->find()
+            : null;
+        if (!is_array($adminInfo) || empty($adminInfo)) {
+            $adminInfo = is_array($currentAdmin) ? $currentAdmin : [];
+        }
+
+        $groupId = (int)($adminInfo['group_id'] ?? 0);
+        $username = trim((string)($adminInfo['username'] ?? ''));
+        $isSuper = ((int)session('aid') === 1) || ($groupId === 1) || ($username === 'admin');
+        if ($isSuper || $groupId !== (int)$this->yygid) {
+            return null;
+        }
+
+        return OperatorInquiryScopeService::resolveScope($adminInfo);
+    }
+
+    /**
+     * 将运营范围施加到产品分析的 crm_leads 查询（仅运营角色生效；全局视角不加活跃端口白名单）。
+     */
+    private function applyProductAnalysisLeadsScope($query, ?array $operatorScope, string $bindPrefix)
+    {
+        if ($operatorScope === null) {
+            return $query;
+        }
+        return OperatorInquiryScopeService::applyScopeToQuery($query, $operatorScope, 'l', $bindPrefix);
+    }
+
+    /**
+     * 将运营范围施加到产品分析的 crm_client_order 查询（安全参数绑定，不限制 crm_inquiry/port status=0）。
+     */
+    private function applyProductAnalysisOrderScope($query, ?array $operatorScope)
+    {
+        if ($operatorScope === null) {
+            return $query;
+        }
+        $mode = (string)($operatorScope['mode'] ?? 'empty');
+        if ($mode === 'empty') {
+            $query->whereRaw('1 = 0');
+            return $query;
+        }
+
+        $inquiryId = (int)($operatorScope['inquiry_id'] ?? 0);
+        if ($inquiryId <= 0) {
+            $query->whereRaw('1 = 0');
+            return $query;
+        }
+
+        $inquiryName = trim((string)Db::table('crm_inquiry')->where('id', '=', $inquiryId)->value('inquiry_name'));
+        if ($inquiryName === '') {
+            $query->whereRaw('1 = 0');
+            return $query;
+        }
+
+        if ($mode === 'whole_channel') {
+            // 刘彪 C 端整渠道特例：仅限定渠道名称，不限 source_port（含已分配、未分配及空端口）
+            $query->where('o.source', '=', $inquiryName);
+            return $query;
+        }
+
+        if ($mode === 'channel_ports') {
+            $portIds = isset($operatorScope['port_ids']) && is_array($operatorScope['port_ids']) ? $operatorScope['port_ids'] : [];
+            $cleanPortIds = [];
+            foreach ($portIds as $pid) {
+                $pidInt = (int)$pid;
+                if ($pidInt > 0) {
+                    $cleanPortIds[$pidInt] = $pidInt;
+                }
+            }
+            if (empty($cleanPortIds)) {
+                $query->whereRaw('1 = 0');
+                return $query;
+            }
+            $portNames = Db::table('crm_inquiry_port')
+                ->where('inquiry_id', '=', $inquiryId)
+                ->where('id', 'in', array_values($cleanPortIds))
+                ->column('port_name');
+            $cleanPortNames = [];
+            foreach ((array)$portNames as $pn) {
+                $pn = trim((string)$pn);
+                if ($pn !== '') {
+                    $cleanPortNames[$pn] = $pn;
+                }
+            }
+            if (empty($cleanPortNames)) {
+                $query->whereRaw('1 = 0');
+                return $query;
+            }
+            $query->where('o.source', '=', $inquiryName)
+                ->where('o.source_port', 'in', array_values($cleanPortNames));
+            return $query;
+        }
+
+        $query->whereRaw('1 = 0');
+        return $query;
+    }
+
+    /**
+     * 规范化产品数量显示（整数返回 int，小数保留两位）。
+     */
+    private function normalizeProductQty($qty)
+    {
+        $f = (float)$qty;
+        if (abs($f - round($f)) < 0.00001) {
+            return (int)round($f);
+        }
+        return round($f, 2);
+    }
+
+    /**
+     * 构建历史无明细订单的确定性产品名 -> 唯一厂家名映射（同名多厂家不强行归属，防止重复放大）。
+     *
+     * @return array<string, string>
+     */
+    private function buildUniqueProductNameToCategoryMap(): array
+    {
+        $rows = Db::table('crm_products')
+            ->alias('p')
+            ->leftJoin('crm_product_category c', 'p.category_id = c.id')
+            ->field('p.product_name, c.category_name')
+            ->select();
+        $candidates = [];
+        foreach ((array)$rows as $row) {
+            $pname = trim((string)($row['product_name'] ?? ''));
+            $cname = trim((string)($row['category_name'] ?? ''));
+            if ($pname === '' || $cname === '') {
+                continue;
+            }
+            $candidates[$pname][$cname] = true;
+        }
+        $uniqueMap = [];
+        foreach ($candidates as $pname => $catSet) {
+            if (count($catSet) === 1) {
+                $uniqueMap[$pname] = (string)array_key_first($catSet);
+            }
+        }
+        return $uniqueMap;
+    }
+
+    /**
+     * 组合订单地区展示名称（保持原 province + city 优先，其次 country 口径）。
+     */
+    private function formatOrderRegionDisplay($province, $city, $country): string
+    {
+        $province = trim((string)($province ?? ''));
+        $city = trim((string)($city ?? ''));
+        $country = trim((string)($country ?? ''));
+        if ($province !== '' && $city !== '') {
+            return $province . ' ' . $city;
+        }
+        if ($country !== '') {
+            return $country;
+        }
+        return '';
+    }
+
+    // 获取询盘产品排行数据
+    private function getOperProdData($org, $timebucket, ?array $operatorScope = null)
+    {
         $l_where = [['l.status', '=', 1]];
         if (!empty($timebucket)) {
             $l_where[] = $this->getClientimeWhere($timebucket, 'l');
         }
-        
-        // 获取所有运营人员的 inquiry_id 和 port_id
-        $yy_admins = Db::table('admin')
-            ->where($this->getOrgWhere($org))
-            ->where('is_open', '=', 1)
-            ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
-            ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->field('inquiry_id,port_id')
-            ->select();
-        
-        // 构建查询
+
+        // 不在 LEFT JOIN 后加 WHERE p.is_deleted = 0，保留历史已软删除产品的询盘统计
         $query = Db::table('crm_leads')
             ->alias('l')
-            ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
+            ->leftJoin('crm_products p', 'l.product_name = p.id')
             ->where($l_where)
             ->where('l.product_name', '<>', '')
-            ->where('l.product_name', '<>', null)
-            ->where('p.is_deleted', 0); // soft delete by is_deleted: 排除已删除产品
-        
-        // 如果有运营人员，添加运营人员匹配条件；否则查询所有数据
-        if (!empty($yy_admins)) {
-            $yy_conditions = [];
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                $port_conditions = [];
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                    }
-                }
-                
-                if (!empty($port_conditions)) {
-                    $yy_conditions[] = "(l.inquiry_id = '{$admin_inquiry_id}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-            
-            if (!empty($yy_conditions)) {
-                $yy_where_raw = '(' . implode(' OR ', $yy_conditions) . ')';
-                $query->whereRaw($yy_where_raw);
-            }
-        }
-        
-        // 查询询盘产品数据，通过 JOIN crm_products 获取产品名称
-        $result = $query->group('IFNULL(p.product_name, l.product_name)')
-            ->field('IFNULL(p.product_name, l.product_name) as product_name,count(l.id) as count')
+            ->whereNotNull('l.product_name');
+
+        $this->applyProductAnalysisLeadsScope($query, $operatorScope, 'prod_oper_rank');
+
+        $prodNameExpr = "IFNULL(NULLIF(TRIM(p.product_name), ''), TRIM(l.product_name))";
+        $result = $query->group($prodNameExpr)
+            ->field($prodNameExpr . ' as product_name, count(l.id) as count')
             ->order('count', 'desc')
             ->select();
-        
+
         return $result ?: [];
     }
-    
-    // 获取销售产品排行数据
-    private function getOrderProdData($org, $timebucket)
+
+    // 获取销售产品排行数据（优先 crm_order_item 明细按 qty 统计，兼容历史无明细订单）
+    private function getOrderProdData($org, $timebucket, ?array $operatorScope = null)
     {
-        // 构建查询条件
-        $o_where = [];
+        $o_where = [
+            ['o.check_status', '=', 2],
+            ['o.is_deleted', '=', 0],
+        ];
         if (!empty($timebucket)) {
-            $o_where[] = $this->buildTimeWhere($timebucket, 'order_time');
+            $o_where[] = $this->buildTimeWhere($timebucket, 'o.order_time');
         }
-        
-        // 获取所有运营人员的 inquiry_id 和 port_id
-        $yy_admins = Db::table('admin')
-            ->where($this->getOrgWhere($org))
-            ->where('is_open', '=', 1)
-            ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
-            ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->field('inquiry_id,port_id')
-            ->select();
-        
-        // 构建运营人员匹配条件（如果有运营人员）
-        $yy_where_raw = null;
-        if (!empty($yy_admins)) {
-            $yy_conditions = [];
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                // 获取该渠道下所有端口的名称列表
-                $port_names = [];
-                $inquiry_name = '';
-                $inquiry_info = Db::table('crm_inquiry')
-                    ->where('id', $admin_inquiry_id)
-                    ->field('inquiry_name')
-                    ->find();
-                if ($inquiry_info) {
-                    $inquiry_name = addslashes($inquiry_info['inquiry_name']);
-                }
-                
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_info = Db::table('crm_inquiry_port')
-                            ->where('id', $port_id)
-                            ->where('inquiry_id', $admin_inquiry_id)
-                            ->field('port_name')
-                            ->find();
-                        if ($port_info && !empty($port_info['port_name'])) {
-                            $port_names[] = addslashes($port_info['port_name']);
-                        }
-                    }
-                }
-                
-                if (!empty($inquiry_name) && !empty($port_names)) {
-                    $port_conditions = [];
-                    foreach ($port_names as $port_name) {
-                        $port_conditions[] = "o.source_port = '{$port_name}'";
-                    }
-                    $yy_conditions[] = "(o.source = '{$inquiry_name}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-            
-            if (!empty($yy_conditions)) {
-                $yy_where_raw = '(' . implode(' OR ', $yy_conditions) . ')';
-            }
-        }
-        
-        // 查询销售产品数据
-        // 先查询 crm_client_order 中 product_name 不为空的记录
-        $query1 = Db::table('crm_client_order')
+
+        $prodNameExpr = "COALESCE(NULLIF(TRIM(oi.product_name), ''), NULLIF(TRIM(p.product_name), ''), '未识别历史产品')";
+        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+
+        // 1) 优先按 crm_order_item 明细统计（按 PK 关联 crm_products，避免同名不同供应商重复放大）
+        $queryItems = Db::table('crm_client_order')
             ->alias('o')
-            ->where('o.is_deleted', 0)
-            ->where($o_where)
-            ->where('o.product_name', '<>', '')
-            ->where('o.product_name', '<>', null);
-        
-        if ($yy_where_raw) {
-            $query1->whereRaw($yy_where_raw);
-        }
-        
-        $result1 = $query1->group('o.product_name')
-            ->field('o.product_name,count(o.id) as count')
+            ->join('crm_order_item oi', 'o.id = oi.order_id')
+            ->leftJoin('crm_products p', 'oi.product_id = p.id')
+            ->where($o_where);
+        $this->applyProductAnalysisOrderScope($queryItems, $operatorScope);
+        $itemRows = $queryItems
+            ->group($prodNameExpr)
+            ->field($prodNameExpr . ' as product_name, ' . $qtyExpr . ' as count')
             ->select();
-        
-        // 再查询 crm_order_item 中 product_name 不为空的记录（当 crm_client_order.product_name 为空时）
-        $query2 = Db::table('crm_client_order')
+
+        // 2) 兼容无任何明细行的历史有效订单（不得重复统计已有明细的订单）
+        $legacyNameExpr = "COALESCE(NULLIF(TRIM(o.product_name), ''), '未识别历史产品')";
+        $queryLegacy = Db::table('crm_client_order')
             ->alias('o')
-            ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
-            ->where('o.is_deleted', 0)
             ->where($o_where)
-            ->where(function($query) {
-                $query->where('o.product_name', '=', '')
-                    ->whereOr('o.product_name', '=', null);
-            })
-            ->where('oi.product_name', '<>', '')
-            ->where('oi.product_name', '<>', null);
-        
-        if ($yy_where_raw) {
-            $query2->whereRaw($yy_where_raw);
-        }
-        
-        $result2 = $query2->group('oi.product_name')
-            ->field('oi.product_name,count(o.id) as count')
+            ->whereRaw('NOT EXISTS (SELECT 1 FROM crm_order_item oi2 WHERE oi2.order_id = o.id)');
+        $this->applyProductAnalysisOrderScope($queryLegacy, $operatorScope);
+        $legacyRows = $queryLegacy
+            ->group($legacyNameExpr)
+            ->field($legacyNameExpr . ' as product_name, COUNT(o.id) as count')
             ->select();
-        
-        // 合并结果
+
         $merged = [];
-        foreach ($result1 as $item) {
-            $product_name = $item['product_name'];
+        foreach ((array)$itemRows as $item) {
+            $product_name = trim((string)($item['product_name'] ?? ''));
+            if ($product_name === '') {
+                $product_name = '未识别历史产品';
+            }
             if (!isset($merged[$product_name])) {
                 $merged[$product_name] = ['product_name' => $product_name, 'count' => 0];
             }
-            $merged[$product_name]['count'] += $item['count'];
+            $merged[$product_name]['count'] += (float)($item['count'] ?? 0);
         }
-        
-        foreach ($result2 as $item) {
-            $product_name = $item['product_name'];
+        foreach ((array)$legacyRows as $item) {
+            $product_name = trim((string)($item['product_name'] ?? ''));
+            if ($product_name === '') {
+                $product_name = '未识别历史产品';
+            }
             if (!isset($merged[$product_name])) {
                 $merged[$product_name] = ['product_name' => $product_name, 'count' => 0];
             }
-            $merged[$product_name]['count'] += $item['count'];
+            $merged[$product_name]['count'] += (float)($item['count'] ?? 0);
         }
-        
-        // 转换为数组并按数量排序
-        $result = array_values($merged);
-        usort($result, function($a, $b) {
-            return $b['count'] - $a['count'];
+
+        $result = [];
+        foreach ($merged as $row) {
+            $row['count'] = $this->normalizeProductQty($row['count']);
+            $result[] = $row;
+        }
+
+        usort($result, function ($a, $b) {
+            if ((float)$b['count'] !== (float)$a['count']) {
+                return (float)$b['count'] <=> (float)$a['count'];
+            }
+            return strcmp((string)$a['product_name'], (string)$b['product_name']);
         });
-        
+
         return $result;
     }
 
-
-    //统计数据时数据库同一组织下不能存在相同名称的产品名称或者分类名称，否则统计数据会不准
-    //产品按分类统计
-    public function productCategoryCount($org, $timebucket)
+    // 产品按厂家/分类统计
+    public function productCategoryCount($org, $timebucket, ?array $operatorScope = null)
     {
-        // 构建查询条件
+        if (func_num_args() < 3) {
+            $operatorScope = $this->resolveProductAnalysisOperatorScope();
+        }
+
         $l_where = [['l.status', '=', 1]];
         if (!empty($timebucket)) {
             $l_where[] = $this->getClientimeWhere($timebucket, 'l');
         }
-        
-        $o_where = [];
+
+        $o_where = [
+            ['o.check_status', '=', 2],
+            ['o.is_deleted', '=', 0],
+        ];
         if (!empty($timebucket)) {
-            $o_where[] = $this->buildTimeWhere($timebucket, 'order_time');
+            $o_where[] = $this->buildTimeWhere($timebucket, 'o.order_time');
         }
-        
-        // 获取所有运营人员
-        $yy_admins = Db::table('admin')
-            ->where($this->getOrgWhere($org))
-            ->where('is_open', '=', 1)
-            ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
-            ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->field('inquiry_id,port_id')
-            ->select();
-        
-        // 构建询盘产品匹配条件
-        $yy_conditions_oper = [];
-        if (!empty($yy_admins)) {
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                $port_conditions = [];
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                    }
-                }
-                
-                if (!empty($port_conditions)) {
-                    $yy_conditions_oper[] = "(l.inquiry_id = '{$admin_inquiry_id}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-        }
-        
-        // 构建订单产品匹配条件
-        $yy_conditions_order = [];
-        if (!empty($yy_admins)) {
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                $port_names = [];
-                $inquiry_name = '';
-                $inquiry_info = Db::table('crm_inquiry')
-                    ->where('id', $admin_inquiry_id)
-                    ->field('inquiry_name')
-                    ->find();
-                if ($inquiry_info) {
-                    $inquiry_name = addslashes($inquiry_info['inquiry_name']);
-                }
-                
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_info = Db::table('crm_inquiry_port')
-                            ->where('id', $port_id)
-                            ->where('inquiry_id', $admin_inquiry_id)
-                            ->field('port_name')
-                            ->find();
-                        if ($port_info && !empty($port_info['port_name'])) {
-                            $port_names[] = addslashes($port_info['port_name']);
-                        }
-                    }
-                }
-                
-                if (!empty($inquiry_name) && !empty($port_names)) {
-                    $port_conditions = [];
-                    foreach ($port_names as $port_name) {
-                        $port_conditions[] = "o.source_port = '{$port_name}'";
-                    }
-                    $yy_conditions_order[] = "(o.source = '{$inquiry_name}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-        }
-        
-        //询盘产品按分类统计
-        $oper_prod_category = [];
-        $query_oper = Db::table('crm_leads l')
-            ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
+
+        // 1) 询盘产品厂家汇总（移除 p.is_deleted=0 与 c.is_deleted=0，避免 LEFT JOIN 退化丢失历史数据）
+        $operCatExpr = "COALESCE(NULLIF(TRIM(c.category_name), ''), '未识别历史厂家')";
+        $query_oper = Db::table('crm_leads')
+            ->alias('l')
+            ->leftJoin('crm_products p', 'l.product_name = p.id')
+            ->leftJoin('crm_product_category c', 'p.category_id = c.id')
             ->where($l_where)
             ->where('l.product_name', '<>', '')
-            ->where('l.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if (!empty($yy_conditions_oper)) {
-            $yy_where_raw = '(' . implode(' OR ', $yy_conditions_oper) . ')';
-            $query_oper->whereRaw($yy_where_raw);
-        }
-        
-        $oper_prod_category = $query_oper->group('c.category_name')
-            ->field('c.category_name,count(*) as count')
-            ->order('c.category_name', 'asc')
+            ->whereNotNull('l.product_name');
+        $this->applyProductAnalysisLeadsScope($query_oper, $operatorScope, 'prod_oper_cat');
+
+        $oper_prod_category = $query_oper
+            ->group($operCatExpr)
+            ->field($operCatExpr . ' as category_name, count(l.id) as count')
             ->order('count', 'desc')
+            ->order('category_name', 'asc')
             ->select();
-        
-        //订单产品按分类统计
-        $order_prod_category = [];
-        $yy_where_raw_order = null;
-        if (!empty($yy_conditions_order)) {
-            $yy_where_raw_order = '(' . implode(' OR ', $yy_conditions_order) . ')';
-        }
-        
-        // 先查询 crm_client_order 中 product_name 不为空的记录
-        $query1 = Db::table('crm_client_order o')
-            ->join('crm_products p', 'o.product_name = p.product_name', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
-            ->where('o.is_deleted', 0)
+
+        // 2) 销售产品厂家汇总（优先 crm_order_item 明细 + 主键关联厂家，兼容无明细历史订单）
+        $orderCatExpr = "COALESCE(NULLIF(TRIM(oi.supplier_name), ''), NULLIF(TRIM(c.category_name), ''), '未识别历史厂家')";
+        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+
+        $queryItems = Db::table('crm_client_order')
+            ->alias('o')
+            ->join('crm_order_item oi', 'o.id = oi.order_id')
+            ->leftJoin('crm_products p', 'oi.product_id = p.id')
+            ->leftJoin('crm_product_category c', 'COALESCE(NULLIF(oi.supplier_id, 0), p.category_id) = c.id')
+            ->where($o_where);
+        $this->applyProductAnalysisOrderScope($queryItems, $operatorScope);
+        $itemRows = $queryItems
+            ->group($orderCatExpr)
+            ->field($orderCatExpr . ' as category_name, ' . $qtyExpr . ' as count')
+            ->select();
+
+        // 历史无明细订单兜底（确定性唯一匹配，禁止非唯一产品名 SQL JOIN 放大计数）
+        $queryLegacy = Db::table('crm_client_order')
+            ->alias('o')
             ->where($o_where)
-            ->where('o.product_name', '<>', '')
-            ->where('o.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if ($yy_where_raw_order) {
-            $query1->whereRaw($yy_where_raw_order);
-        }
-        
-        $result1 = $query1->group('c.category_name')
-            ->field('c.category_name,count(*) as count')
-            ->select();
-        
-        // 再查询 crm_order_item 中的记录
-        $query2 = Db::table('crm_client_order o')
-            ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
-            ->join('crm_products p', 'oi.product_name = p.product_name', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
-            ->where('o.is_deleted', 0)
-            ->where($o_where)
-            ->where(function($query) {
-                $query->where('o.product_name', '=', '')
-                    ->whereOr('o.product_name', '=', null);
-            })
-            ->where('oi.product_name', '<>', '')
-            ->where('oi.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if ($yy_where_raw_order) {
-            $query2->whereRaw($yy_where_raw_order);
-        }
-        
-        $result2 = $query2->group('c.category_name')
-            ->field('c.category_name,count(*) as count')
-            ->select();
-        
-        // 合并结果
+            ->whereRaw('NOT EXISTS (SELECT 1 FROM crm_order_item oi2 WHERE oi2.order_id = o.id)');
+        $this->applyProductAnalysisOrderScope($queryLegacy, $operatorScope);
+        $legacyRows = $queryLegacy->field('o.product_name')->select();
+
         $merged = [];
-        foreach ($result1 as $item) {
-            $category_name = $item['category_name'];
+        foreach ((array)$itemRows as $item) {
+            $category_name = trim((string)($item['category_name'] ?? ''));
+            if ($category_name === '') {
+                $category_name = '未识别历史厂家';
+            }
             if (!isset($merged[$category_name])) {
                 $merged[$category_name] = ['category_name' => $category_name, 'count' => 0];
             }
-            $merged[$category_name]['count'] += $item['count'];
+            $merged[$category_name]['count'] += (float)($item['count'] ?? 0);
         }
-        
-        foreach ($result2 as $item) {
-            $category_name = $item['category_name'];
-            if (!isset($merged[$category_name])) {
-                $merged[$category_name] = ['category_name' => $category_name, 'count' => 0];
+
+        if (!empty($legacyRows)) {
+            $uniqueProdCatMap = $this->buildUniqueProductNameToCategoryMap();
+            foreach ((array)$legacyRows as $legacy) {
+                $pname = trim((string)($legacy['product_name'] ?? ''));
+                $category_name = ($pname !== '' && isset($uniqueProdCatMap[$pname]))
+                    ? $uniqueProdCatMap[$pname]
+                    : '未识别历史厂家';
+                if (!isset($merged[$category_name])) {
+                    $merged[$category_name] = ['category_name' => $category_name, 'count' => 0];
+                }
+                $merged[$category_name]['count'] += 1;
             }
-            $merged[$category_name]['count'] += $item['count'];
         }
-        
-        // 转换为数组并按数量排序
-        $order_prod_category = array_values($merged);
-        usort($order_prod_category, function($a, $b) {
-            if ($a['category_name'] == $b['category_name']) {
-                return $b['count'] - $a['count'];
+
+        $order_prod_category = [];
+        foreach ($merged as $row) {
+            $row['count'] = $this->normalizeProductQty($row['count']);
+            $order_prod_category[] = $row;
+        }
+        usort($order_prod_category, function ($a, $b) {
+            if ((float)$b['count'] !== (float)$a['count']) {
+                return (float)$b['count'] <=> (float)$a['count'];
             }
-            return strcmp($a['category_name'], $b['category_name']);
+            return strcmp((string)$a['category_name'], (string)$b['category_name']);
         });
-        
-        return ['oper_prod_category' => $oper_prod_category ?: [], 'order_prod_category' => $order_prod_category ?: []];
+
+        return [
+            'oper_prod_category' => $oper_prod_category ?: [],
+            'order_prod_category' => $order_prod_category ?: [],
+        ];
     }
 
-    //产品按国家统计
-    public function productCountryCount($org, $timebucket)
+    // 产品按地区/国家统计
+    public function productCountryCount($org, $timebucket, ?array $operatorScope = null)
     {
-        // 构建查询条件
+        if (func_num_args() < 3) {
+            $operatorScope = $this->resolveProductAnalysisOperatorScope();
+        }
+
         $l_where = [['l.status', '=', 1]];
         if (!empty($timebucket)) {
             $l_where[] = $this->getClientimeWhere($timebucket, 'l');
         }
-        
-        $o_where = [];
+
+        $o_where = [
+            ['o.check_status', '=', 2],
+            ['o.is_deleted', '=', 0],
+        ];
         if (!empty($timebucket)) {
-            $o_where[] = $this->buildTimeWhere($timebucket, 'order_time');
+            $o_where[] = $this->buildTimeWhere($timebucket, 'o.order_time');
         }
-        
-        // 获取所有运营人员
-        $yy_admins = Db::table('admin')
-            ->where($this->getOrgWhere($org))
-            ->where('is_open', '=', 1)
-            ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
-            ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->field('inquiry_id,port_id')
-            ->select();
-        
-        // 构建询盘产品匹配条件
-        $yy_conditions_oper = [];
-        if (!empty($yy_admins)) {
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                $port_conditions = [];
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                    }
-                }
-                
-                if (!empty($port_conditions)) {
-                    $yy_conditions_oper[] = "(l.inquiry_id = '{$admin_inquiry_id}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-        }
-        
-        // 构建订单产品匹配条件
-        $yy_conditions_order = [];
-        if (!empty($yy_admins)) {
-            foreach ($yy_admins as $admin) {
-                $admin_inquiry_id = $admin['inquiry_id'];
-                $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-                
-                if (empty($admin_port_ids)) continue;
-                
-                $port_names = [];
-                $inquiry_name = '';
-                $inquiry_info = Db::table('crm_inquiry')
-                    ->where('id', $admin_inquiry_id)
-                    ->field('inquiry_name')
-                    ->find();
-                if ($inquiry_info) {
-                    $inquiry_name = addslashes($inquiry_info['inquiry_name']);
-                }
-                
-                foreach ($admin_port_ids as $port_id) {
-                    $port_id = trim($port_id);
-                    if ($port_id) {
-                        $port_info = Db::table('crm_inquiry_port')
-                            ->where('id', $port_id)
-                            ->where('inquiry_id', $admin_inquiry_id)
-                            ->field('port_name')
-                            ->find();
-                        if ($port_info && !empty($port_info['port_name'])) {
-                            $port_names[] = addslashes($port_info['port_name']);
-                        }
-                    }
-                }
-                
-                if (!empty($inquiry_name) && !empty($port_names)) {
-                    $port_conditions = [];
-                    foreach ($port_names as $port_name) {
-                        $port_conditions[] = "o.source_port = '{$port_name}'";
-                    }
-                    $yy_conditions_order[] = "(o.source = '{$inquiry_name}' AND (" . implode(' OR ', $port_conditions) . "))";
-                }
-            }
-        }
-        
-        //询盘产品按国家统计
-        $oper_prod_country = [];
-        $query_oper = Db::table('crm_leads l')
-            ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
+
+        // 1) 询盘产品按地区统计
+        $operProdExpr = "IFNULL(NULLIF(TRIM(p.product_name), ''), TRIM(l.product_name))";
+        $query_oper = Db::table('crm_leads')
+            ->alias('l')
+            ->leftJoin('crm_products p', 'l.product_name = p.id')
             ->where($l_where)
             ->where('l.product_name', '<>', '')
-            ->where('l.product_name', '<>', null)
+            ->whereNotNull('l.product_name')
             ->where('l.xs_area', '<>', '')
-            ->where('p.is_deleted', 0); // soft delete by is_deleted: 排除已删除产品
-        
-        if (!empty($yy_conditions_oper)) {
-            $yy_where_raw = '(' . implode(' OR ', $yy_conditions_oper) . ')';
-            $query_oper->whereRaw($yy_where_raw);
-        }
-        
-        $oper_prod_country = $query_oper->group('IFNULL(p.product_name, l.product_name),l.xs_area')
-            ->field('IFNULL(p.product_name, l.product_name) as product_name,l.xs_area as country,count(*) as count')
+            ->whereNotNull('l.xs_area');
+        $this->applyProductAnalysisLeadsScope($query_oper, $operatorScope, 'prod_oper_area');
+
+        $oper_prod_country = $query_oper
+            ->group($operProdExpr . ', l.xs_area')
+            ->field($operProdExpr . ' as product_name, l.xs_area as country, count(l.id) as count')
             ->order('product_name', 'asc')
             ->order('count', 'desc')
             ->select();
 
-        //询盘产品分类按国家统计
-        $oper_prod_category_country = [];
-        $query_oper_cat = Db::table('crm_leads l')
-            ->join('crm_products p', 'l.product_name = p.id', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
+        // 2) 询盘产品厂家按地区统计
+        $operCatExpr = "COALESCE(NULLIF(TRIM(c.category_name), ''), '未识别历史厂家')";
+        $query_oper_cat = Db::table('crm_leads')
+            ->alias('l')
+            ->leftJoin('crm_products p', 'l.product_name = p.id')
+            ->leftJoin('crm_product_category c', 'p.category_id = c.id')
             ->where($l_where)
             ->where('l.product_name', '<>', '')
-            ->where('l.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
+            ->whereNotNull('l.product_name')
             ->where('l.xs_area', '<>', '')
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if (!empty($yy_conditions_oper)) {
-            $yy_where_raw = '(' . implode(' OR ', $yy_conditions_oper) . ')';
-            $query_oper_cat->whereRaw($yy_where_raw);
-        }
-        
-        $oper_prod_category_country = $query_oper_cat->group('c.category_name,l.xs_area')
-            ->field('c.category_name,l.xs_area as country,count(*) as count')
-            ->order('c.category_name', 'asc')
+            ->whereNotNull('l.xs_area');
+        $this->applyProductAnalysisLeadsScope($query_oper_cat, $operatorScope, 'prod_oper_cat_area');
+
+        $oper_prod_category_country = $query_oper_cat
+            ->group($operCatExpr . ', l.xs_area')
+            ->field($operCatExpr . ' as category_name, l.xs_area as country, count(l.id) as count')
+            ->order('category_name', 'asc')
             ->order('count', 'desc')
             ->select();
 
-        //订单产品按国家统计（使用省市二级联动数据）
-        $order_prod_country = [];
-        $yy_where_raw_order = null;
-        if (!empty($yy_conditions_order)) {
-            $yy_where_raw_order = '(' . implode(' OR ', $yy_conditions_order) . ')';
-        }
-        
-        // 先查询 crm_client_order 中 product_name 不为空的记录
-        // 查询province、city和country字段，在PHP层面组合
-        $query1 = Db::table('crm_client_order o')
-            ->where('o.is_deleted', 0)
-            ->where($o_where)
-            ->where('o.product_name', '<>', '')
-            ->where('o.product_name', '<>', null)
-            ->where(function($query) {
-                $query->where(function($q) {
-                    $q->where('o.province', '<>', '')
-                      ->where('o.province', '<>', null)
-                      ->where('o.city', '<>', '')
-                      ->where('o.city', '<>', null);
-                })->whereOr(function($q) {
-                    $q->where('o.country', '<>', '')
-                      ->where('o.country', '<>', null);
-                });
+        // 3) 订单产品按地区统计（优先 crm_order_item 明细 + qty，兼容历史无明细订单）
+        $regionFilter = function ($query) {
+            $query->where(function ($q) {
+                $q->where('o.province', '<>', '')
+                    ->whereNotNull('o.province')
+                    ->where('o.city', '<>', '')
+                    ->whereNotNull('o.city');
+            })->whereOr(function ($q) {
+                $q->where('o.country', '<>', '')
+                    ->whereNotNull('o.country');
             });
-        
-        if ($yy_where_raw_order) {
-            $query1->whereRaw($yy_where_raw_order);
-        }
-        
-        $result1 = $query1->field('o.product_name, o.province, o.city, o.country, count(*) as count')
-            ->group('o.product_name, o.province, o.city, o.country')
-            ->select();
-        
-        // 再查询 crm_order_item 中的记录
-        $query2 = Db::table('crm_client_order o')
-            ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
-            ->where('o.is_deleted', 0)
+        };
+
+        $orderProdExpr = "COALESCE(NULLIF(TRIM(oi.product_name), ''), NULLIF(TRIM(p.product_name), ''), '未识别历史产品')";
+        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+
+        $queryItemsCountry = Db::table('crm_client_order')
+            ->alias('o')
+            ->join('crm_order_item oi', 'o.id = oi.order_id')
+            ->leftJoin('crm_products p', 'oi.product_id = p.id')
             ->where($o_where)
-            ->where(function($query) {
-                $query->where('o.product_name', '=', '')
-                    ->whereOr('o.product_name', '=', null);
-            })
-            ->where('oi.product_name', '<>', '')
-            ->where('oi.product_name', '<>', null)
-            ->where(function($query) {
-                $query->where(function($q) {
-                    $q->where('o.province', '<>', '')
-                      ->where('o.province', '<>', null)
-                      ->where('o.city', '<>', '')
-                      ->where('o.city', '<>', null);
-                })->whereOr(function($q) {
-                    $q->where('o.country', '<>', '')
-                      ->where('o.country', '<>', null);
-                });
-            });
-        
-        if ($yy_where_raw_order) {
-            $query2->whereRaw($yy_where_raw_order);
-        }
-        
-        $result2 = $query2->field('oi.product_name, o.province, o.city, o.country, count(*) as count')
-            ->group('oi.product_name, o.province, o.city, o.country')
+            ->where($regionFilter);
+        $this->applyProductAnalysisOrderScope($queryItemsCountry, $operatorScope);
+        $itemCountryRows = $queryItemsCountry
+            ->field($orderProdExpr . ' as product_name, o.province, o.city, o.country, ' . $qtyExpr . ' as count')
+            ->group($orderProdExpr . ', o.province, o.city, o.country')
             ->select();
-        
-        // 合并结果，在PHP层面组合省市
+
+        $legacyProdExpr = "COALESCE(NULLIF(TRIM(o.product_name), ''), '未识别历史产品')";
+        $queryLegacyCountry = Db::table('crm_client_order')
+            ->alias('o')
+            ->where($o_where)
+            ->whereRaw('NOT EXISTS (SELECT 1 FROM crm_order_item oi2 WHERE oi2.order_id = o.id)')
+            ->where($regionFilter);
+        $this->applyProductAnalysisOrderScope($queryLegacyCountry, $operatorScope);
+        $legacyCountryRows = $queryLegacyCountry
+            ->field($legacyProdExpr . ' as product_name, o.province, o.city, o.country, COUNT(o.id) as count')
+            ->group($legacyProdExpr . ', o.province, o.city, o.country')
+            ->select();
+
         $merged = [];
-        foreach ($result1 as $item) {
-            // 组合省市：如果有province和city，则组合为"省份 城市"，否则使用country
-            $region = '';
-            if (!empty($item['province']) && !empty($item['city'])) {
-                $region = trim($item['province']) . ' ' . trim($item['city']);
-            } elseif (!empty($item['country'])) {
-                $region = $item['country'];
-            } else {
-                continue; // 跳过没有地区信息的记录
+        foreach (array_merge((array)$itemCountryRows, (array)$legacyCountryRows) as $item) {
+            $region = $this->formatOrderRegionDisplay($item['province'] ?? '', $item['city'] ?? '', $item['country'] ?? '');
+            if ($region === '') {
+                continue;
             }
-            
-            $key = $item['product_name'] . '|' . $region;
+            $pname = trim((string)($item['product_name'] ?? ''));
+            if ($pname === '') {
+                $pname = '未识别历史产品';
+            }
+            $key = $pname . '|' . $region;
             if (!isset($merged[$key])) {
                 $merged[$key] = [
-                    'product_name' => $item['product_name'],
+                    'product_name' => $pname,
                     'country' => $region,
-                    'count' => 0
+                    'count' => 0,
                 ];
             }
-            $merged[$key]['count'] += $item['count'];
+            $merged[$key]['count'] += (float)($item['count'] ?? 0);
         }
-        
-        foreach ($result2 as $item) {
-            // 组合省市：如果有province和city，则组合为"省份 城市"，否则使用country
-            $region = '';
-            if (!empty($item['province']) && !empty($item['city'])) {
-                $region = trim($item['province']) . ' ' . trim($item['city']);
-            } elseif (!empty($item['country'])) {
-                $region = $item['country'];
-            } else {
-                continue; // 跳过没有地区信息的记录
-            }
-            
-            $key = $item['product_name'] . '|' . $region;
-            if (!isset($merged[$key])) {
-                $merged[$key] = [
-                    'product_name' => $item['product_name'],
-                    'country' => $region,
-                    'count' => 0
-                ];
-            }
-            $merged[$key]['count'] += $item['count'];
+
+        $order_prod_country = [];
+        foreach ($merged as $row) {
+            $row['count'] = $this->normalizeProductQty($row['count']);
+            $order_prod_country[] = $row;
         }
-        
-        // 转换为数组并按产品名称和数量排序
-        $order_prod_country = array_values($merged);
-        usort($order_prod_country, function($a, $b) {
-            if ($a['product_name'] == $b['product_name']) {
-                return $b['count'] - $a['count'];
+        usort($order_prod_country, function ($a, $b) {
+            if ($a['product_name'] === $b['product_name']) {
+                return (float)$b['count'] <=> (float)$a['count'];
             }
-            return strcmp($a['product_name'], $b['product_name']);
+            return strcmp((string)$a['product_name'], (string)$b['product_name']);
         });
-        
-        //订单产品分类按国家统计
-        $order_prod_category_country = [];
-        
-        // 先查询 crm_client_order 中 product_name 不为空的记录
-        $query_cat1 = Db::table('crm_client_order o')
-            ->join('crm_products p', 'o.product_name = p.product_name', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
-            ->where('o.is_deleted', 0)
+
+        // 4) 订单产品厂家按地区统计
+        $orderCatExpr = "COALESCE(NULLIF(TRIM(oi.supplier_name), ''), NULLIF(TRIM(c.category_name), ''), '未识别历史厂家')";
+        $queryCatItems = Db::table('crm_client_order')
+            ->alias('o')
+            ->join('crm_order_item oi', 'o.id = oi.order_id')
+            ->leftJoin('crm_products p', 'oi.product_id = p.id')
+            ->leftJoin('crm_product_category c', 'COALESCE(NULLIF(oi.supplier_id, 0), p.category_id) = c.id')
             ->where($o_where)
-            ->where('o.product_name', '<>', '')
-            ->where('o.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
-            ->where('o.country', '<>', '')
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if ($yy_where_raw_order) {
-            $query_cat1->whereRaw($yy_where_raw_order);
-        }
-        
-        $result_cat1 = $query_cat1->group('c.category_name,o.country')
-            ->field('c.category_name,o.country,count(*) as count')
+            ->where($regionFilter);
+        $this->applyProductAnalysisOrderScope($queryCatItems, $operatorScope);
+        $catItemRows = $queryCatItems
+            ->field($orderCatExpr . ' as category_name, o.province, o.city, o.country, ' . $qtyExpr . ' as count')
+            ->group($orderCatExpr . ', o.province, o.city, o.country')
             ->select();
-        
-        // 再查询 crm_order_item 中的记录
-        $query_cat2 = Db::table('crm_client_order o')
-            ->join('crm_order_item oi', 'o.id = oi.order_id', 'LEFT')
-            ->join('crm_products p', 'oi.product_name = p.product_name', 'LEFT')
-            ->join('crm_product_category c', 'p.category_id = c.id', 'LEFT')
-            ->where([$this->getOrgWhere($org, 'p')])
-            ->where('o.is_deleted', 0)
+
+        $queryCatLegacy = Db::table('crm_client_order')
+            ->alias('o')
             ->where($o_where)
-            ->where(function($query) {
-                $query->where('o.product_name', '=', '')
-                    ->whereOr('o.product_name', '=', null);
-            })
-            ->where('oi.product_name', '<>', '')
-            ->where('oi.product_name', '<>', null)
-            ->where('c.category_name', '<>', '')
-            ->where('c.category_name', '<>', null)
-            ->where('o.country', '<>', '')
-            ->where('p.is_deleted', 0) // soft delete by is_deleted: 排除已删除产品
-            ->where('c.is_deleted', 0); // soft delete by is_deleted: 排除已删除分类
-        
-        if ($yy_where_raw_order) {
-            $query_cat2->whereRaw($yy_where_raw_order);
-        }
-        
-        $result_cat2 = $query_cat2->group('c.category_name,o.country')
-            ->field('c.category_name,o.country,count(*) as count')
-            ->select();
-            
-        // 合并结果
+            ->whereRaw('NOT EXISTS (SELECT 1 FROM crm_order_item oi2 WHERE oi2.order_id = o.id)')
+            ->where($regionFilter);
+        $this->applyProductAnalysisOrderScope($queryCatLegacy, $operatorScope);
+        $catLegacyRows = $queryCatLegacy->field('o.product_name, o.province, o.city, o.country')->select();
+
         $merged_cat = [];
-        foreach ($result_cat1 as $item) {
-            $key = $item['category_name'] . '|' . $item['country'];
+        foreach ((array)$catItemRows as $item) {
+            $region = $this->formatOrderRegionDisplay($item['province'] ?? '', $item['city'] ?? '', $item['country'] ?? '');
+            if ($region === '') {
+                continue;
+            }
+            $cname = trim((string)($item['category_name'] ?? ''));
+            if ($cname === '') {
+                $cname = '未识别历史厂家';
+            }
+            $key = $cname . '|' . $region;
             if (!isset($merged_cat[$key])) {
                 $merged_cat[$key] = [
-                    'category_name' => $item['category_name'],
-                    'country' => $item['country'],
-                    'count' => 0
+                    'category_name' => $cname,
+                    'country' => $region,
+                    'count' => 0,
                 ];
             }
-            $merged_cat[$key]['count'] += $item['count'];
+            $merged_cat[$key]['count'] += (float)($item['count'] ?? 0);
         }
-        
-        foreach ($result_cat2 as $item) {
-            $key = $item['category_name'] . '|' . $item['country'];
-            if (!isset($merged_cat[$key])) {
-                $merged_cat[$key] = [
-                    'category_name' => $item['category_name'],
-                    'country' => $item['country'],
-                    'count' => 0
-                ];
+
+        if (!empty($catLegacyRows)) {
+            $uniqueProdCatMap = $this->buildUniqueProductNameToCategoryMap();
+            foreach ((array)$catLegacyRows as $legacy) {
+                $region = $this->formatOrderRegionDisplay($legacy['province'] ?? '', $legacy['city'] ?? '', $legacy['country'] ?? '');
+                if ($region === '') {
+                    continue;
+                }
+                $pname = trim((string)($legacy['product_name'] ?? ''));
+                $cname = ($pname !== '' && isset($uniqueProdCatMap[$pname]))
+                    ? $uniqueProdCatMap[$pname]
+                    : '未识别历史厂家';
+                $key = $cname . '|' . $region;
+                if (!isset($merged_cat[$key])) {
+                    $merged_cat[$key] = [
+                        'category_name' => $cname,
+                        'country' => $region,
+                        'count' => 0,
+                    ];
+                }
+                $merged_cat[$key]['count'] += 1;
             }
-            $merged_cat[$key]['count'] += $item['count'];
         }
-        
-        // 转换为数组并按分类名称和数量排序
-        $order_prod_category_country = array_values($merged_cat);
-        usort($order_prod_category_country, function($a, $b) {
-            if ($a['category_name'] == $b['category_name']) {
-                return $b['count'] - $a['count'];
+
+        $order_prod_category_country = [];
+        foreach ($merged_cat as $row) {
+            $row['count'] = $this->normalizeProductQty($row['count']);
+            $order_prod_category_country[] = $row;
+        }
+        usort($order_prod_category_country, function ($a, $b) {
+            if ($a['category_name'] === $b['category_name']) {
+                return (float)$b['count'] <=> (float)$a['count'];
             }
-            return strcmp($a['category_name'], $b['category_name']);
+            return strcmp((string)$a['category_name'], (string)$b['category_name']);
         });
-        
+
         return [
             'oper_prod_country' => $oper_prod_country ?: [],
             'oper_prod_category_country' => $oper_prod_category_country ?: [],
