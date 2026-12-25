@@ -40,14 +40,33 @@ class PersonOrderService
         ];
         $client_where = [];
 
-        $current_admin = Admin::getMyInfo();
+        $aid = (int)session('aid');
+        $current_admin = $aid > 0
+            ? Db::name('admin')->where('admin_id', $aid)->find()
+            : null;
+        if (empty($current_admin) || (int)($current_admin['is_open'] ?? 0) !== 1) {
+            return [
+                'code' => 403,
+                'msg' => '账号未登录或已停用，无权查询成交订单',
+                'data' => [],
+                'count' => 0,
+                'rel' => 1,
+                'totalInquiries' => 0,
+                'successRate' => '0',
+                'totalMoney' => '0',
+                'totalProfit' => '0',
+            ];
+        }
 
+        $groupId = (int)($current_admin['group_id'] ?? 0);
+        // 既有合法全局查看范围（经 auth_group 规则 id=316 Operator/order 及历史提交核实：超管1、运营12、产品总监13、售后主管16）
         $isSuper = (
-            (int)session('aid') === 1
+            $aid === 1
+            || $groupId === 1
             || ($current_admin['username'] ?? '') === 'admin'
-            || (int)($current_admin['group_id'] ?? 0) === 12
-            || (int)($current_admin['group_id'] ?? 0) === 13
-            || (int)($current_admin['group_id'] ?? 0) === 16
+            || $groupId === 12
+            || $groupId === 13
+            || $groupId === 16
         );
 
         $keyword = $params['keyword'] ?? null;
@@ -109,15 +128,26 @@ class PersonOrderService
             $where[] = ['product_name', 'like', "%{$keyword['product_name']}%"];
         }
 
-        $current_username = $current_admin['username'] ?? '';
+        $current_username = trim((string)($current_admin['username'] ?? ''));
 
         if ($isSuper === true) {
-            // 超级管理员：不添加 pr_user 限制
+            // 既有全局查看角色：不添加 pr_user 限制
         } else {
-            if ($current_username) {
-                $where[] = ['pr_user', '=', $current_username];
-                $client_where[] = ['pr_user', '=', $current_username];
+            if ($current_username === '') {
+                return [
+                    'code' => 403,
+                    'msg' => '当前账号身份无效，无权查询成交订单',
+                    'data' => [],
+                    'count' => 0,
+                    'rel' => 1,
+                    'totalInquiries' => 0,
+                    'successRate' => '0',
+                    'totalMoney' => '0',
+                    'totalProfit' => '0',
+                ];
             }
+            $where[] = ['pr_user', '=', $current_username];
+            $client_where[] = ['pr_user', '=', $current_username];
         }
 
         if (isset($keyword['team_name']) && !empty($keyword['team_name'])) {
@@ -125,8 +155,15 @@ class PersonOrderService
         }
 
         $org_where = [];
-        if (!empty($keyword['org'])) {
-            $org_where[] = $getOrgWhere($keyword['org']);
+        if ($isSuper) {
+            if (!empty($keyword['org'])) {
+                $org_where[] = $getOrgWhere($keyword['org']);
+            }
+        } else {
+            $userOrg = trim((string)($current_admin['org'] ?? ''));
+            if ($userOrg !== '') {
+                $org_where[] = $getOrgWhere($userOrg);
+            }
         }
 
         $filter_team_name = $keyword['team_name'] ?? '';

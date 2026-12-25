@@ -6,6 +6,17 @@
                 <div class="layui-card-header">销售产品汇总</div>
                 <div class="filter-bar">
                     <div class="total">合计：<span>{$data['product_data']['order_prod'] ? $data['product_data']['order_prod']|array_column='count'|array_sum : 0}</span></div>
+                    {php}
+                        $__opMeta = isset($data['product_data']['order_prod_meta']) && is_array($data['product_data']['order_prod_meta']) ? $data['product_data']['order_prod_meta'] : [];
+                        $__opMissing = (int)($__opMeta['missing_qty_order_count'] ?? 0);
+                        $__opAbnormal = (int)($__opMeta['abnormal_qty_item_count'] ?? 0);
+                        $__opZero = (int)($__opMeta['zero_qty_item_count'] ?? 0);
+                    {/php}
+                    {if $__opMissing > 0 || $__opAbnormal > 0 || $__opZero > 0}
+                    <div style="font-size:12px;color:#888;margin-left:10px;">
+                        （仅统计已知正数明细销量；{if $__opMissing > 0}另有 {$__opMissing} 笔无明细历史订单未计入件数{/if}{if $__opAbnormal > 0}{if $__opMissing > 0}，{/if}{$__opAbnormal} 条异常数量明细未折算为1{/if}{if $__opZero > 0}{if $__opMissing > 0 || $__opAbnormal > 0}，{/if}{$__opZero} 条0数量明细计为0{/if}）
+                    </div>
+                    {/if}
                 </div>
                 <div class="layui-card-body table-scroll">
                     <table id="sp_list_table" class="layui-table layui-table-sm">
@@ -72,6 +83,17 @@
                 <div class="layui-card-header">销售产品厂家汇总</div>
                 <div class="filter-bar">
                     <div class="total">合计：<span>{$data['product_data']['order_prod_category'] ? $data['product_data']['order_prod_category']|array_column='count'|array_sum : 0}</span></div>
+                    {php}
+                        $__catMeta = isset($data['product_data']['order_prod_category_meta']) && is_array($data['product_data']['order_prod_category_meta']) ? $data['product_data']['order_prod_category_meta'] : [];
+                        $__catMissing = (int)($__catMeta['missing_qty_order_count'] ?? 0);
+                        $__catAbnormal = (int)($__catMeta['abnormal_qty_item_count'] ?? 0);
+                        $__catZero = (int)($__catMeta['zero_qty_item_count'] ?? 0);
+                    {/php}
+                    {if $__catMissing > 0 || $__catAbnormal > 0 || $__catZero > 0}
+                    <div style="font-size:12px;color:#888;margin-left:10px;">
+                        （仅统计已知正数明细销量；{if $__catMissing > 0}另有 {$__catMissing} 笔无明细历史订单未计入件数{/if}{if $__catAbnormal > 0}{if $__catMissing > 0}，{/if}{$__catAbnormal} 条异常数量明细未折算为1{/if}{if $__catZero > 0}{if $__catMissing > 0 || $__catAbnormal > 0}，{/if}{$__catZero} 条0数量明细计为0{/if}）
+                    </div>
+                    {/if}
                 </div>
                 <div class="layui-card-body table-scroll">
                     <table id="spfl_list_table" class="layui-table layui-table-sm">

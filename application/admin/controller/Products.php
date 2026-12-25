@@ -585,23 +585,32 @@ class Products extends Common
 
     public function main()
     {
-        $current_admin = Admin::getMyInfo();
-        $data['org'] = trim((string)($current_admin['org'] ?? ''), $this->org_fgx);
+        $trustedAdmin = $this->loadTrustedProductAnalysisAdmin();
+        if ($trustedAdmin === null || !$this->hasProductAnalysisAccess($trustedAdmin)) {
+            if (request()->isPost() || request()->isAjax()) {
+                return json(['code' => 403, 'msg' => '无权访问产品分析'], 403);
+            }
+            return response('无权访问产品分析', 403);
+        }
+
+        $trustedOrg = (string)($trustedAdmin['org'] ?? '');
+        $data['org'] = trim($trustedOrg, $this->org_fgx);
         if (request()->isPost()) {
             $keyword  = Request::param('keyword') ?? [];
             $timebucket = !empty($keyword['timebucket']) ? $keyword['timebucket'] : ($keyword['at_time'] ?? '');
-            $operatorScope = $this->resolveProductAnalysisOperatorScope($current_admin);
+            $operatorScope = $this->resolveProductAnalysisOperatorScope($trustedAdmin);
 
             // 询盘产品排行
-            $oper_prod = $this->getOperProdData($current_admin['org'], $timebucket, $operatorScope);
+            $oper_prod = $this->getOperProdData($trustedOrg, $timebucket, $operatorScope);
 
-            // 销售产品排行（优先 crm_order_item 明细，兼容无明细历史订单）
-            $order_prod = $this->getOrderProdData($current_admin['org'], $timebucket, $operatorScope);
+            // 销售产品排行（优先 crm_order_item 明细，异常数量/无明细历史订单单独统计不折算为 1）
+            $orderProdPack = $this->getOrderProdDataWithMeta($trustedOrg, $timebucket, $operatorScope);
 
             $data['product_data']['oper_prod'] = $oper_prod;
-            $data['product_data']['order_prod'] = $order_prod;
-            $data['product_data'] = array_merge($data['product_data'], $this->productCategoryCount($current_admin['org'], $timebucket, $operatorScope));
-            $data['product_data'] = array_merge($data['product_data'], $this->productCountryCount($current_admin['org'], $timebucket, $operatorScope));
+            $data['product_data']['order_prod'] = $orderProdPack['items'];
+            $data['product_data']['order_prod_meta'] = $orderProdPack['meta'];
+            $data['product_data'] = array_merge($data['product_data'], $this->buildProductCategoryCount($trustedOrg, $timebucket, $operatorScope));
+            $data['product_data'] = array_merge($data['product_data'], $this->buildProductCountryCount($trustedOrg, $timebucket, $operatorScope));
             $this->assign('data', $data);
             return $this->fetch('main_content');
         }
@@ -610,34 +619,135 @@ class Products extends Common
     }
 
     /**
+     * 仅基于服务端可信登录态（session aid）实时从数据库读取启用中的管理员信息。
+     * 无效身份、查无此人或已停用账号一律返回 null（fail-closed）。
+     */
+    private function loadTrustedProductAnalysisAdmin(?array $currentAdmin = null): ?array
+    {
+        $sessionAid = (int)session('aid');
+        if ($sessionAid <= 0) {
+            return null;
+        }
+        $adminInfo = Db::table('admin')->where('admin_id', $sessionAid)->find();
+        if (!is_array($adminInfo) || empty($adminInfo)) {
+            return null;
+        }
+        if ((int)($adminInfo['is_open'] ?? 0) !== 1) {
+            return null;
+        }
+        // 若调用方传入了 $currentAdmin，仅当其 admin_id 与当前 session 可信身份一致时才认可（防止参数篡改）
+        if ($currentAdmin !== null && isset($currentAdmin['admin_id']) && (int)$currentAdmin['admin_id'] !== $sessionAid) {
+            return null;
+        }
+        return $adminInfo;
+    }
+
+    /**
+     * 判断可信管理员是否拥有「产品分析」页面及统计数据访问权限。
+     * 依据实时数据库角色与 auth_group.rules 菜单授权判定，避免因 auth_rule.href 带 /admin/ 前缀绕过 Common::initialize()。
+     */
+    private function hasProductAnalysisAccess(?array $adminInfo): bool
+    {
+        if (!is_array($adminInfo) || empty($adminInfo)) {
+            return false;
+        }
+        if ((int)($adminInfo['is_open'] ?? 0) !== 1) {
+            return false;
+        }
+
+        $adminId = (int)($adminInfo['admin_id'] ?? 0);
+        $groupId = (int)($adminInfo['group_id'] ?? 0);
+        $username = trim((string)($adminInfo['username'] ?? ''));
+
+        // 超级管理员与产品总监拥有合法全局查看权限
+        if ($adminId === 1 || $groupId === 1 || $username === 'admin' || $groupId === (int)$this->pdgid) {
+            return true;
+        }
+
+        if ($groupId <= 0) {
+            return false;
+        }
+
+        $ruleIds = Db::table('auth_rule')
+            ->whereRaw("LOWER(TRIM(LEADING '/' FROM href)) IN ('admin/products/main', 'products/main')")
+            ->column('id');
+        if (empty($ruleIds)) {
+            return false;
+        }
+
+        $groupRulesRaw = (string)Db::table('auth_group')->where('group_id', $groupId)->value('rules');
+        if (trim($groupRulesRaw) === '') {
+            return false;
+        }
+        $groupRuleSet = [];
+        foreach (explode(',', $groupRulesRaw) as $rid) {
+            $ridInt = (int)trim($rid);
+            if ($ridInt > 0) {
+                $groupRuleSet[$ridInt] = true;
+            }
+        }
+        foreach ($ruleIds as $rid) {
+            if (isset($groupRuleSet[(int)$rid])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 构建 fail-closed 拒绝态运营范围。
+     */
+    private function buildDeniedProductAnalysisScope(): array
+    {
+        return [
+            'mode' => 'empty',
+            'inquiry_id' => 0,
+            'port_ids' => [],
+            'is_c_end_manager' => false,
+            'denied' => true,
+        ];
+    }
+
+    /**
+     * 检测当前是否为外部直接 HTTP 访问内部产品统计方法（productCategoryCount / productCountryCount）。
+     */
+    private function isDirectHttpAccessToInternalProductStats(): bool
+    {
+        $ctrl = strtolower((string)Request::controller());
+        $act = strtolower((string)Request::action());
+        return $ctrl === 'products' && in_array($act, ['productcategorycount', 'productcountrycount'], true);
+    }
+
+    /**
      * 解析当前登录人在「产品分析」页面的运营数据范围：
-     * - 超管、产品总监及其他非运营管理角色：返回 null（全局历史统计，不绑定当前活跃运营端口白名单）
-     * - 普通运营人员（group_id = yygid）：复用 OperatorInquiryScopeService（含刘彪整 C 端特例、普通空端口 fail-closed）
+     * - 未登录 / 停用账号 / 无产品分析授权的角色：fail-closed 返回空范围（绝不退化为全公司查询）
+     * - 超级管理员、产品总监及其他经后台菜单明确授权的非运营角色：返回 null（合法全局历史统计）
+     * - 已授权的运营人员（group_id = yygid）：复用 OperatorInquiryScopeService（含刘彪 317 整 C 端特例，普通运营空端口 fail-closed）
      *
      * @param array|null $currentAdmin
      * @return array|null
      */
     private function resolveProductAnalysisOperatorScope(?array $currentAdmin = null): ?array
     {
-        if ($currentAdmin === null) {
-            $currentAdmin = Admin::getMyInfo();
-        }
-        $adminId = (int)($currentAdmin['admin_id'] ?? session('aid'));
-        $adminInfo = $adminId > 0
-            ? Db::table('admin')->where('admin_id', $adminId)->find()
-            : null;
-        if (!is_array($adminInfo) || empty($adminInfo)) {
-            $adminInfo = is_array($currentAdmin) ? $currentAdmin : [];
+        $adminInfo = $this->loadTrustedProductAnalysisAdmin($currentAdmin);
+        if ($adminInfo === null || !$this->hasProductAnalysisAccess($adminInfo)) {
+            return $this->buildDeniedProductAnalysisScope();
         }
 
+        $adminId = (int)($adminInfo['admin_id'] ?? 0);
         $groupId = (int)($adminInfo['group_id'] ?? 0);
         $username = trim((string)($adminInfo['username'] ?? ''));
-        $isSuper = ((int)session('aid') === 1) || ($groupId === 1) || ($username === 'admin');
-        if ($isSuper || $groupId !== (int)$this->yygid) {
+        $isSuper = ($adminId === 1) || ($groupId === 1) || ($username === 'admin');
+        if ($isSuper || $groupId === (int)$this->pdgid) {
             return null;
         }
 
-        return OperatorInquiryScopeService::resolveScope($adminInfo);
+        if ($groupId === (int)$this->yygid) {
+            return OperatorInquiryScopeService::resolveScope($adminInfo);
+        }
+
+        // 其他经 auth_group.rules 明确授予产品分析菜单权限的角色，允许合法查看
+        return null;
     }
 
     /**
@@ -806,9 +916,53 @@ class Products extends Common
         return $result ?: [];
     }
 
-    // 获取销售产品排行数据（优先 crm_order_item 明细按 qty 统计，兼容历史无明细订单）
+    /**
+     * 判断无明细历史订单主表 product_name 是否为包含“等”或多产品分隔符的汇总摘要，
+     * 此类文本不得推断为单一真实产品明细。
+     */
+    private function isLegacyCompositeProductName(string $name): bool
+    {
+        $name = trim($name);
+        if ($name === '') {
+            return true;
+        }
+        if (preg_match('/等(\s*[\d一二三四五六七八九十两]*\s*[件套台种个项批]*)?$/u', $name)) {
+            return true;
+        }
+        if (preg_match('/[、,，;；\+\n\r]/u', $name)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 构建产品销量补充口径元信息（区分已知销量、缺失数量历史订单、0/NULL/负数异常明细）。
+     */
+    private function buildEmptyOrderQtyMeta(): array
+    {
+        return [
+            'known_qty_total' => 0,
+            'missing_qty_order_count' => 0,
+            'zero_qty_item_count' => 0,
+            'null_qty_item_count' => 0,
+            'negative_qty_item_count' => 0,
+            'negative_qty_sum' => 0,
+            'abnormal_qty_item_count' => 0,
+            'legacy_orders' => [],
+        ];
+    }
+
+    // 获取销售产品排行数据（向后兼容入口：仅返回已知真实产品销量排行数组）
     private function getOrderProdData($org, $timebucket, ?array $operatorScope = null)
     {
+        $pack = $this->getOrderProdDataWithMeta($org, $timebucket, $operatorScope);
+        return $pack['items'];
+    }
+
+    // 获取销售产品排行数据及数量口径元信息（优先 crm_order_item 真实 qty；0/NULL/负数绝不折算为 1；无明细历史订单不计入产品件数）
+    private function getOrderProdDataWithMeta($org, $timebucket, ?array $operatorScope = null): array
+    {
+        $trustedScope = $this->resolveProductAnalysisOperatorScope();
         $o_where = [
             ['o.check_status', '=', 2],
             ['o.is_deleted', '=', 0],
@@ -818,7 +972,11 @@ class Products extends Common
         }
 
         $prodNameExpr = "COALESCE(NULLIF(TRIM(oi.product_name), ''), NULLIF(TRIM(p.product_name), ''), '未识别历史产品')";
-        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+        $knownQtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 0 END)";
+        $zeroCntExpr = "SUM(CASE WHEN oi.qty = 0 THEN 1 ELSE 0 END)";
+        $nullCntExpr = "SUM(CASE WHEN oi.qty IS NULL THEN 1 ELSE 0 END)";
+        $negCntExpr = "SUM(CASE WHEN oi.qty < 0 THEN 1 ELSE 0 END)";
+        $negSumExpr = "SUM(CASE WHEN oi.qty < 0 THEN oi.qty ELSE 0 END)";
 
         // 1) 优先按 crm_order_item 明细统计（按 PK 关联 crm_products，避免同名不同供应商重复放大）
         $queryItems = Db::table('crm_client_order')
@@ -826,51 +984,84 @@ class Products extends Common
             ->join('crm_order_item oi', 'o.id = oi.order_id')
             ->leftJoin('crm_products p', 'oi.product_id = p.id')
             ->where($o_where);
-        $this->applyProductAnalysisOrderScope($queryItems, $operatorScope);
+        $this->applyProductAnalysisOrderScope($queryItems, $trustedScope);
         $itemRows = $queryItems
             ->group($prodNameExpr)
-            ->field($prodNameExpr . ' as product_name, ' . $qtyExpr . ' as count')
+            ->field($prodNameExpr . ' as product_name, '
+                . $knownQtyExpr . ' as known_qty, '
+                . $zeroCntExpr . ' as zero_cnt, '
+                . $nullCntExpr . ' as null_cnt, '
+                . $negCntExpr . ' as neg_cnt, '
+                . $negSumExpr . ' as neg_sum')
             ->select();
 
-        // 2) 兼容无任何明细行的历史有效订单（不得重复统计已有明细的订单）
-        $legacyNameExpr = "COALESCE(NULLIF(TRIM(o.product_name), ''), '未识别历史产品')";
+        // 2) 无明细历史有效订单：保留有效订单笔数与原始产品名称用于追溯，严禁将 COUNT(o.id) 当作产品销量计入 SUM(qty)
         $queryLegacy = Db::table('crm_client_order')
             ->alias('o')
             ->where($o_where)
             ->whereRaw('NOT EXISTS (SELECT 1 FROM crm_order_item oi2 WHERE oi2.order_id = o.id)');
-        $this->applyProductAnalysisOrderScope($queryLegacy, $operatorScope);
+        $this->applyProductAnalysisOrderScope($queryLegacy, $trustedScope);
         $legacyRows = $queryLegacy
-            ->group($legacyNameExpr)
-            ->field($legacyNameExpr . ' as product_name, COUNT(o.id) as count')
+            ->group("TRIM(IFNULL(o.product_name, ''))")
+            ->field("TRIM(IFNULL(o.product_name, '')) as raw_product_name, COUNT(o.id) as order_count")
             ->select();
 
+        $meta = $this->buildEmptyOrderQtyMeta();
         $merged = [];
         foreach ((array)$itemRows as $item) {
             $product_name = trim((string)($item['product_name'] ?? ''));
             if ($product_name === '') {
                 $product_name = '未识别历史产品';
             }
+            $knownQty = (float)($item['known_qty'] ?? 0);
+            $zeroCnt = (int)($item['zero_cnt'] ?? 0);
+            $nullCnt = (int)($item['null_cnt'] ?? 0);
+            $negCnt = (int)($item['neg_cnt'] ?? 0);
+            $negSum = (float)($item['neg_sum'] ?? 0);
+
+            $meta['zero_qty_item_count'] += $zeroCnt;
+            $meta['null_qty_item_count'] += $nullCnt;
+            $meta['negative_qty_item_count'] += $negCnt;
+            $meta['negative_qty_sum'] = $this->normalizeProductQty((float)$meta['negative_qty_sum'] + $negSum);
+
+            if ($knownQty <= 0) {
+                // qty=0 / NULL / 负数不得折算为 1 混入真实产品销量榜
+                continue;
+            }
             if (!isset($merged[$product_name])) {
                 $merged[$product_name] = ['product_name' => $product_name, 'count' => 0];
             }
-            $merged[$product_name]['count'] += (float)($item['count'] ?? 0);
+            $merged[$product_name]['count'] += $knownQty;
         }
-        foreach ((array)$legacyRows as $item) {
-            $product_name = trim((string)($item['product_name'] ?? ''));
-            if ($product_name === '') {
-                $product_name = '未识别历史产品';
+
+        foreach ((array)$legacyRows as $legacy) {
+            $rawName = trim((string)($legacy['raw_product_name'] ?? ''));
+            $orderCnt = (int)($legacy['order_count'] ?? 0);
+            if ($orderCnt <= 0) {
+                continue;
             }
-            if (!isset($merged[$product_name])) {
-                $merged[$product_name] = ['product_name' => $product_name, 'count' => 0];
-            }
-            $merged[$product_name]['count'] += (float)($item['count'] ?? 0);
+            $isComposite = $this->isLegacyCompositeProductName($rawName);
+            $displayName = ($rawName === '')
+                ? '未识别历史产品'
+                : ($isComposite ? '历史多产品/未识别汇总' : $rawName);
+            $meta['missing_qty_order_count'] += $orderCnt;
+            $meta['legacy_orders'][] = [
+                'display_name' => $displayName,
+                'raw_product_name' => $rawName,
+                'order_count' => $orderCnt,
+                'is_composite' => $isComposite,
+            ];
         }
 
         $result = [];
+        $knownTotal = 0.0;
         foreach ($merged as $row) {
+            $knownTotal += (float)$row['count'];
             $row['count'] = $this->normalizeProductQty($row['count']);
             $result[] = $row;
         }
+        $meta['known_qty_total'] = $this->normalizeProductQty($knownTotal);
+        $meta['abnormal_qty_item_count'] = $meta['null_qty_item_count'] + $meta['negative_qty_item_count'];
 
         usort($result, function ($a, $b) {
             if ((float)$b['count'] !== (float)$a['count']) {
@@ -879,16 +1070,27 @@ class Products extends Common
             return strcmp((string)$a['product_name'], (string)$b['product_name']);
         });
 
-        return $result;
+        return [
+            'items' => $result,
+            'meta' => $meta,
+        ];
     }
 
-    // 产品按厂家/分类统计
-    public function productCategoryCount($org, $timebucket, ?array $operatorScope = null)
+    // 产品按厂家/分类统计（兼容公开入口：拦截外部直接 HTTP 越权访问；强制服务端重算可信权限，忽略外部伪造 org/operatorScope）
+    public function productCategoryCount($org = '', $timebucket = '', ?array $operatorScope = null)
     {
-        if (func_num_args() < 3) {
-            $operatorScope = $this->resolveProductAnalysisOperatorScope();
+        if ($this->isDirectHttpAccessToInternalProductStats()) {
+            return json(['code' => 403, 'msg' => '禁止直接访问内部统计接口'], 403);
         }
+        $trustedAdmin = $this->loadTrustedProductAnalysisAdmin();
+        $trustedOrg = is_array($trustedAdmin) ? (string)($trustedAdmin['org'] ?? '') : '';
+        $trustedScope = $this->resolveProductAnalysisOperatorScope($trustedAdmin);
+        return $this->buildProductCategoryCount($trustedOrg, (string)$timebucket, $trustedScope);
+    }
 
+    // 内部方法：按厂家/分类统计询盘及真实订单产品销量
+    protected function buildProductCategoryCount($org, $timebucket, ?array $operatorScope = null): array
+    {
         $l_where = [['l.status', '=', 1]];
         if (!empty($timebucket)) {
             $l_where[] = $this->getClientimeWhere($timebucket, 'l');
@@ -920,9 +1122,13 @@ class Products extends Common
             ->order('category_name', 'asc')
             ->select();
 
-        // 2) 销售产品厂家汇总（优先 crm_order_item 明细 + 主键关联厂家，兼容无明细历史订单）
+        // 2) 销售产品厂家汇总（优先 crm_order_item 明细真实 qty，0/NULL/负数不折算为 1；无明细历史订单单独记录笔数）
         $orderCatExpr = "COALESCE(NULLIF(TRIM(oi.supplier_name), ''), NULLIF(TRIM(c.category_name), ''), '未识别历史厂家')";
-        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+        $knownQtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 0 END)";
+        $zeroCntExpr = "SUM(CASE WHEN oi.qty = 0 THEN 1 ELSE 0 END)";
+        $nullCntExpr = "SUM(CASE WHEN oi.qty IS NULL THEN 1 ELSE 0 END)";
+        $negCntExpr = "SUM(CASE WHEN oi.qty < 0 THEN 1 ELSE 0 END)";
+        $negSumExpr = "SUM(CASE WHEN oi.qty < 0 THEN oi.qty ELSE 0 END)";
 
         $queryItems = Db::table('crm_client_order')
             ->alias('o')
@@ -933,10 +1139,15 @@ class Products extends Common
         $this->applyProductAnalysisOrderScope($queryItems, $operatorScope);
         $itemRows = $queryItems
             ->group($orderCatExpr)
-            ->field($orderCatExpr . ' as category_name, ' . $qtyExpr . ' as count')
+            ->field($orderCatExpr . ' as category_name, '
+                . $knownQtyExpr . ' as known_qty, '
+                . $zeroCntExpr . ' as zero_cnt, '
+                . $nullCntExpr . ' as null_cnt, '
+                . $negCntExpr . ' as neg_cnt, '
+                . $negSumExpr . ' as neg_sum')
             ->select();
 
-        // 历史无明细订单兜底（确定性唯一匹配，禁止非唯一产品名 SQL JOIN 放大计数）
+        // 历史无明细订单：保留历史分类识别追溯与订单笔数，严禁将订单笔数当作产品销量加进 SUM(qty)
         $queryLegacy = Db::table('crm_client_order')
             ->alias('o')
             ->where($o_where)
@@ -944,37 +1155,62 @@ class Products extends Common
         $this->applyProductAnalysisOrderScope($queryLegacy, $operatorScope);
         $legacyRows = $queryLegacy->field('o.product_name')->select();
 
+        $meta = $this->buildEmptyOrderQtyMeta();
         $merged = [];
         foreach ((array)$itemRows as $item) {
             $category_name = trim((string)($item['category_name'] ?? ''));
             if ($category_name === '') {
                 $category_name = '未识别历史厂家';
             }
+            $knownQty = (float)($item['known_qty'] ?? 0);
+            $meta['zero_qty_item_count'] += (int)($item['zero_cnt'] ?? 0);
+            $meta['null_qty_item_count'] += (int)($item['null_cnt'] ?? 0);
+            $meta['negative_qty_item_count'] += (int)($item['neg_cnt'] ?? 0);
+            $meta['negative_qty_sum'] = $this->normalizeProductQty((float)$meta['negative_qty_sum'] + (float)($item['neg_sum'] ?? 0));
+
+            if ($knownQty <= 0) {
+                continue;
+            }
             if (!isset($merged[$category_name])) {
                 $merged[$category_name] = ['category_name' => $category_name, 'count' => 0];
             }
-            $merged[$category_name]['count'] += (float)($item['count'] ?? 0);
+            $merged[$category_name]['count'] += $knownQty;
         }
 
         if (!empty($legacyRows)) {
             $uniqueProdCatMap = $this->buildUniqueProductNameToCategoryMap();
+            $legacyCatCounts = [];
             foreach ((array)$legacyRows as $legacy) {
                 $pname = trim((string)($legacy['product_name'] ?? ''));
-                $category_name = ($pname !== '' && isset($uniqueProdCatMap[$pname]))
+                $isComposite = $this->isLegacyCompositeProductName($pname);
+                $category_name = (!$isComposite && $pname !== '' && isset($uniqueProdCatMap[$pname]))
                     ? $uniqueProdCatMap[$pname]
                     : '未识别历史厂家';
-                if (!isset($merged[$category_name])) {
-                    $merged[$category_name] = ['category_name' => $category_name, 'count' => 0];
+                $key = $category_name . '||' . $pname;
+                if (!isset($legacyCatCounts[$key])) {
+                    $legacyCatCounts[$key] = [
+                        'display_name' => $category_name,
+                        'raw_product_name' => $pname,
+                        'order_count' => 0,
+                        'is_composite' => $isComposite,
+                    ];
                 }
-                $merged[$category_name]['count'] += 1;
+                $legacyCatCounts[$key]['order_count'] += 1;
+                $meta['missing_qty_order_count'] += 1;
             }
+            $meta['legacy_orders'] = array_values($legacyCatCounts);
         }
 
         $order_prod_category = [];
+        $knownTotal = 0.0;
         foreach ($merged as $row) {
+            $knownTotal += (float)$row['count'];
             $row['count'] = $this->normalizeProductQty($row['count']);
             $order_prod_category[] = $row;
         }
+        $meta['known_qty_total'] = $this->normalizeProductQty($knownTotal);
+        $meta['abnormal_qty_item_count'] = $meta['null_qty_item_count'] + $meta['negative_qty_item_count'];
+
         usort($order_prod_category, function ($a, $b) {
             if ((float)$b['count'] !== (float)$a['count']) {
                 return (float)$b['count'] <=> (float)$a['count'];
@@ -985,16 +1221,25 @@ class Products extends Common
         return [
             'oper_prod_category' => $oper_prod_category ?: [],
             'order_prod_category' => $order_prod_category ?: [],
+            'order_prod_category_meta' => $meta,
         ];
     }
 
-    // 产品按地区/国家统计
-    public function productCountryCount($org, $timebucket, ?array $operatorScope = null)
+    // 产品按地区/国家统计（兼容公开入口：拦截外部直接 HTTP 越权访问；强制服务端重算可信权限，忽略外部伪造 org/operatorScope）
+    public function productCountryCount($org = '', $timebucket = '', ?array $operatorScope = null)
     {
-        if (func_num_args() < 3) {
-            $operatorScope = $this->resolveProductAnalysisOperatorScope();
+        if ($this->isDirectHttpAccessToInternalProductStats()) {
+            return json(['code' => 403, 'msg' => '禁止直接访问内部统计接口'], 403);
         }
+        $trustedAdmin = $this->loadTrustedProductAnalysisAdmin();
+        $trustedOrg = is_array($trustedAdmin) ? (string)($trustedAdmin['org'] ?? '') : '';
+        $trustedScope = $this->resolveProductAnalysisOperatorScope($trustedAdmin);
+        return $this->buildProductCountryCount($trustedOrg, (string)$timebucket, $trustedScope);
+    }
 
+    // 内部方法：按地区/国家统计询盘及真实订单产品销量
+    protected function buildProductCountryCount($org, $timebucket, ?array $operatorScope = null): array
+    {
         $l_where = [['l.status', '=', 1]];
         if (!empty($timebucket)) {
             $l_where[] = $this->getClientimeWhere($timebucket, 'l');
@@ -1047,7 +1292,7 @@ class Products extends Common
             ->order('count', 'desc')
             ->select();
 
-        // 3) 订单产品按地区统计（优先 crm_order_item 明细 + qty，兼容历史无明细订单）
+        // 3) 订单产品按地区统计（优先 crm_order_item 真实 qty，0/NULL/负数不折算为 1；无明细历史订单单独记录笔数）
         $regionFilter = function ($query) {
             $query->where(function ($q) {
                 $q->where('o.province', '<>', '')
@@ -1061,7 +1306,11 @@ class Products extends Common
         };
 
         $orderProdExpr = "COALESCE(NULLIF(TRIM(oi.product_name), ''), NULLIF(TRIM(p.product_name), ''), '未识别历史产品')";
-        $qtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 1 END)";
+        $knownQtyExpr = "SUM(CASE WHEN oi.qty IS NOT NULL AND oi.qty > 0 THEN oi.qty ELSE 0 END)";
+        $zeroCntExpr = "SUM(CASE WHEN oi.qty = 0 THEN 1 ELSE 0 END)";
+        $nullCntExpr = "SUM(CASE WHEN oi.qty IS NULL THEN 1 ELSE 0 END)";
+        $negCntExpr = "SUM(CASE WHEN oi.qty < 0 THEN 1 ELSE 0 END)";
+        $negSumExpr = "SUM(CASE WHEN oi.qty < 0 THEN oi.qty ELSE 0 END)";
 
         $queryItemsCountry = Db::table('crm_client_order')
             ->alias('o')
@@ -1071,11 +1320,15 @@ class Products extends Common
             ->where($regionFilter);
         $this->applyProductAnalysisOrderScope($queryItemsCountry, $operatorScope);
         $itemCountryRows = $queryItemsCountry
-            ->field($orderProdExpr . ' as product_name, o.province, o.city, o.country, ' . $qtyExpr . ' as count')
+            ->field($orderProdExpr . ' as product_name, o.province, o.city, o.country, '
+                . $knownQtyExpr . ' as known_qty, '
+                . $zeroCntExpr . ' as zero_cnt, '
+                . $nullCntExpr . ' as null_cnt, '
+                . $negCntExpr . ' as neg_cnt, '
+                . $negSumExpr . ' as neg_sum')
             ->group($orderProdExpr . ', o.province, o.city, o.country')
             ->select();
 
-        $legacyProdExpr = "COALESCE(NULLIF(TRIM(o.product_name), ''), '未识别历史产品')";
         $queryLegacyCountry = Db::table('crm_client_order')
             ->alias('o')
             ->where($o_where)
@@ -1083,14 +1336,24 @@ class Products extends Common
             ->where($regionFilter);
         $this->applyProductAnalysisOrderScope($queryLegacyCountry, $operatorScope);
         $legacyCountryRows = $queryLegacyCountry
-            ->field($legacyProdExpr . ' as product_name, o.province, o.city, o.country, COUNT(o.id) as count')
-            ->group($legacyProdExpr . ', o.province, o.city, o.country')
+            ->field("TRIM(IFNULL(o.product_name, '')) as raw_product_name, o.province, o.city, o.country, COUNT(o.id) as order_count")
+            ->group("TRIM(IFNULL(o.product_name, '')), o.province, o.city, o.country")
             ->select();
 
+        $prodCountryMeta = $this->buildEmptyOrderQtyMeta();
         $merged = [];
-        foreach (array_merge((array)$itemCountryRows, (array)$legacyCountryRows) as $item) {
+        foreach ((array)$itemCountryRows as $item) {
             $region = $this->formatOrderRegionDisplay($item['province'] ?? '', $item['city'] ?? '', $item['country'] ?? '');
             if ($region === '') {
+                continue;
+            }
+            $prodCountryMeta['zero_qty_item_count'] += (int)($item['zero_cnt'] ?? 0);
+            $prodCountryMeta['null_qty_item_count'] += (int)($item['null_cnt'] ?? 0);
+            $prodCountryMeta['negative_qty_item_count'] += (int)($item['neg_cnt'] ?? 0);
+            $prodCountryMeta['negative_qty_sum'] = $this->normalizeProductQty((float)$prodCountryMeta['negative_qty_sum'] + (float)($item['neg_sum'] ?? 0));
+
+            $knownQty = (float)($item['known_qty'] ?? 0);
+            if ($knownQty <= 0) {
                 continue;
             }
             $pname = trim((string)($item['product_name'] ?? ''));
@@ -1105,14 +1368,36 @@ class Products extends Common
                     'count' => 0,
                 ];
             }
-            $merged[$key]['count'] += (float)($item['count'] ?? 0);
+            $merged[$key]['count'] += $knownQty;
+        }
+        foreach ((array)$legacyCountryRows as $legacy) {
+            $region = $this->formatOrderRegionDisplay($legacy['province'] ?? '', $legacy['city'] ?? '', $legacy['country'] ?? '');
+            $orderCnt = (int)($legacy['order_count'] ?? 0);
+            if ($region === '' || $orderCnt <= 0) {
+                continue;
+            }
+            $rawName = trim((string)($legacy['raw_product_name'] ?? ''));
+            $isComposite = $this->isLegacyCompositeProductName($rawName);
+            $prodCountryMeta['missing_qty_order_count'] += $orderCnt;
+            $prodCountryMeta['legacy_orders'][] = [
+                'display_name' => ($rawName === '') ? '未识别历史产品' : ($isComposite ? '历史多产品/未识别汇总' : $rawName),
+                'raw_product_name' => $rawName,
+                'country' => $region,
+                'order_count' => $orderCnt,
+                'is_composite' => $isComposite,
+            ];
         }
 
         $order_prod_country = [];
+        $prodCountryKnownTotal = 0.0;
         foreach ($merged as $row) {
+            $prodCountryKnownTotal += (float)$row['count'];
             $row['count'] = $this->normalizeProductQty($row['count']);
             $order_prod_country[] = $row;
         }
+        $prodCountryMeta['known_qty_total'] = $this->normalizeProductQty($prodCountryKnownTotal);
+        $prodCountryMeta['abnormal_qty_item_count'] = $prodCountryMeta['null_qty_item_count'] + $prodCountryMeta['negative_qty_item_count'];
+
         usort($order_prod_country, function ($a, $b) {
             if ($a['product_name'] === $b['product_name']) {
                 return (float)$b['count'] <=> (float)$a['count'];
@@ -1131,7 +1416,12 @@ class Products extends Common
             ->where($regionFilter);
         $this->applyProductAnalysisOrderScope($queryCatItems, $operatorScope);
         $catItemRows = $queryCatItems
-            ->field($orderCatExpr . ' as category_name, o.province, o.city, o.country, ' . $qtyExpr . ' as count')
+            ->field($orderCatExpr . ' as category_name, o.province, o.city, o.country, '
+                . $knownQtyExpr . ' as known_qty, '
+                . $zeroCntExpr . ' as zero_cnt, '
+                . $nullCntExpr . ' as null_cnt, '
+                . $negCntExpr . ' as neg_cnt, '
+                . $negSumExpr . ' as neg_sum')
             ->group($orderCatExpr . ', o.province, o.city, o.country')
             ->select();
 
@@ -1143,10 +1433,20 @@ class Products extends Common
         $this->applyProductAnalysisOrderScope($queryCatLegacy, $operatorScope);
         $catLegacyRows = $queryCatLegacy->field('o.product_name, o.province, o.city, o.country')->select();
 
+        $catCountryMeta = $this->buildEmptyOrderQtyMeta();
         $merged_cat = [];
         foreach ((array)$catItemRows as $item) {
             $region = $this->formatOrderRegionDisplay($item['province'] ?? '', $item['city'] ?? '', $item['country'] ?? '');
             if ($region === '') {
+                continue;
+            }
+            $catCountryMeta['zero_qty_item_count'] += (int)($item['zero_cnt'] ?? 0);
+            $catCountryMeta['null_qty_item_count'] += (int)($item['null_cnt'] ?? 0);
+            $catCountryMeta['negative_qty_item_count'] += (int)($item['neg_cnt'] ?? 0);
+            $catCountryMeta['negative_qty_sum'] = $this->normalizeProductQty((float)$catCountryMeta['negative_qty_sum'] + (float)($item['neg_sum'] ?? 0));
+
+            $knownQty = (float)($item['known_qty'] ?? 0);
+            if ($knownQty <= 0) {
                 continue;
             }
             $cname = trim((string)($item['category_name'] ?? ''));
@@ -1161,7 +1461,7 @@ class Products extends Common
                     'count' => 0,
                 ];
             }
-            $merged_cat[$key]['count'] += (float)($item['count'] ?? 0);
+            $merged_cat[$key]['count'] += $knownQty;
         }
 
         if (!empty($catLegacyRows)) {
@@ -1172,26 +1472,31 @@ class Products extends Common
                     continue;
                 }
                 $pname = trim((string)($legacy['product_name'] ?? ''));
-                $cname = ($pname !== '' && isset($uniqueProdCatMap[$pname]))
+                $isComposite = $this->isLegacyCompositeProductName($pname);
+                $cname = (!$isComposite && $pname !== '' && isset($uniqueProdCatMap[$pname]))
                     ? $uniqueProdCatMap[$pname]
                     : '未识别历史厂家';
-                $key = $cname . '|' . $region;
-                if (!isset($merged_cat[$key])) {
-                    $merged_cat[$key] = [
-                        'category_name' => $cname,
-                        'country' => $region,
-                        'count' => 0,
-                    ];
-                }
-                $merged_cat[$key]['count'] += 1;
+                $catCountryMeta['missing_qty_order_count'] += 1;
+                $catCountryMeta['legacy_orders'][] = [
+                    'display_name' => $cname,
+                    'raw_product_name' => $pname,
+                    'country' => $region,
+                    'order_count' => 1,
+                    'is_composite' => $isComposite,
+                ];
             }
         }
 
         $order_prod_category_country = [];
+        $catCountryKnownTotal = 0.0;
         foreach ($merged_cat as $row) {
+            $catCountryKnownTotal += (float)$row['count'];
             $row['count'] = $this->normalizeProductQty($row['count']);
             $order_prod_category_country[] = $row;
         }
+        $catCountryMeta['known_qty_total'] = $this->normalizeProductQty($catCountryKnownTotal);
+        $catCountryMeta['abnormal_qty_item_count'] = $catCountryMeta['null_qty_item_count'] + $catCountryMeta['negative_qty_item_count'];
+
         usort($order_prod_category_country, function ($a, $b) {
             if ($a['category_name'] === $b['category_name']) {
                 return (float)$b['count'] <=> (float)$a['count'];
@@ -1204,6 +1509,8 @@ class Products extends Common
             'oper_prod_category_country' => $oper_prod_category_country ?: [],
             'order_prod_country' => $order_prod_country ?: [],
             'order_prod_category_country' => $order_prod_category_country ?: [],
+            'order_prod_country_meta' => $prodCountryMeta,
+            'order_prod_category_country_meta' => $catCountryMeta,
         ];
     }
 }

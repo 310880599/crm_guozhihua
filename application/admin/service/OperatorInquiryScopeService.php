@@ -195,7 +195,7 @@ class OperatorInquiryScopeService
                 }
                 // 使用定长零填充参数名（p0000..p9999），避免 ThinkPHP 5.1 getRealSql() 替换 :key_1 时误命中 :key_10
                 $bindKey = sprintf('%s_p%04d', $bindPrefix, $idx);
-                $portConditions[] = "FIND_IN_SET(:{$bindKey}, {$portCol}) > 0";
+                $portConditions[] = "FIND_IN_SET(:{$bindKey}, REPLACE(REPLACE(IFNULL({$portCol}, ''), ' ', ''), '，', ',')) > 0";
                 $portBinds[$bindKey] = $pidStr;
                 $idx++;
             }
@@ -322,6 +322,306 @@ class OperatorInquiryScopeService
         return [
             'list' => $ywData,
             'total' => $ywDataTotal,
+        ];
+    }
+
+    /**
+     * 解析 crm_leads.port_id 中的全部正整数端口 ID（支持逗号/中文逗号分隔，去空、去重、过滤非正整数无效值）。
+     *
+     * @param mixed $rawPortId
+     * @return int[]
+     */
+    public static function parseLeadPortIds($rawPortId): array
+    {
+        $raw = trim((string)($rawPortId ?? ''));
+        if ($raw === '') {
+            return [];
+        }
+        $normalized = str_replace(['，', '、', ';', '；'], ',', $raw);
+        $parts = explode(',', $normalized);
+        $result = [];
+        foreach ($parts as $item) {
+            $token = trim($item);
+            if ($token === '' || !ctype_digit($token)) {
+                continue;
+            }
+            $pid = (int)$token;
+            if ($pid > 0) {
+                $result[$pid] = $pid;
+            }
+        }
+        return array_values($result);
+    }
+
+    /**
+     * 加载指定来源（或全部来源）端口元数据映射：port_id => ['id' => int, 'inquiry_id' => int, 'port_name' => string, 'status' => int]。
+     *
+     * @param int|null $inquiryId 传 null 或 <=0 表示加载全部端口表记录
+     * @return array<int, array{id:int,inquiry_id:int,port_name:string,status:int}>
+     */
+    public static function fetchPortMetaMap(?int $inquiryId = null): array
+    {
+        $query = Db::table('crm_inquiry_port')->field('id,inquiry_id,port_name,status');
+        if ($inquiryId !== null && $inquiryId > 0) {
+            $query->where('inquiry_id', '=', $inquiryId);
+        }
+        $rows = $query->select();
+        $map = [];
+        foreach ((array)$rows as $row) {
+            $pid = (int)($row['id'] ?? 0);
+            if ($pid <= 0) {
+                continue;
+            }
+            $map[$pid] = [
+                'id' => $pid,
+                'inquiry_id' => (int)($row['inquiry_id'] ?? 0),
+                'port_name' => trim((string)($row['port_name'] ?? '')),
+                'status' => (int)($row['status'] ?? 0),
+            ];
+        }
+        return $map;
+    }
+
+    /**
+     * 规范化单个端口的展示名称，明确区分：
+     * - 空端口：未指定端口
+     * - 端口记录已缺失（crm_inquiry_port 中无记录）：端口记录已缺失(ID:X)
+     * - 已停用端口（status != 0）：名称（已停用）
+     * - 有效但未绑定当前活跃运营的端口：保留端口名（在虚拟分组下可按需标记未分配）
+     */
+    public static function formatSinglePortDisplayName(int $portId, array $portMetaMap, bool $markUnassignedValid = false, string $fallbackName = '未指定端口'): string
+    {
+        if ($portId <= 0) {
+            return $fallbackName;
+        }
+        if (!isset($portMetaMap[$portId])) {
+            return '端口记录已缺失(ID:' . $portId . ')';
+        }
+        $meta = $portMetaMap[$portId];
+        $name = trim((string)($meta['port_name'] ?? ''));
+        if ($name === '') {
+            $name = 'ID:' . $portId;
+        }
+        if ((int)($meta['status'] ?? 0) !== 0) {
+            if (mb_strpos($name, '已停用') === false) {
+                $name .= '（已停用）';
+            }
+            return $name;
+        }
+        if ($markUnassignedValid && mb_strpos($name, '未分配') === false) {
+            $name .= '（未分配）';
+        }
+        return $name;
+    }
+
+    /**
+     * 格式化单条询盘的原始多端口展示字符串（供 Excel Sheet4 等原始明细展示，绝不因逗号多值丢弃后续端口）。
+     */
+    public static function formatLeadMultiPortDisplay($rawPortId, array $portMetaMap): string
+    {
+        $portIds = self::parseLeadPortIds($rawPortId);
+        if (empty($portIds)) {
+            return '';
+        }
+        $labels = [];
+        foreach ($portIds as $pid) {
+            $labels[] = self::formatSinglePortDisplayName($pid, $portMetaMap, false, '');
+        }
+        return implode(' / ', $labels);
+    }
+
+    /**
+     * 判断一条询盘是否命中虚拟分组「历史已停用／未分配端口」：
+     * - 无任何有效正整数端口（空字符串 / NULL / 仅无效值）
+     * - 或包含至少一个不在当前活跃运营已分配端口集合内的端口（包括已停用端口、有效未绑定端口、记录缺失端口）
+     * 从而避免单条混合端口询盘（如 正常端口 + 停用端口）在虚拟分组中被无声丢弃。
+     *
+     * @param mixed              $rawPortId
+     * @param array<int, bool>   $assignedPortSet
+     * @param array<int, bool>|null $allowedPortSet 当前登录人允许查看的端口集合（null 表示无端口级限制，如超管/管理层/刘彪整C端）
+     */
+    public static function leadMatchesUnassignedVirtualGroup($rawPortId, array $assignedPortSet, ?array $allowedPortSet = null): bool
+    {
+        $leadPorts = self::parseLeadPortIds($rawPortId);
+        if (empty($leadPorts)) {
+            // 普通运营有端口白名单限制时，不得通过空端口越权查看未分配询盘
+            return $allowedPortSet === null;
+        }
+        foreach ($leadPorts as $pid) {
+            if ($allowedPortSet !== null && !isset($allowedPortSet[$pid])) {
+                continue;
+            }
+            if (!isset($assignedPortSet[$pid])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 构建多端口场景下的精确端口归属汇总（第三屏及导出 Sheet3 共享核心算法）：
+     * - 严格按 lead.id 去重计算唯一询盘数 summary.total_count / unique_lead_count；
+     * - 同步返回 port_attribution_total（端口归属次数，多端口询盘可能 > unique_lead_count）；
+     * - mode='staff' 时，严格仅统计落在 (staff_port_ids ∩ allowed_port_ids) 内的端口，不再取第一有效端口导致跨运营错归！
+     * - mode='unassigned' 时，保留空端口、记录缺失端口、已停用端口、未绑定有效端口，且保留混合端口中的历史未分配部分！
+     *
+     * @param array $leadRows     [['id' => int, 'port_id' => string|null], ...]
+     * @param array $portMetaMap  fetchPortMetaMap() 返回值
+     * @param array $options      mode('all'|'staff'|'unassigned'), staff_port_ids(int[]), allowed_port_ids(int[]|null), assigned_port_ids(int[]), fallback_name(string)
+     * @return array{data:array,summary:array}
+     */
+    public static function summarizeLeadPortAttributions(array $leadRows, array $portMetaMap, array $options = []): array
+    {
+        $mode = (string)($options['mode'] ?? 'all');
+        $fallbackName = (string)($options['fallback_name'] ?? '未指定端口');
+
+        $allowedPortSet = null;
+        if (array_key_exists('allowed_port_ids', $options) && is_array($options['allowed_port_ids'])) {
+            $allowedPortSet = [];
+            foreach ($options['allowed_port_ids'] as $pid) {
+                $pidInt = (int)$pid;
+                if ($pidInt > 0) {
+                    $allowedPortSet[$pidInt] = true;
+                }
+            }
+        }
+
+        $staffPortSet = [];
+        if (isset($options['staff_port_ids']) && is_array($options['staff_port_ids'])) {
+            foreach ($options['staff_port_ids'] as $pid) {
+                $pidInt = (int)$pid;
+                if ($pidInt > 0) {
+                    $staffPortSet[$pidInt] = true;
+                }
+            }
+        }
+
+        $assignedPortSet = [];
+        if (isset($options['assigned_port_ids']) && is_array($options['assigned_port_ids'])) {
+            foreach ($options['assigned_port_ids'] as $pid) {
+                $pidInt = (int)$pid;
+                if ($pidInt > 0) {
+                    $assignedPortSet[$pidInt] = true;
+                }
+            }
+        }
+
+        // 先按 lead.id 去重（无 id 时按行序兜底），确保唯一询盘数绝不被上游重复行放大
+        $dedupRows = [];
+        $fallbackSeq = 0;
+        foreach ($leadRows as $row) {
+            $lid = (int)($row['id'] ?? ($row['leads_id'] ?? 0));
+            $rowKey = $lid > 0 ? ('id_' . $lid) : ('row_' . (++$fallbackSeq));
+            if (!isset($dedupRows[$rowKey])) {
+                $dedupRows[$rowKey] = $row;
+            }
+        }
+
+        $groups = [];
+        $matchedLeadCount = 0;
+        $portAttributionTotal = 0;
+
+        foreach ($dedupRows as $row) {
+            $leadPorts = self::parseLeadPortIds($row['port_id'] ?? '');
+            $matchedBuckets = [];
+
+            if ($mode === 'staff') {
+                // 下钻具体运营人员：仅统计属于 (该运营合法端口 ∩ 当前登录人权限端口) 的真实归属端口
+                foreach ($leadPorts as $pid) {
+                    if (!isset($staffPortSet[$pid])) {
+                        continue;
+                    }
+                    if ($allowedPortSet !== null && !isset($allowedPortSet[$pid])) {
+                        continue;
+                    }
+                    $matchedBuckets['p_' . $pid] = [
+                        'port_id' => $pid,
+                        'port_name' => self::formatSinglePortDisplayName($pid, $portMetaMap, false, $fallbackName),
+                    ];
+                }
+            } elseif ($mode === 'unassigned') {
+                if (empty($leadPorts)) {
+                    if ($allowedPortSet === null) {
+                        $matchedBuckets['p_0'] = [
+                            'port_id' => 0,
+                            'port_name' => $fallbackName,
+                        ];
+                    }
+                } else {
+                    foreach ($leadPorts as $pid) {
+                        if ($allowedPortSet !== null && !isset($allowedPortSet[$pid])) {
+                            continue;
+                        }
+                        if (isset($assignedPortSet[$pid])) {
+                            // 已分配给当前活跃运营的端口归于对应运营人员，不放入未分配虚拟分组端口明细
+                            continue;
+                        }
+                        $matchedBuckets['p_' . $pid] = [
+                            'port_id' => $pid,
+                            'port_name' => self::formatSinglePortDisplayName($pid, $portMetaMap, true, $fallbackName),
+                        ];
+                    }
+                }
+            } else {
+                // 全渠道端口汇总模式
+                if (empty($leadPorts)) {
+                    if ($allowedPortSet === null) {
+                        $matchedBuckets['p_0'] = [
+                            'port_id' => 0,
+                            'port_name' => $fallbackName,
+                        ];
+                    }
+                } else {
+                    foreach ($leadPorts as $pid) {
+                        if ($allowedPortSet !== null && !isset($allowedPortSet[$pid])) {
+                            continue;
+                        }
+                        $matchedBuckets['p_' . $pid] = [
+                            'port_id' => $pid,
+                            'port_name' => self::formatSinglePortDisplayName($pid, $portMetaMap, false, $fallbackName),
+                        ];
+                    }
+                }
+            }
+
+            if (empty($matchedBuckets)) {
+                continue;
+            }
+
+            $matchedLeadCount++;
+            foreach ($matchedBuckets as $bKey => $bMeta) {
+                if (!isset($groups[$bKey])) {
+                    $groups[$bKey] = [
+                        'port_id' => (int)$bMeta['port_id'],
+                        'port_name' => (string)$bMeta['port_name'],
+                        'yw_num' => 0,
+                    ];
+                }
+                $groups[$bKey]['yw_num']++;
+                $portAttributionTotal++;
+            }
+        }
+
+        $result = array_values($groups);
+        usort($result, function ($a, $b) {
+            if ((int)$a['yw_num'] !== (int)$b['yw_num']) {
+                return (int)$b['yw_num'] <=> (int)$a['yw_num'];
+            }
+            return strcmp((string)$a['port_name'], (string)$b['port_name']);
+        });
+        foreach ($result as $i => &$r) {
+            $r['rank'] = $i + 1;
+        }
+        unset($r);
+
+        return [
+            'data' => $result,
+            'summary' => [
+                'total_count' => $matchedLeadCount,
+                'unique_lead_count' => $matchedLeadCount,
+                'port_attribution_total' => $portAttributionTotal,
+                'has_multi_port' => $portAttributionTotal > $matchedLeadCount,
+            ],
         ];
     }
 }

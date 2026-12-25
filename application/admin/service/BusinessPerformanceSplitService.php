@@ -139,37 +139,192 @@ class BusinessPerformanceSplitService
         return $rows;
     }
 
-    public function aggregateOrderPerformance(array $orders, array $adminById = []): array
+    /**
+     * 将元金额精确转为整型分，避免数万笔订单跨批次累计产生浮点误差。
+     */
+    public static function toCents($amount): int
+    {
+        return (int)round(((float)$amount) * 100);
+    }
+
+    /**
+     * 将整型分还原为保留两位小数的元金额。
+     */
+    public static function fromCents(int $cents): float
+    {
+        return round($cents / 100, 2);
+    }
+
+    /**
+     * 基于稳定主键游标（id > $lastId AND id <= $maxId ORDER BY id ASC）分批迭代订单查询，
+     * 彻底消除 limit(20000) 统计截断：
+     * - 稳定主键排序，不因 order_time 相同跳过或重复读取记录；
+     * - 固定闭区间上界 max_id，不加长写锁且避免并发新插订单拖尾；
+     * - 支持通过 $batchSize 灵活控制批次大小（默认 2000）。
+     *
+     * @param callable $queryFactory function(): \think\db\Query 每次返回带完整权限与筛选条件的新鲜 Query
+     * @param callable $onBatch      function(array $rows): void
+     * @param int      $batchSize
+     * @param string   $idColumn
+     * @return array{batches:int,total_rows:int,max_id:int}
+     */
+    public static function iterateQueryByIdCursor(callable $queryFactory, callable $onBatch, int $batchSize = 2000, string $idColumn = 'id'): array
+    {
+        $batchSize = max(1, (int)$batchSize);
+        $maxIdVal = $queryFactory()->max($idColumn);
+        $maxId = is_numeric($maxIdVal) ? (int)$maxIdVal : 0;
+        if ($maxId <= 0) {
+            return ['batches' => 0, 'total_rows' => 0, 'max_id' => 0];
+        }
+
+        $lastId = 0;
+        $batches = 0;
+        $totalRows = 0;
+        $seenBatchGuard = 0;
+        while ($lastId < $maxId) {
+            $rows = $queryFactory()
+                ->where($idColumn, '>', $lastId)
+                ->where($idColumn, '<=', $maxId)
+                ->order($idColumn, 'asc')
+                ->limit($batchSize)
+                ->select();
+            if (is_object($rows) && method_exists($rows, 'toArray')) {
+                $rowsArr = $rows->toArray();
+            } elseif (is_array($rows)) {
+                $rowsArr = $rows;
+            } else {
+                $rowsArr = iterator_to_array($rows);
+            }
+
+            if (empty($rowsArr)) {
+                break;
+            }
+
+            $batchMaxId = $lastId;
+            foreach ($rowsArr as $row) {
+                $rid = (int)($row[$idColumn] ?? ($row['id'] ?? 0));
+                if ($rid > $batchMaxId) {
+                    $batchMaxId = $rid;
+                }
+            }
+            if ($batchMaxId <= $lastId) {
+                // 防御性保护：防止异常非单调主键导致死循环
+                break;
+            }
+
+            $batches++;
+            $totalRows += count($rowsArr);
+            $onBatch($rowsArr);
+            $lastId = $batchMaxId;
+
+            if (count($rowsArr) < $batchSize) {
+                break;
+            }
+            $seenBatchGuard++;
+            if ($seenBatchGuard > 1000000) {
+                break;
+            }
+        }
+
+        return [
+            'batches' => $batches,
+            'total_rows' => $totalRows,
+            'max_id' => $maxId,
+        ];
+    }
+
+    /**
+     * 创建支持跨批次流式增量聚合的业务员业绩累加器（全程整型分累计，保证 0 浮点误差与利润守恒）。
+     */
+    public function createPerformanceAccumulator(): array
+    {
+        return [
+            'agg_map' => [],
+            'total_profit_cents' => 0,
+            'total_money_cents' => 0,
+            'order_ids' => [],
+        ];
+    }
+
+    /**
+     * 将单笔订单增量合入业务员业绩累加器（按订单 id 去重防御，复用 splitOrderProfit）。
+     */
+    public function accumulateOrderPerformance(array &$state, array $order, array $adminById = []): void
+    {
+        $orderId = (int)($order['id'] ?? 0);
+        if ($orderId > 0) {
+            if (isset($state['order_ids'][$orderId])) {
+                return;
+            }
+            $state['order_ids'][$orderId] = true;
+        }
+
+        $orderTime = trim((string)($order['order_time'] ?? ''));
+        foreach ($this->splitOrderProfit($order, $adminById) as $splitRow) {
+            $username = trim((string)($splitRow['username'] ?? ''));
+            if ($username === '') {
+                continue;
+            }
+            if (!isset($state['agg_map'][$username])) {
+                $state['agg_map'][$username] = [
+                    'username' => $username,
+                    'order_count' => 0,
+                    'total_profit_cents' => 0,
+                    'total_money_cents' => 0,
+                    'snap_team_name' => '',
+                    'latest_order_time' => '',
+                ];
+            }
+            $profitCents = self::toCents($splitRow['profit'] ?? 0);
+            $moneyCents = self::toCents($splitRow['money'] ?? 0);
+            $state['agg_map'][$username]['order_count'] += (int)($splitRow['order_count_weight'] ?? 0);
+            $state['agg_map'][$username]['total_profit_cents'] += $profitCents;
+            $state['agg_map'][$username]['total_money_cents'] += $moneyCents;
+
+            $teamName = trim((string)($splitRow['team_name'] ?? ''));
+            if ($teamName !== '' && ($state['agg_map'][$username]['latest_order_time'] === '' || strcmp($orderTime, (string)$state['agg_map'][$username]['latest_order_time']) >= 0)) {
+                $state['agg_map'][$username]['snap_team_name'] = $teamName;
+                $state['agg_map'][$username]['latest_order_time'] = $orderTime;
+            }
+
+            $state['total_profit_cents'] += $profitCents;
+            $state['total_money_cents'] += $moneyCents;
+        }
+    }
+
+    /**
+     * 结束流式增量聚合，输出与 aggregateOrderPerformance 完全兼容的结果结构。
+     */
+    public function finalizePerformanceAccumulator(array $state): array
     {
         $aggMap = [];
-        $totalProfit = 0.0;
-        $totalMoney = 0.0;
+        foreach ((array)($state['agg_map'] ?? []) as $username => $row) {
+            $aggMap[$username] = [
+                'username' => (string)($row['username'] ?? $username),
+                'order_count' => (int)($row['order_count'] ?? 0),
+                'total_profit' => self::fromCents((int)($row['total_profit_cents'] ?? 0)),
+                'total_money' => self::fromCents((int)($row['total_money_cents'] ?? 0)),
+                'snap_team_name' => (string)($row['snap_team_name'] ?? ''),
+                'latest_order_time' => (string)($row['latest_order_time'] ?? ''),
+            ];
+        }
+        return [
+            'agg_map' => $aggMap,
+            'total_profit' => self::fromCents((int)($state['total_profit_cents'] ?? 0)),
+            'total_money' => self::fromCents((int)($state['total_money_cents'] ?? 0)),
+        ];
+    }
+
+    public function aggregateOrderPerformance(array $orders, array $adminById = []): array
+    {
+        $state = $this->createPerformanceAccumulator();
         foreach ($orders as $order) {
             if (!is_array($order)) {
                 continue;
             }
-            $orderTime = trim((string)($order['order_time'] ?? ''));
-            foreach ($this->splitOrderProfit($order, $adminById) as $splitRow) {
-                $username = trim((string)($splitRow['username'] ?? ''));
-                if ($username === '') {
-                    continue;
-                }
-                if (!isset($aggMap[$username])) {
-                    $aggMap[$username] = ['username' => $username, 'order_count' => 0, 'total_profit' => 0.0, 'total_money' => 0.0, 'snap_team_name' => '', 'latest_order_time' => ''];
-                }
-                $aggMap[$username]['order_count'] += (int)($splitRow['order_count_weight'] ?? 0);
-                $aggMap[$username]['total_profit'] = round((float)$aggMap[$username]['total_profit'] + (float)($splitRow['profit'] ?? 0), 2);
-                $aggMap[$username]['total_money'] = round((float)$aggMap[$username]['total_money'] + (float)($splitRow['money'] ?? 0), 2);
-                $teamName = trim((string)($splitRow['team_name'] ?? ''));
-                if ($teamName !== '' && ($aggMap[$username]['latest_order_time'] === '' || strcmp($orderTime, (string)$aggMap[$username]['latest_order_time']) >= 0)) {
-                    $aggMap[$username]['snap_team_name'] = $teamName;
-                    $aggMap[$username]['latest_order_time'] = $orderTime;
-                }
-                $totalProfit = round($totalProfit + (float)($splitRow['profit'] ?? 0), 2);
-                $totalMoney = round($totalMoney + (float)($splitRow['money'] ?? 0), 2);
-            }
+            $this->accumulateOrderPerformance($state, $order, $adminById);
         }
-        return ['agg_map' => $aggMap, 'total_profit' => round($totalProfit, 2), 'total_money' => round($totalMoney, 2)];
+        return $this->finalizePerformanceAccumulator($state);
     }
 
     private function normalizeIdList(array $items): array
