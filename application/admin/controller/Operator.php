@@ -34,6 +34,18 @@ class Operator extends Common
      * @var int
      */
     protected $performanceCursorBatchSize = 2000;
+
+    /**
+     * 单次同步 Excel 导出原始明细安全上限（生产默认 100000，仅允许隔离测试经反射注入小阈值，绝不由外部 HTTP 控制）
+     * @var int
+     */
+    private $exportMaxRawDetailRows = self::EXPORT_MAX_RAW_DETAIL_ROWS;
+
+    /**
+     * 运营询盘原始明细游标分批读取批次大小（默认 2000，可在隔离测试经反射调整）
+     * @var int
+     */
+    private $operationExportBatchSize = 2000;
     public function perList()
     {
         if (request()->isPost()) {
@@ -791,12 +803,8 @@ $this->assign('adminResult', $adminResult);
             'product_data' => [],
         ];
         $keyword  = $params['keyword'] ?? [];
-        // 缓存 admin 信息，避免重复查询
-        static $admin_info_cache = null;
-        if ($admin_info_cache === null) {
-            $admin_info_cache = Admin::getMyInfo();
-        }
-        $current_admin = $admin_info_cache;
+        // 按当前登录 aid 获取 admin 信息，避免同进程跨账号切换时读取过期缓存
+        $current_admin = Admin::getMyInfo();
         $where = [$this->getOrgWhere($current_admin['org']), ['is_open', '=', 1],];
         // 对于子查询，使用不带别名的条件，直接构建时间条件而不是使用闭包
         $l_where_sub = [['status', '=', 1]];
@@ -848,9 +856,9 @@ $this->assign('adminResult', $adminResult);
         $regularOpScopePanel = $isRegularOperatorPanel ? OperatorInquiryScopeService::resolveScope($current_admin_info_panel) : null;
 
         //运营数据 - 根据 inquiry_id 和 port_id 匹配活跃运营人员，并补充历史已停用／未分配端口分组
-        $yyData = $this->getYyLeadsSubQuery($l_where_sub)
+        $yyData = $this->getYyLeadsSubQuery($l_where_sub, $regularOpScopePanel)
             ->group('a.username,a.team_name,a.inquiry_id,a.port_id')
-            ->field('a.username,a.team_name,a.inquiry_id,a.port_id,count(l.id) as yy_num')
+            ->field('a.username,a.team_name,a.inquiry_id,a.port_id,count(DISTINCT l.id) as yy_num')
             ->order('yy_num', 'desc')
             ->order('a.team_name')
             ->order('a.username')
@@ -870,7 +878,7 @@ $this->assign('adminResult', $adminResult);
         unset($item);
 
         // 按团队名称汇总（只统计运营组人员；按 DISTINCT l.id 去重避免同团队多端口跨运营重复膨胀）
-        $yyData_total = $this->getYyLeadsSubQuery($l_where_sub)
+        $yyData_total = $this->getYyLeadsSubQuery($l_where_sub, $regularOpScopePanel)
             ->where('a.team_name', '<>', '')
             ->group('a.team_name')
             ->field('a.team_name,count(DISTINCT l.id) as yy_num')
@@ -894,6 +902,24 @@ $this->assign('adminResult', $adminResult);
                 ];
             }
         }
+
+        // 计算控制面板运营询盘汇总的真实唯一询盘数（按 crm_leads.id 去重，严格区分唯一询盘数与多归属次数）
+        $yyUniqueLeadCount = 0;
+        if (!$isRegularOperatorPanel || (is_array($regularOpScopePanel) && ($regularOpScopePanel['mode'] ?? 'empty') !== 'empty')) {
+            $yyUniqueQuery = Db::table('crm_leads')->where($l_where_sub);
+            if ($isRegularOperatorPanel && is_array($regularOpScopePanel)) {
+                OperatorInquiryScopeService::applyScopeToQuery($yyUniqueQuery, $regularOpScopePanel, '', 'panel_yy_uniq');
+            }
+            $yyUniqueLeadCount = (int)$yyUniqueQuery->count('DISTINCT id');
+        }
+        $yyStaffAttributionTotal = array_sum(array_map('intval', array_column($yyData, 'yy_num')));
+        $yyTeamAttributionTotal = array_sum(array_map('intval', array_column($yyData_total, 'yy_num')));
+        $yySummary = [
+            'unique_lead_count' => $yyUniqueLeadCount,
+            'staff_attribution_total' => $yyStaffAttributionTotal,
+            'team_attribution_total' => $yyTeamAttributionTotal,
+            'has_multi_attribution' => ($yyStaffAttributionTotal !== $yyUniqueLeadCount || $yyTeamAttributionTotal !== $yyUniqueLeadCount),
+        ];
 
         // 询盘产品数据 Top10：全局视角不再依赖当前活跃运营端口白名单，保留历史停用来源/端口/软删产品询盘；
         // 普通运营人员仍严格受 OperatorInquiryScopeService 约束
@@ -992,16 +1018,23 @@ $this->assign('adminResult', $adminResult);
         $data['xp_count'] = $xp_count;
         $data['profit'] = $profit;
 
-        //总询盘统计 - 按渠道和端口统计
-        $total_inquiry_stats = $this->getTotalInquiryStats($l_where_sub);
+        //总询盘统计 - 按渠道和端口统计（复用共享多端口解析与历史兜底口径，并输出唯一询盘数 vs 端口归属次数摘要）
+        $total_inquiry_stats_summary = [
+            'unique_lead_count' => 0,
+            'port_attribution_total' => 0,
+            'has_multi_port' => false,
+        ];
+        $total_inquiry_stats = $this->getTotalInquiryStats($l_where_sub, $regularOpScopePanel, $total_inquiry_stats_summary);
 
         $data['yw_data']['list'] = $ywData;
         $data['yw_data']['total'] = $ywData_total;
         $data['yy_data']['list'] = $yyData;
         $data['yy_data']['total'] = $yyData_total;
+        $data['yy_data']['summary'] = $yySummary;
         $data['product_data']['oper_prod'] = $oper_prod;
         $data['product_data']['order_prod'] = $order_prod;
         $data['total_inquiry_stats'] = $total_inquiry_stats;
+        $data['total_inquiry_stats_summary'] = $total_inquiry_stats_summary;
 
         $data['org'] = trim($current_admin['org'], $this->org_fgx);
 
@@ -1221,13 +1254,30 @@ $this->assign('adminResult', $adminResult);
     }
 
     /**
-     * 获取运营人员询盘数据的子查询
-     * 根据 crm_leads 的 inquiry_id 和 port_id 匹配 admin 表中的运营人员
-     * port_id 是多选字段（逗号分隔），需要检查交集
+     * 返回与正常运营询盘查询兼容的 a/l 双别名空集。
+     * 子查询与外层均使用 1=0，保证真正空结果，且后续 COUNT(DISTINCT l.id) 可正常解析。
      */
-    private function getYyLeadsSubQuery($where)
+    private function getEmptyYyLeadsSubQuery()
+    {
+        $emptyLeadsSql = Db::table('crm_leads')
+            ->where('1=0')
+            ->field('id,inquiry_id,port_id')
+            ->buildSql();
+        return Db::table('admin')->alias('a')
+            ->leftJoin([$emptyLeadsSql => 'l'], '1=0')
+            ->where('1=0');
+    }
+
+    /**
+     * 获取运营人员询盘数据的子查询
+     * 根据 crm_leads 的 inquiry_id 和 port_id 匹配 admin 表中的运营人员（复用共享多分隔符严格端口匹配与权限范围收敛）
+     */
+    private function getYyLeadsSubQuery($where, ?array $scope = null)
     {
         $current_admin = Admin::getMyInfo();
+        if (is_array($scope) && ($scope['mode'] ?? 'empty') === 'empty') {
+            return $this->getEmptyYyLeadsSubQuery();
+        }
         
         // 处理 where 条件，将带表别名的字段转换为不带别名的（因为子查询中没有别名）
         $sub_where = [];
@@ -1268,66 +1318,84 @@ $this->assign('adminResult', $adminResult);
         }
         
         // 构建子查询：查询所有符合条件的 leads（有 inquiry_id 和 port_id）
-        // 使用 * 选择所有字段以确保包含 id 字段
-        $subQuery = Db::table('crm_leads')
+        $subQueryBuilder = Db::table('crm_leads')
             ->where($sub_where)
             ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
+            ->whereNotNull('inquiry_id')
             ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->buildSql();
+            ->whereNotNull('port_id');
+        if (is_array($scope)) {
+            OperatorInquiryScopeService::applyScopeToQuery($subQueryBuilder, $scope, '', 'yy_sub');
+        }
+        $subQuery = $subQueryBuilder->buildSql();
         
         // 先获取所有运营人员及其 port_id 列表，用于构建 JOIN 条件
         // 只统计用户组是运营的人员（group_id = yygid）
-        $yy_admins = Db::table('admin')
+        $yyAdminQuery = Db::table('admin')
             ->where($this->getOrgWhere($current_admin['org']))
             ->where('group_id', '=', $this->yygid)
             ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
+            ->whereNotNull('inquiry_id')
             ->where('port_id', '<>', '')
-            ->where('port_id', '<>', null)
-            ->where('is_open', '=', 1)
+            ->whereNotNull('port_id')
+            ->where('is_open', '=', 1);
+        $scopeMode = is_array($scope) ? (string)($scope['mode'] ?? '') : '';
+        $scopeInquiryId = is_array($scope) ? (int)($scope['inquiry_id'] ?? 0) : 0;
+        $scopeAllowedPorts = null;
+        if ($scopeMode === 'whole_channel' && $scopeInquiryId > 0) {
+            $yyAdminQuery->where('inquiry_id', '=', $scopeInquiryId);
+        } elseif ($scopeMode === 'channel_ports' && $scopeInquiryId > 0) {
+            $yyAdminQuery->where('inquiry_id', '=', $scopeInquiryId);
+            $scopeAllowedPorts = array_values(array_unique(array_filter(array_map('intval', (array)($scope['port_ids'] ?? [])), function ($v) {
+                return $v > 0;
+            })));
+        }
+        $yy_admins = $yyAdminQuery
             ->field('admin_id,inquiry_id,port_id')
             ->select();
         
-        // 构建 JOIN 条件：对于每个运营人员，检查其 port_id 是否与 leads 的 port_id 有交集
+        // 构建 JOIN 条件：对于每个运营人员，使用共享多分隔符严格端口匹配检查 port_id 交集
         $joinConditions = [];
-        foreach ($yy_admins as $admin) {
-            $admin_inquiry_id = $admin['inquiry_id'];
-            $admin_port_ids = !empty($admin['port_id']) ? array_filter(explode(',', $admin['port_id'])) : [];
-            
-            if (empty($admin_port_ids)) continue;
-            
-            // 为每个 port_id 构建 FIND_IN_SET 条件
-            $port_conditions = [];
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $port_conditions[] = "FIND_IN_SET('{$port_id}', l.port_id) > 0";
-                }
+        $matchedAdminIds = [];
+        foreach ((array)$yy_admins as $admin) {
+            $adminId = (int)($admin['admin_id'] ?? 0);
+            $admin_inquiry_id = (int)($admin['inquiry_id'] ?? 0);
+            if ($adminId <= 0 || $admin_inquiry_id <= 0) {
+                continue;
             }
-            
-            if (!empty($port_conditions)) {
-                $port_where = '(' . implode(' OR ', $port_conditions) . ')';
-                $joinConditions[] = "(a.admin_id = {$admin['admin_id']} AND l.inquiry_id = {$admin_inquiry_id} AND {$port_where})";
+            $admin_port_ids = OperatorInquiryScopeService::parseLeadPortIds($admin['port_id'] ?? '');
+            if ($scopeAllowedPorts !== null) {
+                $admin_port_ids = array_values(array_intersect($admin_port_ids, $scopeAllowedPorts));
+            }
+            if (empty($admin_port_ids)) {
+                continue;
+            }
+            $port_where = OperatorInquiryScopeService::buildPortIntersectSqlWhere('l.port_id', $admin_port_ids);
+            if ($port_where !== '1=0') {
+                $joinConditions[] = "(a.admin_id = {$adminId} AND l.inquiry_id = {$admin_inquiry_id} AND {$port_where})";
+                $matchedAdminIds[$adminId] = $adminId;
             }
         }
         
-        if (empty($joinConditions)) {
-            return Db::table('admin')->alias('a')->where('1=0');
+        if (empty($joinConditions) || empty($matchedAdminIds)) {
+            return $this->getEmptyYyLeadsSubQuery();
         }
         
         $joinCondition = '(' . implode(' OR ', $joinConditions) . ')';
         
-        return Db::table('admin')->alias('a')
+        $outerQuery = Db::table('admin')->alias('a')
             ->leftJoin([$subQuery => 'l'], $joinCondition)
             ->where($this->getOrgWhere($current_admin['org']))
             ->where('a.group_id', '=', $this->yygid)
             ->where('a.inquiry_id', '<>', '')
-            ->where('a.inquiry_id', '<>', null)
+            ->whereNotNull('a.inquiry_id')
             ->where('a.port_id', '<>', '')
-            ->where('a.port_id', '<>', null)
+            ->whereNotNull('a.port_id')
             ->where('a.is_open', '=', 1);
+        if (is_array($scope)) {
+            $outerQuery->where('a.admin_id', 'in', array_values($matchedAdminIds));
+        }
+        return $outerQuery;
     }
 
     public function getProdAll()
@@ -1471,15 +1539,27 @@ $this->assign('adminResult', $adminResult);
         }
         // 时间段内所有有效客户（保留历史停用来源/端口及空端口，普通运营仍按授权范围收敛）
         $leadsQuery = Db::table('crm_leads')->where($l_where);
+        $allowedPortSet = null;
+        $scope = null;
         if ($isRegularOperator) {
             $scope = OperatorInquiryScopeService::resolveScope($current_admin_info);
             if (($scope['mode'] ?? 'empty') === 'empty') {
                 $leadsQuery->where('1=0');
+                $allowedPortSet = [];
             } else {
                 OperatorInquiryScopeService::applyScopeToQuery($leadsQuery, $scope, '', 'cross_leads');
+                if (($scope['mode'] ?? '') === 'channel_ports') {
+                    $allowedPortSet = [];
+                    foreach ((array)($scope['port_ids'] ?? []) as $pid) {
+                        $pidInt = (int)$pid;
+                        if ($pidInt > 0) {
+                            $allowedPortSet[$pidInt] = true;
+                        }
+                    }
+                }
             }
         }
-        $leads = $leadsQuery->fetchCollection()->select();
+        $leads = $leadsQuery->field('id,pr_user,inquiry_id,port_id')->select();
 
         //所有业务
         $yw_where = array_merge($a_where, [['group_id', 'in', [$this->ywgid, $this->ywzgid]]]);
@@ -1490,7 +1570,7 @@ $this->assign('adminResult', $adminResult);
             ->select();
 
         //所有运营 - 根据 inquiry_id 和 port_id 有值的记录
-        $yy_admins = Db::table('admin')
+        $yy_admins_raw = Db::table('admin')
             ->where($a_where)
             ->where('group_id', '=', $this->yygid)
             ->where('inquiry_id', '<>', '')
@@ -1500,39 +1580,87 @@ $this->assign('adminResult', $adminResult);
             ->where('username', '<>', '')
             ->order('team_name,username')
             ->select();
-        
-        // 构建运营人员映射表 - 由于 port_id 是逗号分隔的多选值，需要检查交集
+
+        // 构建运营人员映射表（统一使用 OperatorInquiryScopeService::parseLeadPortIds，支持多分隔符与严格正整数校验）
         $yy_map = [];
-        foreach ($yy_admins as $yy_admin) {
-            $admin_inquiry_id = $yy_admin['inquiry_id'];
-            $admin_port_ids = !empty($yy_admin['port_id']) ? array_filter(explode(',', $yy_admin['port_id'])) : [];
-            
-            // 为每个运营人员创建一个键，包含 inquiry_id 和所有 port_id
-            foreach ($admin_port_ids as $port_id) {
-                $port_id = trim($port_id);
-                if ($port_id) {
-                    $key = $admin_inquiry_id . '_' . $port_id;
-                    if (!isset($yy_map[$key])) {
-                        $yy_map[$key] = [];
-                    }
-                    $yy_map[$key][] = $yy_admin['username'];
+        $assignedPortsByInquiry = [];
+        $yy_admins = [];
+        $scopeInquiryId = (is_array($scope) && isset($scope['inquiry_id'])) ? (int)$scope['inquiry_id'] : 0;
+        foreach ((array)$yy_admins_raw as $yy_admin) {
+            $admin_inquiry_id = (int)($yy_admin['inquiry_id'] ?? 0);
+            if ($admin_inquiry_id <= 0) {
+                continue;
+            }
+            $admin_port_ids = OperatorInquiryScopeService::parseLeadPortIds($yy_admin['port_id'] ?? '');
+            if (empty($admin_port_ids)) {
+                continue;
+            }
+            foreach ($admin_port_ids as $pid) {
+                $assignedPortsByInquiry[$admin_inquiry_id][$pid] = true;
+            }
+
+            // 普通运营人员端口级权限：仅保留与其合法授权端口有交集的运营列与映射，避免泄露他人端口归属
+            $visiblePortIds = $admin_port_ids;
+            if ($allowedPortSet !== null) {
+                if ($scopeInquiryId > 0 && $admin_inquiry_id !== $scopeInquiryId) {
+                    continue;
                 }
+                $visiblePortIds = array_values(array_filter($admin_port_ids, function ($pid) use ($allowedPortSet) {
+                    return isset($allowedPortSet[$pid]);
+                }));
+                if (empty($visiblePortIds)) {
+                    continue;
+                }
+            } elseif (is_array($scope) && ($scope['mode'] ?? '') === 'whole_channel' && $scopeInquiryId > 0 && $admin_inquiry_id !== $scopeInquiryId) {
+                continue;
+            }
+
+            $yy_admins[] = $yy_admin;
+            foreach ($visiblePortIds as $pid) {
+                $key = $admin_inquiry_id . '_' . $pid;
+                if (!isset($yy_map[$key])) {
+                    $yy_map[$key] = [];
+                }
+                $yy_map[$key][$yy_admin['username']] = $yy_admin['username'];
             }
         }
-        
-        // 构建交叉数据 - 匹配活跃运营，未被任何活跃运营认领的历史/停用/空端口归入虚拟列「历史已停用／未分配端口」
-        $cross = [];
+
+        // 构建交叉数据：
+        // 1) 按 crm_leads.id 严格去重，区分「唯一询盘数」与「归属次数」；
+        // 2) 活跃运营归属与「历史已停用／未分配端口」虚拟分组独立判定，绝不因互斥 else 丢弃混合端口中的历史停用/未分配/缺失端口归属。
+        $crossLeadIds = [];
+        $ywUniqueLeadIds = [];
+        $ywPortAttributionCounts = [];
+        $seenLeads = [];
         $hasUnassignedCross = false;
-        foreach ($leads as $lead) {
-            if (empty($lead['pr_user'])) continue;
-            
-            $lead_inquiry_id = (string)($lead['inquiry_id'] ?? '');
-            $lead_port_ids = !empty($lead['port_id']) ? array_unique(array_filter(array_map('trim', explode(',', (string)$lead['port_id'])))) : [];
+        $vCol = self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP;
+
+        foreach ((array)$leads as $lead) {
+            $leadId = (int)($lead['id'] ?? 0);
+            if ($leadId <= 0 || isset($seenLeads[$leadId])) {
+                continue;
+            }
+            $seenLeads[$leadId] = true;
+
+            $prUser = trim((string)($lead['pr_user'] ?? ''));
+            if ($prUser === '') {
+                continue;
+            }
+
+            $iidRaw = $lead['inquiry_id'] ?? 0;
+            $leadInquiryId = (is_numeric($iidRaw) && (int)$iidRaw > 0) ? (int)$iidRaw : 0;
+            $leadPortIds = OperatorInquiryScopeService::parseLeadPortIds($lead['port_id'] ?? '');
+            $effectivePortIds = $leadPortIds;
+            if ($allowedPortSet !== null) {
+                $effectivePortIds = array_values(array_filter($leadPortIds, function ($pid) use ($allowedPortSet) {
+                    return isset($allowedPortSet[$pid]);
+                }));
+            }
+
             $matchedOperators = [];
-            
-            foreach ($lead_port_ids as $port_id) {
-                if ($port_id !== '' && $lead_inquiry_id !== '') {
-                    $key = $lead_inquiry_id . '_' . $port_id;
+            if ($leadInquiryId > 0) {
+                foreach ($effectivePortIds as $pid) {
+                    $key = $leadInquiryId . '_' . $pid;
                     if (isset($yy_map[$key])) {
                         foreach ($yy_map[$key] as $yy_username) {
                             $matchedOperators[$yy_username] = true;
@@ -1541,53 +1669,57 @@ $this->assign('adminResult', $adminResult);
                 }
             }
 
+            $assignedSet = ($leadInquiryId > 0 && isset($assignedPortsByInquiry[$leadInquiryId])) ? $assignedPortsByInquiry[$leadInquiryId] : [];
+            $matchesVirtual = ($leadInquiryId <= 0)
+                ? ($allowedPortSet === null)
+                : OperatorInquiryScopeService::leadMatchesUnassignedVirtualGroup($lead['port_id'] ?? '', $assignedSet, $allowedPortSet);
+
             if (!empty($matchedOperators)) {
                 foreach (array_keys($matchedOperators) as $yy_username) {
-                    if (!isset($cross[$lead['pr_user']])) {
-                        $cross[$lead['pr_user']] = [];
-                    }
-                    if (!isset($cross[$lead['pr_user']][$yy_username])) {
-                        $cross[$lead['pr_user']][$yy_username] = 1;
-                    } else {
-                        $cross[$lead['pr_user']][$yy_username]++;
-                    }
+                    $crossLeadIds[$prUser][$yy_username][$leadId] = true;
                 }
-            } else {
+            }
+            if ($matchesVirtual) {
                 $hasUnassignedCross = true;
-                $vCol = self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP;
-                if (!isset($cross[$lead['pr_user']])) {
-                    $cross[$lead['pr_user']] = [];
-                }
-                if (!isset($cross[$lead['pr_user']][$vCol])) {
-                    $cross[$lead['pr_user']][$vCol] = 1;
-                } else {
-                    $cross[$lead['pr_user']][$vCol]++;
-                }
+                $crossLeadIds[$prUser][$vCol][$leadId] = true;
+            }
+            if (!empty($matchedOperators) || $matchesVirtual) {
+                $ywUniqueLeadIds[$prUser][$leadId] = true;
+                $portAttr = empty($effectivePortIds) ? 1 : count($effectivePortIds);
+                $ywPortAttributionCounts[$prUser] = (int)($ywPortAttributionCounts[$prUser] ?? 0) + $portAttr;
             }
         }
 
         if ($hasUnassignedCross) {
-            $yy_admins[] = ['username' => self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP];
+            $yy_admins[] = ['username' => $vCol];
         }
 
         // 按团队分组业务人员
         $team_colors = ['#db7070','#c6db70','#70db9b','#709bdb','#c670db',  '#FF6B6B', '#4ECDC4', '#45B7D1', '#96CEB4', '#FECA57', '#cf1717', '#aacf17', '#17cf60', '#1760cf', '#aa17cf']; // 每个组的颜色
         $color_index = 0;
 
-        // 构建横向表头（所有运营）
+        // 构建横向表头（所有运营 + 归属次数 + 唯一询盘数）
         $headers = ['姓名'];
         foreach ($yy_admins as $yy_admin) {
             $headers[] = $yy_admin['username'];
         }
-        $headers[] = '合计';
-        
-        // 转换 yy_admins 为数组格式以便后续使用
-        $yy_admins_array = $yy_admins;
+        $headers[] = '归属次数';
+        $headers[] = '唯一询盘数';
+        $attrColIdx = count($headers) - 2;
+        $uniqueColIdx = count($headers) - 1;
 
         // 按团队处理业务人员
         $teams = [];
-        foreach ($yw_admins as $yw_admin) {
+        $teamUniqueLeadIds = [];
+        $teamColLeadIds = [];
+        $teamPortAttributions = [];
+        $grandUniqueLeadIds = [];
+        $grandColLeadIds = [];
+        $grandPortAttributions = 0;
+
+        foreach ((array)$yw_admins as $yw_admin) {
             $team_name = $yw_admin['team_name'];
+            $ywUsername = (string)$yw_admin['username'];
             if (!isset($teams[$team_name])) {
                 $teams[$team_name] = [
                     'name' => $team_name,
@@ -1595,43 +1727,86 @@ $this->assign('adminResult', $adminResult);
                     'headers' => $headers,
                     'rows' => [],
                     'totals' => array_fill(0, count($headers), 0),
-                    'grandTotal' => 0
+                    'grandTotal' => 0,
+                    'uniqueLeadCount' => 0,
+                    'attributionTotal' => 0,
+                    'staffAttributionTotal' => 0,
+                    'portAttributionTotal' => 0,
+                    'hasMultiAttribution' => false,
                 ];
+                $teamUniqueLeadIds[$team_name] = [];
+                $teamColLeadIds[$team_name] = [];
+                $teamPortAttributions[$team_name] = 0;
                 $color_index++;
             }
 
             // 构建行数据
-            $row_data = [$yw_admin['username']];
-            $row_total = 0;
+            $row_data = [$ywUsername];
+            $row_attr_total = 0;
 
-            foreach ($yy_admins as $yy_admin) {
-                $count = isset($cross[$yw_admin['username']][$yy_admin['username']]) ? $cross[$yw_admin['username']][$yy_admin['username']] : 0;
+            foreach ($yy_admins as $idx => $yy_admin) {
+                $yyUsername = (string)$yy_admin['username'];
+                $colIdx = $idx + 1;
+                $cellLeadSet = $crossLeadIds[$ywUsername][$yyUsername] ?? [];
+                $count = count($cellLeadSet);
                 $row_data[] = $count;
-                $row_total += $count;
-            }
-            $row_data[] = $row_total; // 小计
+                $row_attr_total += $count;
 
-            $teams[$team_name]['rows'][] = $row_data;
-            $teams[$team_name]['grandTotal'] += $row_total;
-
-            // 更新团队列总计
-            foreach ($row_data as $col_index => $value) {
-                if ($col_index > 0) { // 跳过姓名列
-                    $teams[$team_name]['totals'][$col_index] += $value;
+                if (!empty($cellLeadSet)) {
+                    foreach (array_keys($cellLeadSet) as $lid) {
+                        $teamColLeadIds[$team_name][$colIdx][$lid] = true;
+                        $grandColLeadIds[$colIdx][$lid] = true;
+                    }
                 }
             }
-        }
 
-        // 计算总统计
-        $grand_totals = array_fill(0, count($headers), 0);
-        $grand_grand_total = 0;
+            $rowUniqueSet = $ywUniqueLeadIds[$ywUsername] ?? [];
+            $row_unique_total = count($rowUniqueSet);
+            $row_data[] = $row_attr_total;   // 归属次数
+            $row_data[] = $row_unique_total; // 唯一询盘数（按 crm_leads.id 去重）
 
-        foreach ($teams as $team) {
-            foreach ($team['totals'] as $index => $total) {
-                $grand_totals[$index] += $total;
+            $teams[$team_name]['rows'][] = $row_data;
+            foreach (array_keys($rowUniqueSet) as $lid) {
+                $teamUniqueLeadIds[$team_name][$lid] = true;
+                $grandUniqueLeadIds[$lid] = true;
             }
-            $grand_grand_total += $team['grandTotal'];
+            $rowPortAttr = (int)($ywPortAttributionCounts[$ywUsername] ?? 0);
+            $teamPortAttributions[$team_name] += $rowPortAttr;
+            $grandPortAttributions += $rowPortAttr;
         }
+
+        // 回填团队列总计、归属次数、唯一询盘数
+        $grand_totals = array_fill(0, count($headers), 0);
+        $grand_attr_total = 0;
+        $yyColCount = count($yy_admins);
+
+        foreach ($teams as $team_name => &$team) {
+            $teamAttrSum = 0;
+            for ($c = 1; $c <= $yyColCount; $c++) {
+                $colCnt = isset($teamColLeadIds[$team_name][$c]) ? count($teamColLeadIds[$team_name][$c]) : 0;
+                $team['totals'][$c] = $colCnt;
+                $teamAttrSum += $colCnt;
+            }
+            $teamUniqueCnt = count($teamUniqueLeadIds[$team_name]);
+            $team['totals'][$attrColIdx] = $teamAttrSum;
+            $team['totals'][$uniqueColIdx] = $teamUniqueCnt;
+            $team['grandTotal'] = $teamUniqueCnt;
+            $team['uniqueLeadCount'] = $teamUniqueCnt;
+            $team['attributionTotal'] = $teamAttrSum;
+            $team['staffAttributionTotal'] = $teamAttrSum;
+            $team['portAttributionTotal'] = $teamPortAttributions[$team_name];
+            $team['hasMultiAttribution'] = ($teamAttrSum !== $teamUniqueCnt || $teamPortAttributions[$team_name] !== $teamUniqueCnt);
+        }
+        unset($team);
+
+        for ($c = 1; $c <= $yyColCount; $c++) {
+            $colCnt = isset($grandColLeadIds[$c]) ? count($grandColLeadIds[$c]) : 0;
+            $grand_totals[$c] = $colCnt;
+            $grand_attr_total += $colCnt;
+        }
+        $grand_unique_total = count($grandUniqueLeadIds);
+        $grand_totals[$attrColIdx] = $grand_attr_total;
+        $grand_totals[$uniqueColIdx] = $grand_unique_total;
 
         // 构建最终数据结构
         $result = [
@@ -1639,7 +1814,12 @@ $this->assign('adminResult', $adminResult);
             'grandTotals' => [
                 'headers' => $headers,
                 'totals' => $grand_totals,
-                'grandTotal' => $grand_grand_total
+                'grandTotal' => $grand_unique_total,
+                'uniqueLeadCount' => $grand_unique_total,
+                'attributionTotal' => $grand_attr_total,
+                'staffAttributionTotal' => $grand_attr_total,
+                'portAttributionTotal' => $grandPortAttributions,
+                'hasMultiAttribution' => ($grand_attr_total !== $grand_unique_total || $grandPortAttributions !== $grand_unique_total),
             ]
         ];
         return $result;
@@ -1893,7 +2073,13 @@ $this->assign('adminResult', $adminResult);
 
         $leadRows = $q->field('id,inquiry_id,port_id')->select();
         $bucketCounts = [];
+        $seenLeadIds = [];
         foreach ((array)$leadRows as $row) {
+            $lid = (int)($row['id'] ?? 0);
+            if ($lid <= 0 || isset($seenLeadIds[$lid])) {
+                continue;
+            }
+            $seenLeadIds[$lid] = true;
             $iidRaw = $row['inquiry_id'] ?? 0;
             $iid = (is_numeric($iidRaw) && (int)$iidRaw > 0) ? (int)$iidRaw : 0;
             $assignedSet = ($iid > 0 && isset($assignedPortsByInquiry[$iid])) ? $assignedPortsByInquiry[$iid] : [];
@@ -1937,10 +2123,22 @@ $this->assign('adminResult', $adminResult);
 
     /**
      * 获取总询盘统计
-     * 优先统计各个渠道的端口下的询盘数据，如果该渠道的端口为空，则统计该渠道的数据
+     * 优先复用 OperatorInquiryScopeService::summarizeLeadPortAttributions() 按渠道与端口统计：
+     * - 支持多种分隔符与严格端口校验，不再因 explode(',') 丢失多端口
+     * - 正常端口与历史停用/缺失端口混合时，同时保留已知端口与「端口记录已缺失(ID:X)」
+     * - 输出 $summaryOut 区分真实唯一询盘数与端口归属次数
      */
-    private function getTotalInquiryStats($l_where_sub)
+    private function getTotalInquiryStats($l_where_sub, ?array $scope = null, ?array &$summaryOut = null)
     {
+        $summaryOut = [
+            'unique_lead_count' => 0,
+            'port_attribution_total' => 0,
+            'has_multi_port' => false,
+        ];
+        if (is_array($scope) && ($scope['mode'] ?? 'empty') === 'empty') {
+            return [];
+        }
+
         $current_admin = Admin::getMyInfo();
         $stats = [];
         
@@ -1962,10 +2160,10 @@ $this->assign('adminResult', $adminResult);
             if ((int)($inq['status'] ?? 0) !== 0 && mb_strpos($name, '已停用') === false) {
                 $name .= '（已停用）';
             }
-            $inquiry_map[$inq['id']] = $name;
+            $inquiry_map[(int)$inq['id']] = $name;
         }
         
-        // 批量获取全部端口（含停用），保留历史统计桶
+        // 批量获取全部端口（含停用），构建 portMetaMap 并标记有配置端口的渠道
         $all_ports = Db::table('crm_inquiry_port')
             ->where($this->getOrgWhere($current_admin['org']))
             ->where('inquiry_id', 'in', $inquiry_ids)
@@ -1973,111 +2171,107 @@ $this->assign('adminResult', $adminResult);
             ->order('inquiry_id, port_name', 'asc')
             ->select();
         
-        // 按渠道分组端口，并建立已知端口映射
-        $ports_by_inquiry = [];
-        $known_port_ids_by_inquiry = [];
-        foreach ($all_ports as $port) {
-            $iid = (int)$port['inquiry_id'];
-            $pid = (int)$port['id'];
-            $ports_by_inquiry[$iid][] = $port;
-            $known_port_ids_by_inquiry[$iid][$pid] = true;
+        $portMetaMap = [];
+        $hasPortsByInquiry = [];
+        foreach ((array)$all_ports as $port) {
+            $iid = (int)($port['inquiry_id'] ?? 0);
+            $pid = (int)($port['id'] ?? 0);
+            if ($pid <= 0) {
+                continue;
+            }
+            $hasPortsByInquiry[$iid] = true;
+            $portMetaMap[$pid] = [
+                'id' => $pid,
+                'inquiry_id' => $iid,
+                'port_name' => trim((string)($port['port_name'] ?? '')),
+                'status' => (int)($port['status'] ?? 0),
+            ];
+        }
+
+        // 解析普通运营人员端口白名单（超管/全局/刘彪整 C 端为 null）
+        $allowedPortSet = null;
+        if (is_array($scope) && ($scope['mode'] ?? '') === 'channel_ports') {
+            $allowedPortSet = [];
+            foreach ((array)($scope['port_ids'] ?? []) as $pid) {
+                $pidInt = (int)$pid;
+                if ($pidInt > 0) {
+                    $allowedPortSet[$pidInt] = true;
+                }
+            }
         }
         
-        // 批量统计询盘数量
-        $leads_query = Db::table('crm_leads')
+        // 批量查询符合条件的询盘（若传入普通运营权限范围则按共享 Service 收敛）
+        $leadsQueryBuilder = Db::table('crm_leads')
             ->where($l_where_sub)
             ->where('inquiry_id', 'in', $inquiry_ids)
             ->where('inquiry_id', '<>', '')
-            ->where('inquiry_id', '<>', null)
+            ->whereNotNull('inquiry_id');
+        if (is_array($scope)) {
+            OperatorInquiryScopeService::applyScopeToQuery($leadsQueryBuilder, $scope, '', 'total_inq_stats');
+        }
+        $leads_query = $leadsQueryBuilder
             ->field('id, inquiry_id, port_id')
             ->select();
         
-        // 统计每个渠道-端口组合的询盘数量（对单条询盘内重复 port_id 去重，并收集未匹配端口兜底）
-        $count_map = [];
-        $orphan_port_count_by_inquiry = [];
-        foreach ($leads_query as $lead) {
-            $inquiry_id = (int)$lead['inquiry_id'];
-            $rawPorts = !empty($lead['port_id']) ? explode(',', (string)$lead['port_id']) : [];
-            $uniquePortIds = [];
-            foreach ($rawPorts as $p) {
-                $p = trim((string)$p);
-                if ($p !== '' && ctype_digit($p) && (int)$p > 0) {
-                    $uniquePortIds[(int)$p] = (int)$p;
-                }
+        // 按主键去重并按渠道分组
+        $dedupAllLeadIds = [];
+        $leadsByInquiry = [];
+        foreach ((array)$leads_query as $lead) {
+            $lid = (int)($lead['id'] ?? 0);
+            if ($lid <= 0 || isset($dedupAllLeadIds[$lid])) {
+                continue;
             }
-
-            if (empty($uniquePortIds)) {
-                $key = "{$inquiry_id}_";
-                if (!isset($count_map[$key])) {
-                    $count_map[$key] = 0;
-                }
-                $count_map[$key]++;
-            } else {
-                $hasKnownPort = false;
-                foreach ($uniquePortIds as $pid) {
-                    if (isset($known_port_ids_by_inquiry[$inquiry_id][$pid])) {
-                        $hasKnownPort = true;
-                        $key = "{$inquiry_id}_{$pid}";
-                        if (!isset($count_map[$key])) {
-                            $count_map[$key] = 0;
-                        }
-                        $count_map[$key]++;
-                    }
-                }
-                if (!$hasKnownPort) {
-                    if (!isset($orphan_port_count_by_inquiry[$inquiry_id])) {
-                        $orphan_port_count_by_inquiry[$inquiry_id] = 0;
-                    }
-                    $orphan_port_count_by_inquiry[$inquiry_id]++;
-                }
+            $dedupAllLeadIds[$lid] = true;
+            $iid = (int)($lead['inquiry_id'] ?? 0);
+            if ($iid <= 0) {
+                continue;
             }
+            $leadsByInquiry[$iid][] = $lead;
         }
         
-        // 构建统计结果
+        // 构建统计结果：有配置端口的渠道复用共享 summarizeLeadPortAttributions()，无端口渠道按渠道唯一询盘数汇总
         foreach ($inquiries as $inquiry) {
             $inquiry_id = (int)$inquiry['id'];
+            if (empty($leadsByInquiry[$inquiry_id])) {
+                continue;
+            }
             $inquiry_name = (string)$inquiry['inquiry_name'];
             $channel_name = isset($inquiry_map[$inquiry_id]) ? $inquiry_map[$inquiry_id] : $inquiry_name;
             
-            if (isset($ports_by_inquiry[$inquiry_id]) && !empty($ports_by_inquiry[$inquiry_id])) {
-                // 如果有端口，按端口统计
-                foreach ($ports_by_inquiry[$inquiry_id] as $port) {
-                    $port_id = (int)$port['id'];
-                    $port_name = (string)$port['port_name'];
-                    if ((int)($port['status'] ?? 0) !== 0 && mb_strpos($port_name, '已停用') === false) {
-                        $port_name .= '（已停用）';
+            if (!empty($hasPortsByInquiry[$inquiry_id])) {
+                $portSummary = OperatorInquiryScopeService::summarizeLeadPortAttributions(
+                    $leadsByInquiry[$inquiry_id],
+                    $portMetaMap,
+                    [
+                        'mode' => 'all',
+                        'fallback_name' => '未指定端口',
+                        'allowed_port_ids' => $allowedPortSet === null
+                            ? null
+                            : array_keys($allowedPortSet),
+                    ]
+                );
+                foreach ((array)($portSummary['data'] ?? []) as $pRow) {
+                    $cnt = (int)($pRow['yw_num'] ?? 0);
+                    if ($cnt <= 0) {
+                        continue;
                     }
-                    $key = "{$inquiry_id}_{$port_id}";
-                    $count = isset($count_map[$key]) ? $count_map[$key] : 0;
-                    
-                    if ($count > 0) {
-                        $stats[] = [
-                            'channel_name' => $channel_name,
-                            'port_name' => $port_name,
-                            'display_name' => $channel_name . ' - ' . $port_name,
-                            'count' => $count
-                        ];
-                    }
-                }
-                // 补充该渠道下未填端口或端口关联已缺失的历史询盘兜底
-                $fallbackCount = (int)($count_map["{$inquiry_id}_"] ?? 0) + (int)($orphan_port_count_by_inquiry[$inquiry_id] ?? 0);
-                if ($fallbackCount > 0) {
+                    $pName = (string)($pRow['port_name'] ?? '未指定端口');
                     $stats[] = [
                         'channel_name' => $channel_name,
-                        'port_name' => '未指定端口',
-                        'display_name' => $channel_name . ' - 未指定端口',
-                        'count' => $fallbackCount
+                        'port_name' => $pName,
+                        'display_name' => $channel_name . ' - ' . $pName,
+                        'count' => $cnt,
                     ];
                 }
             } else {
-                // 如果没有端口，统计整个渠道的询盘数量
-                $count = (int)($count_map["{$inquiry_id}_"] ?? 0) + (int)($orphan_port_count_by_inquiry[$inquiry_id] ?? 0);
+                // 如果该渠道未配置任何端口，统计整个渠道的唯一询盘数量
+                $count = count($leadsByInquiry[$inquiry_id]);
                 if ($count > 0) {
                     $stats[] = [
                         'channel_name' => $channel_name,
                         'port_name' => '',
                         'display_name' => $channel_name,
-                        'count' => $count
+                        'count' => $count,
                     ];
                 }
             }
@@ -2087,6 +2281,14 @@ $this->assign('adminResult', $adminResult);
         usort($stats, function($a, $b) {
             return $b['count'] - $a['count'];
         });
+
+        $uniqueLeadCount = count($dedupAllLeadIds);
+        $portAttributionTotal = array_sum(array_map('intval', array_column($stats, 'count')));
+        $summaryOut = [
+            'unique_lead_count' => $uniqueLeadCount,
+            'port_attribution_total' => $portAttributionTotal,
+            'has_multi_port' => ($portAttributionTotal !== $uniqueLeadCount),
+        ];
         
         return $stats;
     }
@@ -4205,7 +4407,11 @@ $this->assign('adminResult', $adminResult);
         }
 
         // 关键：返单过滤必须放在 crm_leads 原始层，不能放在最终子查询别名 l 上。
-        $clientBaseQuery = model('Client')->buildClientSearchAllBaseQuery($keyword);
+        // 运营询盘统计（$excludeRepeatSource=false）归属维度为渠道/端口而非负责人团队，
+        // 须跳过按当前登录人 team_name 过滤 pr_user（否则普通运营/刘彪会漏掉跨团队业务员跟进的本人端口询盘），
+        // 运营权限由调用方 applyRegularOperatorInquiryScope() 严格收敛。
+        $skipOrgUserLimit = !$excludeRepeatSource;
+        $clientBaseQuery = model('Client')->buildClientSearchAllBaseQuery($keyword, $skipOrgUserLimit);
         if (!empty($time_params['is_month_keys'])) {
             $monthRanges = $time_params['month_ranges'] ?? [];
             $clientBaseQuery->where(function ($monthOrQuery) use ($monthRanges) {
@@ -6004,8 +6210,133 @@ $this->assign('adminResult', $adminResult);
         return [];
     }
 
+    /**
+     * 按询盘来源 ID 映射当前组织内所有启用运营人员已分配的端口集合（用于虚拟历史分组精确判定）。
+     *
+     * @param int $inquiryId >0 时仅加载该来源；<=0 时加载全组织全部运营人员
+     * @return array<int, array<int, bool>>
+     */
+    private function buildAssignedPortSetByInquiryMap(int $inquiryId): array
+    {
+        $map = [];
+        if ($inquiryId > 0) {
+            $staffRows = $this->fetchOperationStaffRowsForInquirySummary($inquiryId);
+            $set = [];
+            foreach ($this->collectAssignedPortIdsForInquiryStaff($staffRows) as $pid) {
+                $set[(int)$pid] = true;
+            }
+            $map[$inquiryId] = $set;
+            return $map;
+        }
+        $currentAdmin = Admin::getMyInfo();
+        $rows = Db::table('admin')
+            ->where($this->getOrgWhere($currentAdmin['org'] ?? ''))
+            ->where('group_id', '=', $this->yygid)
+            ->where('is_open', '=', 1)
+            ->field('inquiry_id,port_id')
+            ->select();
+        foreach ((array)$rows as $op) {
+            $iid = (int)($op['inquiry_id'] ?? 0);
+            if ($iid <= 0) {
+                continue;
+            }
+            foreach (OperatorInquiryScopeService::parseLeadPortIds($op['port_id'] ?? '') as $pid) {
+                $map[$iid][$pid] = true;
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * 按已确定且已去重的 crm_leads.id 批次水合 Sheet4 原始明细行：
+     * - 绝不通过 LEFT JOIN admin / crm_contacts 造成关联表行膨胀重复
+     * - 端口展示严格遵守当前登录人 $allowedPortSet 权限边界
+     *
+     * @param int[]                 $batchIds
+     * @param array                 $portMetaMap
+     * @param array<int, bool>|null $allowedPortSet
+     * @param array<string, string> $adminTeamMap
+     * @param array<int, string>    $inquiryDisplayMap
+     * @return array
+     */
+    private function hydrateOperationInquiryRawDetailRowsByIds(
+        array $batchIds,
+        array $portMetaMap,
+        ?array $allowedPortSet,
+        array &$adminTeamMap,
+        array &$inquiryDisplayMap
+    ): array {
+        if (empty($batchIds)) {
+            return [];
+        }
+        $leadRows = Db::table('crm_leads')
+            ->where('id', 'in', $batchIds)
+            ->field('id,kh_name,pr_user,inquiry_id,port_id,at_time,to_kh_time')
+            ->select();
+        $leadById = [];
+        $missingInquiryIds = [];
+        foreach ((array)$leadRows as $lr) {
+            $lid = (int)($lr['id'] ?? 0);
+            if ($lid <= 0) {
+                continue;
+            }
+            $leadById[$lid] = $lr;
+            $iid = (int)($lr['inquiry_id'] ?? 0);
+            if ($iid > 0 && !isset($inquiryDisplayMap[$iid])) {
+                $missingInquiryIds[$iid] = $iid;
+            }
+        }
+        if (!empty($missingInquiryIds)) {
+            $fetchedNames = CrmInquiry::getDisplayNameMapByIds(array_values($missingInquiryIds));
+            foreach ($missingInquiryIds as $iid) {
+                $inquiryDisplayMap[$iid] = (string)($fetchedNames[$iid] ?? '未知来源');
+            }
+        }
+        $contactRows = Db::table('crm_contacts')
+            ->where('is_delete', '=', 0)
+            ->where('leads_id', 'in', $batchIds)
+            ->field("leads_id, GROUP_CONCAT(CONCAT(IFNULL(contact_extra,''),IFNULL(contact_value,'')) SEPARATOR ' / ') as contact_text")
+            ->group('leads_id')
+            ->select();
+        $contactByLeadId = [];
+        foreach ((array)$contactRows as $cr) {
+            $contactByLeadId[(int)($cr['leads_id'] ?? 0)] = (string)($cr['contact_text'] ?? '');
+        }
+
+        $out = [];
+        foreach ($batchIds as $lid) {
+            if (!isset($leadById[$lid])) {
+                continue;
+            }
+            $row = $leadById[$lid];
+            $prUser = (string)($row['pr_user'] ?? '');
+            $teamName = '未分组';
+            if ($prUser !== '' && isset($adminTeamMap[$prUser]) && $adminTeamMap[$prUser] !== '') {
+                $teamName = $adminTeamMap[$prUser];
+            }
+            $iid = (int)($row['inquiry_id'] ?? 0);
+            $inquiryName = $iid > 0 ? (string)($inquiryDisplayMap[$iid] ?? '未知来源') : '未知来源';
+            $out[] = [
+                $lid,
+                (string)($row['kh_name'] ?? ''),
+                (string)($contactByLeadId[$lid] ?? ''),
+                $prUser,
+                $teamName,
+                $inquiryName,
+                OperatorInquiryScopeService::formatLeadMultiPortDisplay($row['port_id'] ?? '', $portMetaMap, $allowedPortSet),
+                (string)($row['at_time'] ?? ''),
+                (string)($row['to_kh_time'] ?? ''),
+            ];
+        }
+        return $out;
+    }
+
     private function collectOperationInquiryExportData(string $timebucket = '', string $at_time = '', string $month_keys = '', int $inquiry_id = 0, string $username = ''): array
     {
+        $maxRawRows = max(1, (int)$this->exportMaxRawDetailRows);
+        $batchSize = max(1, (int)$this->operationExportBatchSize);
+        $limitMsg = '当前查询范围内的明细数量超过单次同步Excel导出安全上限（' . $maxRawRows . '条），请缩小时间范围或按照来源、人员分批导出。';
+
         $baseQuery = $this->buildInquirySummaryClientBaseQuery($timebucket, $at_time, false, $month_keys);
         $this->applyRegularOperatorInquiryScope($baseQuery, 'l', 'op_exp');
         if ($inquiry_id > 0) {
@@ -6020,6 +6351,92 @@ $this->assign('adminResult', $adminResult);
                 $allowedPortSet[(int)$pid] = true;
             }
         }
+
+        // 先按最终原始明细口径完成轻量数量预检 / 虚拟分组游标预扫，避免大查询先全量 select 占满内存
+        $rawCandidateBaseQuery = clone $baseQuery;
+        $filterVirtualUnassigned = false;
+        $assignedPortsByInquiry = [];
+        $rawImpossible = false;
+        $precheckCount = 0;
+        $virtualMatchedIds = [];
+
+        if ($username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
+            $filterVirtualUnassigned = true;
+            $assignedPortsByInquiry = $this->buildAssignedPortSetByInquiryMap($inquiry_id);
+            $cursorUpper = (int)(clone $rawCandidateBaseQuery)->max('l.id');
+            $seenCandidateIds = [];
+            while ($cursorUpper > 0) {
+                $batch = (clone $rawCandidateBaseQuery)
+                    ->where('l.id', '<=', $cursorUpper)
+                    ->field('l.id,l.inquiry_id,l.port_id')
+                    ->order('l.id', 'desc')
+                    ->limit($batchSize)
+                    ->select();
+                $batchArr = is_array($batch)
+                    ? $batch
+                    : ((is_object($batch) && method_exists($batch, 'toArray')) ? $batch->toArray() : iterator_to_array($batch));
+                if (empty($batchArr)) {
+                    break;
+                }
+                $minIdInBatch = null;
+                foreach ($batchArr as $cand) {
+                    $lid = (int)($cand['id'] ?? 0);
+                    if ($lid <= 0) {
+                        continue;
+                    }
+                    if ($minIdInBatch === null || $lid < $minIdInBatch) {
+                        $minIdInBatch = $lid;
+                    }
+                    if (isset($seenCandidateIds[$lid])) {
+                        continue;
+                    }
+                    $seenCandidateIds[$lid] = true;
+                    $iid = (int)($cand['inquiry_id'] ?? 0);
+                    $assignedSet = ($iid > 0 && isset($assignedPortsByInquiry[$iid])) ? $assignedPortsByInquiry[$iid] : [];
+                    $matched = ($iid <= 0)
+                        ? ($allowedPortSet === null)
+                        : OperatorInquiryScopeService::leadMatchesUnassignedVirtualGroup($cand['port_id'] ?? '', $assignedSet, $allowedPortSet);
+                    if ($matched) {
+                        if (count($virtualMatchedIds) >= $maxRawRows) {
+                            throw new \RuntimeException($limitMsg);
+                        }
+                        $virtualMatchedIds[] = $lid;
+                    }
+                }
+                if ($minIdInBatch === null || count($batchArr) < $batchSize || $minIdInBatch <= 1) {
+                    break;
+                }
+                $cursorUpper = $minIdInBatch - 1;
+            }
+            $precheckCount = count($virtualMatchedIds);
+        } elseif ($username !== '') {
+            $op = $this->findOperationStaffForPortSummary($username, $inquiry_id);
+            if ($op === null) {
+                $rawImpossible = true;
+            } else {
+                $portIds = OperatorInquiryScopeService::parseLeadPortIds($op['port_id'] ?? '');
+                if ($allowedPortIds !== null) {
+                    $portIds = array_values(array_intersect($portIds, $allowedPortIds));
+                }
+                if (empty($portIds)) {
+                    $rawImpossible = true;
+                } else {
+                    $rawCandidateBaseQuery->whereRaw($this->buildLeadPortIntersectAdminPortsWhere($portIds));
+                }
+            }
+            if (!$rawImpossible) {
+                $precheckCount = (int)(clone $rawCandidateBaseQuery)->count('DISTINCT l.id');
+                if ($precheckCount > $maxRawRows) {
+                    throw new \RuntimeException($limitMsg);
+                }
+            }
+        } else {
+            $precheckCount = (int)(clone $rawCandidateBaseQuery)->count('DISTINCT l.id');
+            if ($precheckCount > $maxRawRows) {
+                throw new \RuntimeException($limitMsg);
+            }
+        }
+
         $portMetaMap = OperatorInquiryScopeService::fetchPortMetaMap(null);
 
         $sourceRowsRaw = (clone $baseQuery)
@@ -6077,86 +6494,79 @@ $this->assign('adminResult', $adminResult);
             }
         }
 
-        $contactSubSql = Db::table('crm_contacts')
-            ->where('is_delete', '=', 0)
-            ->field("leads_id, GROUP_CONCAT(CONCAT(IFNULL(contact_extra,''),IFNULL(contact_value,'')) SEPARATOR ' / ') as contact_text")
-            ->group('leads_id')
-            ->buildSql();
-        $detailQuery = (clone $baseQuery)
-            ->leftJoin('crm_leads cl', 'cl.id = l.id')
-            ->leftJoin('admin a', 'l.pr_user = a.username')
-            ->leftJoin('crm_inquiry ci', 'l.inquiry_id = ci.id')
-            ->leftJoin([$contactSubSql => 'ct'], 'ct.leads_id = l.id');
-        if ($inquiry_id > 0) {
-            $this->applyOperatorInquiryLeadsSourceBucket($detailQuery, $inquiry_id);
-        }
-        $filterVirtualUnassigned = false;
-        $assignedPortSetByInquiry = [];
-        if ($username === self::VIRTUAL_UNASSIGNED_OPERATOR_GROUP) {
-            $filterVirtualUnassigned = true;
-            $staffForRaw = $this->fetchOperationStaffRowsForInquirySummary($inquiry_id);
-            foreach ($this->collectAssignedPortIdsForInquiryStaff($staffForRaw) as $pid) {
-                $assignedPortSetByInquiry[(int)$pid] = true;
-            }
-        } elseif ($username !== '') {
-            $op = $this->findOperationStaffForPortSummary($username, $inquiry_id);
-            if ($op === null) {
-                return [
-                    'source_rows' => $sourceRows,
-                    'staff_rows' => $staffRows,
-                    'port_rows' => $portRows,
-                    'raw_rows' => [],
-                ];
-            }
-            $portIds = OperatorInquiryScopeService::parseLeadPortIds($op['port_id'] ?? '');
-            if ($allowedPortIds !== null) {
-                $portIds = array_values(array_intersect($portIds, $allowedPortIds));
-            }
-            if (empty($portIds)) {
-                return [
-                    'source_rows' => $sourceRows,
-                    'staff_rows' => $staffRows,
-                    'port_rows' => $portRows,
-                    'raw_rows' => [],
-                ];
-            }
-            $detailQuery->whereRaw($this->buildLeadPortIntersectAdminPortsWhere($portIds));
-        }
-        $rawRowsRaw = $detailQuery
-            ->field([
-                'l.id as lead_id',
-                "IFNULL(cl.kh_name, '') as kh_name",
-                "IFNULL(ct.contact_text, '') as contact_text",
-                "IFNULL(l.pr_user, '') as username",
-                "CASE WHEN a.team_name IS NULL OR TRIM(a.team_name) = '' THEN '未分组' ELSE TRIM(a.team_name) END as team_name",
-                "CASE WHEN ci.inquiry_name IS NULL OR TRIM(ci.inquiry_name) = '' THEN '未知来源' WHEN ci.status <> 0 THEN CONCAT(TRIM(ci.inquiry_name), '（已停用）') ELSE TRIM(ci.inquiry_name) END as inquiry_name",
-                "IFNULL(l.port_id, '') as raw_port_id",
-                "IFNULL(cl.at_time, '') as at_time",
-                "IFNULL(cl.to_kh_time, '') as to_kh_time",
-            ])
-            ->order('l.id desc')
-            ->select();
         $rawRows = [];
-        foreach ((array)$rawRowsRaw as $row) {
-            if ($filterVirtualUnassigned) {
-                if (!OperatorInquiryScopeService::leadMatchesUnassignedVirtualGroup($row['raw_port_id'] ?? '', $assignedPortSetByInquiry, $allowedPortSet)) {
-                    continue;
+        if (!$rawImpossible && $precheckCount > 0) {
+            $adminTeamMap = [];
+            $adminRows = Db::table('admin')->field('username,team_name')->select();
+            foreach ((array)$adminRows as $ar) {
+                $uname = trim((string)($ar['username'] ?? ''));
+                if ($uname !== '' && !isset($adminTeamMap[$uname])) {
+                    $tname = trim((string)($ar['team_name'] ?? ''));
+                    $adminTeamMap[$uname] = $tname !== '' ? $tname : '未分组';
                 }
             }
-            if (count($rawRows) >= self::EXPORT_MAX_RAW_DETAIL_ROWS) {
-                throw new \RuntimeException('当前筛选条件命中原始客户询盘明细超过单次同步 Excel 导出安全上限（' . self::EXPORT_MAX_RAW_DETAIL_ROWS . '条），请缩小时间范围或按来源/人员分批导出。');
+            $inquiryDisplayMap = $inquiryMap;
+
+            if ($filterVirtualUnassigned) {
+                foreach (array_chunk($virtualMatchedIds, $batchSize) as $chunkIds) {
+                    $hydrated = $this->hydrateOperationInquiryRawDetailRowsByIds($chunkIds, $portMetaMap, $allowedPortSet, $adminTeamMap, $inquiryDisplayMap);
+                    foreach ($hydrated as $hRow) {
+                        if (count($rawRows) >= $maxRawRows) {
+                            throw new \RuntimeException($limitMsg);
+                        }
+                        $rawRows[] = $hRow;
+                    }
+                }
+            } else {
+                $cursorUpper = (int)(clone $rawCandidateBaseQuery)->max('l.id');
+                $seenRawIds = [];
+                while ($cursorUpper > 0) {
+                    $idRows = (clone $rawCandidateBaseQuery)
+                        ->where('l.id', '<=', $cursorUpper)
+                        ->field('l.id')
+                        ->order('l.id', 'desc')
+                        ->limit($batchSize)
+                        ->select();
+                    $idRowsArr = is_array($idRows)
+                        ? $idRows
+                        : ((is_object($idRows) && method_exists($idRows, 'toArray')) ? $idRows->toArray() : iterator_to_array($idRows));
+                    if (empty($idRowsArr)) {
+                        break;
+                    }
+                    $batchIds = [];
+                    $minIdInBatch = null;
+                    foreach ($idRowsArr as $ir) {
+                        $lid = (int)($ir['id'] ?? 0);
+                        if ($lid <= 0) {
+                            continue;
+                        }
+                        if ($minIdInBatch === null || $lid < $minIdInBatch) {
+                            $minIdInBatch = $lid;
+                        }
+                        if (isset($seenRawIds[$lid])) {
+                            continue;
+                        }
+                        $seenRawIds[$lid] = true;
+                        $batchIds[] = $lid;
+                    }
+                    if (!empty($batchIds)) {
+                        if (count($rawRows) + count($batchIds) > $maxRawRows) {
+                            throw new \RuntimeException($limitMsg);
+                        }
+                        $hydrated = $this->hydrateOperationInquiryRawDetailRowsByIds($batchIds, $portMetaMap, $allowedPortSet, $adminTeamMap, $inquiryDisplayMap);
+                        foreach ($hydrated as $hRow) {
+                            if (count($rawRows) >= $maxRawRows) {
+                                throw new \RuntimeException($limitMsg);
+                            }
+                            $rawRows[] = $hRow;
+                        }
+                    }
+                    if ($minIdInBatch === null || count($idRowsArr) < $batchSize || $minIdInBatch <= 1) {
+                        break;
+                    }
+                    $cursorUpper = $minIdInBatch - 1;
+                }
             }
-            $rawRows[] = [
-                (int)($row['lead_id'] ?? 0),
-                (string)($row['kh_name'] ?? ''),
-                (string)($row['contact_text'] ?? ''),
-                (string)($row['username'] ?? ''),
-                (string)($row['team_name'] ?? '未分组'),
-                (string)($row['inquiry_name'] ?? '未知来源'),
-                OperatorInquiryScopeService::formatLeadMultiPortDisplay($row['raw_port_id'] ?? '', $portMetaMap),
-                (string)($row['at_time'] ?? ''),
-                (string)($row['to_kh_time'] ?? ''),
-            ];
         }
 
         return [
@@ -6638,27 +7048,11 @@ $this->assign('adminResult', $adminResult);
     // ===========================
 
     /**
-     * 解析逗号分隔端口 ID：trim、去重，仅保留正整数（与现有 FIND_IN_SET 用法兼容）。
+     * 解析多分隔符端口 ID：复用共享 OperatorInquiryScopeService::parseLeadPortIds()，保证 PHP 与 SQL 口径完全统一。
      */
     private function parseCsvPortIdsForOperatorInquiry($raw): array
     {
-        $raw = trim((string)$raw);
-        if ($raw === '') {
-            return [];
-        }
-        $parts = preg_split('/\s*,\s*/', $raw);
-        $out = [];
-        foreach ($parts as $p) {
-            $p = trim((string)$p);
-            if ($p === '' || !ctype_digit($p)) {
-                continue;
-            }
-            $v = (int)$p;
-            if ($v > 0) {
-                $out[$v] = $v;
-            }
-        }
-        return array_values($out);
+        return OperatorInquiryScopeService::parseLeadPortIds($raw);
     }
 
     /**
@@ -6700,22 +7094,11 @@ $this->assign('adminResult', $adminResult);
     }
 
     /**
-     * l.port_id 与运营人员端口集合存在交集时的 SQL 片段（无端口时返回永假，计数为 0）。
+     * l.port_id 与运营人员端口集合存在交集时的 SQL 片段（复用共享多分隔符严格独立端口匹配规则）。
      */
     private function buildLeadPortIntersectAdminPortsWhere(array $adminPortIds): string
     {
-        if (empty($adminPortIds)) {
-            return '1=0';
-        }
-        $parts = [];
-        foreach ($adminPortIds as $pid) {
-            $pid = (int)$pid;
-            if ($pid <= 0) {
-                continue;
-            }
-            $parts[] = "FIND_IN_SET('{$pid}', REPLACE(REPLACE(IFNULL(l.port_id, ''), ' ', ''), '，', ',')) > 0";
-        }
-        return empty($parts) ? '1=0' : '(' . implode(' OR ', $parts) . ')';
+        return OperatorInquiryScopeService::buildPortIntersectSqlWhere('l.port_id', $adminPortIds);
     }
 
     /**
@@ -6750,14 +7133,18 @@ $this->assign('adminResult', $adminResult);
     {
         $currentAdmin = Admin::getMyInfo();
         $aid = (int)($currentAdmin['admin_id'] ?? session('aid') ?? 0);
-        $groupId = (int)($currentAdmin['group_id'] ?? 0);
-        $username = trim((string)($currentAdmin['username'] ?? ''));
+        $adminRow = $aid > 0 ? Db::table('admin')->where('admin_id', $aid)->find() : null;
+        if (!is_array($adminRow) || empty($adminRow) || (int)($adminRow['is_open'] ?? 0) !== 1) {
+            $query->where('1=0');
+            return $query;
+        }
+        $groupId = (int)($adminRow['group_id'] ?? 0);
+        $username = trim((string)($adminRow['username'] ?? ''));
         $isSuper = ($aid === 1 || $groupId === 1 || $username === 'admin');
         if ($isSuper || $groupId !== (int)$this->yygid) {
             return $query;
         }
-        $adminRow = $aid > 0 ? Db::table('admin')->where('admin_id', $aid)->find() : $currentAdmin;
-        $scope = OperatorInquiryScopeService::resolveScope(is_array($adminRow) ? $adminRow : []);
+        $scope = OperatorInquiryScopeService::resolveScope($adminRow);
         if (($scope['mode'] ?? 'empty') === 'empty') {
             $query->where('1=0');
             return $query;

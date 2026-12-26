@@ -253,15 +253,29 @@
                     }
                 }
                 html += '</tr>';
+                html += '</tbody>';
+            }
+            html += '</table>';
 
-                // 添加总统计信息
+            if (data.grandTotals) {
+                var uniqueTotal = (typeof data.grandTotals.uniqueLeadCount !== 'undefined')
+                    ? data.grandTotals.uniqueLeadCount
+                    : (data.grandTotals.grandTotal || 0);
+                var attrTotal = (typeof data.grandTotals.attributionTotal !== 'undefined')
+                    ? data.grandTotals.attributionTotal
+                    : uniqueTotal;
+                var portAttrTotal = (typeof data.grandTotals.portAttributionTotal !== 'undefined')
+                    ? data.grandTotals.portAttributionTotal
+                    : attrTotal;
                 html += '<div class="summary-info" style="margin-top: 20px; text-align: center; padding: 15px; background-color: #f8f9fa; border-radius: 5px;">';
                 html += '<h3>询盘分配</h3>';
-                html += '<p>所有团队总数量: <strong>' + (data.grandTotals.grandTotal || 0) + '</strong></p>';
+                html += '<p>所有团队唯一询盘总数: <strong>' + uniqueTotal + '</strong>';
+                if (attrTotal !== uniqueTotal || portAttrTotal !== uniqueTotal) {
+                    html += ' <span style="margin-left:12px;color:#666;font-size:14px;">（人员归属次数合计：' + attrTotal + '；端口归属次数合计：' + portAttrTotal + '；多端口询盘按唯一主键去重）</span>';
+                }
+                html += '</p>';
                 html += '</div>';
             }
-            html += '</tbody>';
-            html += '</table>';
             html += '</div>';
             $('#tableContent').html(html);
         }

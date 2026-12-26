@@ -659,7 +659,7 @@
                         <option value="{$vo['team_name']}">{$vo['team_name']}</option>
                         {/volist}
                     </select>
-                    <div class="total">合计：<span>{$data['yy_data']['list']|array_column='yy_num'|array_sum}</span></div>
+                    <div class="total">唯一询盘数：<span>{$data['yy_data']['summary']['unique_lead_count'] ?? ($data['yy_data']['list']|array_column='yy_num'|array_sum)}</span>{if !empty($data['yy_data']['summary']['has_multi_attribution'])}<small style="margin-left:8px;color:#6b7280;font-weight:normal;">（归属次数：{$data['yy_data']['summary']['staff_attribution_total']}）</small>{/if}</div>
                 </div>
                 <div class="wukong-table-card-body table-scroll" style="max-height: 400px; overflow-y: auto;">
                     <table id="yy_list_table" class="wukong-table fold-table">
@@ -685,7 +685,7 @@
             <div class="wukong-table-card export">
                 <div class="wukong-table-card-header">运营询盘汇总</div>
                 <div class="filter-bar">
-                    <div class="total">合计：<span>{$data['yy_data']['total']|array_column='yy_num'|array_sum}</span></div>
+                    <div class="total">唯一询盘数：<span>{$data['yy_data']['summary']['unique_lead_count'] ?? ($data['yy_data']['total']|array_column='yy_num'|array_sum)}</span>{if !empty($data['yy_data']['summary']['has_multi_attribution'])}<small style="margin-left:8px;color:#6b7280;font-weight:normal;">（团队归属次数：{$data['yy_data']['summary']['team_attribution_total']}）</small>{/if}</div>
                 </div>
                 <div class="wukong-table-card-body">
                     <table id="yy_total_table" class="wukong-table">
@@ -767,7 +767,7 @@
             <div class="wukong-table-card export">
                 <div class="wukong-table-card-header">总询盘统计</div>
                 <div class="filter-bar">
-                    <div class="total">合计：<span>{$data['total_inquiry_stats']|array_column='count'|array_sum}</span></div>
+                    <div class="total">唯一询盘数：<span>{$data['total_inquiry_stats_summary']['unique_lead_count'] ?? ($data['total_inquiry_stats']|array_column='count'|array_sum)}</span>{if !empty($data['total_inquiry_stats_summary']['has_multi_port'])}<small style="margin-left:8px;color:#6b7280;font-weight:normal;">（端口归属次数：{$data['total_inquiry_stats_summary']['port_attribution_total']}）</small>{/if}</div>
                 </div>
                 <div class="wukong-table-card-body">
                     <table id="total_inquiry_table" class="wukong-table">

@@ -62,26 +62,84 @@ class OperatorInquiryScopeService
     }
 
     /**
-     * 解析账号的逗号分隔端口 ID 列表（去空、trim、去重）。
+     * 解析账号的多分隔符端口 ID 列表（去空、trim、去重、仅保留规范正整数字符串，与 parseLeadPortIds 口径完全一致）。
+     * 过滤空值、非正整数、含内部空格（如 "1 2"）及前导零（如 "012"）等无效值，防止无效配置扩大或扭曲权限。
      *
      * @param mixed $rawPortId
      * @return string[]
      */
     public static function parsePortIds($rawPortId): array
     {
-        $raw = trim((string)($rawPortId ?? ''));
-        if ($raw === '') {
-            return [];
+        return array_map('strval', self::parseLeadPortIds($rawPortId));
+    }
+
+    /**
+     * 构建兼容 MySQL 5.7 的标准化端口列表 SQL 表达式：
+     * - 将中文逗号（，）、中文顿号（、）、英文分号（;）、中文分号（；）统一归一化为英文逗号（,）
+     * - 将全角空格（　）归一化为半角空格，但不删除数字内部空格（防止 "1 2" 被误合并为 "12"）
+     *
+     * @param string $portCol 合法字段名或 alias.column（如 port_id / l.port_id）
+     * @return string
+     */
+    public static function buildNormalizedPortColumnSql(string $portCol): string
+    {
+        $col = trim($portCol);
+        if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/', $col)) {
+            $col = 'port_id';
         }
-        $parts = explode(',', $raw);
-        $result = [];
-        foreach ($parts as $item) {
-            $pid = trim($item);
-            if ($pid !== '') {
-                $result[$pid] = $pid;
+        return "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(IFNULL({$col}, ''), '，', ','), '、', ','), ';', ','), '；', ','), '　', ' ')";
+    }
+
+    /**
+     * 构建与 PHP parseLeadPortIds() 判定完全一致的 MySQL 5.7 端口交集 WHERE SQL 片段。
+     * 规则：
+     * - 仅接受规范正整数端口 ID（/^[1-9]\d*$/），无合法端口返回 '1=0'
+     * - 支持 , / ， / 、 / ; / ； 多分隔符及前后空白字符（空格、制表符、换行、全角空格）
+     * - 严格按独立端口 ID 精确匹配：12 不会误匹配 112/120/212，也不会把 "1 2" 或 "012" 当作合法端口 12
+     * - 兼容 MySQL 5.7（不使用 MySQL 8.0 REGEXP_REPLACE），按 50 个端口分片避免超大正则
+     *
+     * @param string      $portCol    字段名（如 l.port_id）
+     * @param array       $portIds    端口 ID 数组
+     * @param array|null  $binds      传入数组时采用命名参数绑定；传 null 时直接拼入经严格校验的正整数模式
+     * @param string      $bindPrefix 参数绑定前缀（需配合 $binds 使用）
+     * @return string
+     */
+    public static function buildPortIntersectSqlWhere(string $portCol, array $portIds, ?array &$binds = null, string $bindPrefix = ''): string
+    {
+        $cleanIds = [];
+        foreach ($portIds as $pid) {
+            if (is_int($pid)) {
+                if ($pid > 0) {
+                    $cleanIds[$pid] = (string)$pid;
+                }
+                continue;
+            }
+            $s = trim(str_replace('　', ' ', (string)$pid), " \t\n\r\v\f");
+            if ($s !== '' && preg_match('/^[1-9]\d*$/', $s)) {
+                $idInt = (int)$s;
+                $cleanIds[$idInt] = (string)$idInt;
             }
         }
-        return array_values($result);
+        if (empty($cleanIds)) {
+            return '1=0';
+        }
+
+        $normExpr = self::buildNormalizedPortColumnSql($portCol);
+        $chunks = array_chunk(array_values($cleanIds), 50);
+        $useBinds = ($binds !== null && $bindPrefix !== '' && preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $bindPrefix));
+        $conditions = [];
+        foreach ($chunks as $idx => $chunk) {
+            $pattern = ',[[:space:]]*(' . implode('|', $chunk) . ')[[:space:]]*,';
+            if ($useBinds) {
+                $bindKey = sprintf('%s_rgx%04d', $bindPrefix, $idx);
+                $conditions[] = "CONCAT(',', {$normExpr}, ',') REGEXP :{$bindKey}";
+                $binds[$bindKey] = $pattern;
+            } else {
+                $conditions[] = "CONCAT(',', {$normExpr}, ',') REGEXP '{$pattern}'";
+            }
+        }
+
+        return count($conditions) === 1 ? $conditions[0] : '(' . implode(' OR ', $conditions) . ')';
     }
 
     /**
@@ -185,27 +243,14 @@ class OperatorInquiryScopeService
 
             $query->where($inquiryCol, '=', $inquiryId);
 
-            $portConditions = [];
             $portBinds = [];
-            $idx = 0;
-            foreach ($portIds as $pid) {
-                $pidStr = trim((string)$pid);
-                if ($pidStr === '') {
-                    continue;
-                }
-                // 使用定长零填充参数名（p0000..p9999），避免 ThinkPHP 5.1 getRealSql() 替换 :key_1 时误命中 :key_10
-                $bindKey = sprintf('%s_p%04d', $bindPrefix, $idx);
-                $portConditions[] = "FIND_IN_SET(:{$bindKey}, REPLACE(REPLACE(IFNULL({$portCol}, ''), ' ', ''), '，', ',')) > 0";
-                $portBinds[$bindKey] = $pidStr;
-                $idx++;
-            }
-
-            if (empty($portConditions)) {
+            $portSql = self::buildPortIntersectSqlWhere($portCol, $portIds, $portBinds, $bindPrefix);
+            if ($portSql === '1=0') {
                 $query->whereRaw('1 = 0');
                 return $query;
             }
 
-            $query->whereRaw('(' . implode(' OR ', $portConditions) . ')', $portBinds);
+            $query->whereRaw($portSql, $portBinds);
             return $query;
         }
 
@@ -326,14 +371,18 @@ class OperatorInquiryScopeService
     }
 
     /**
-     * 解析 crm_leads.port_id 中的全部正整数端口 ID（支持逗号/中文逗号分隔，去空、去重、过滤非正整数无效值）。
+     * 解析 crm_leads.port_id / admin.port_id 中的全部规范正整数端口 ID：
+     * - 支持英文逗号(,)、中文逗号(，)、中文顿号(、)、英文分号(;)、中文分号(；)及混合分隔符
+     * - 支持前后半角/全角空格、制表符、换行，但不合并内部空格（"1 2" 视为无效）
+     * - 仅接受规范正整数（/^[1-9]\d*$/），拒绝 0、负数、前导零（如 "012"）及非数字字符，与 SQL 判定 100% 一致
      *
      * @param mixed $rawPortId
      * @return int[]
      */
     public static function parseLeadPortIds($rawPortId): array
     {
-        $raw = trim((string)($rawPortId ?? ''));
+        $raw = str_replace('　', ' ', (string)($rawPortId ?? ''));
+        $raw = trim($raw, " \t\n\r\v\f");
         if ($raw === '') {
             return [];
         }
@@ -341,14 +390,12 @@ class OperatorInquiryScopeService
         $parts = explode(',', $normalized);
         $result = [];
         foreach ($parts as $item) {
-            $token = trim($item);
-            if ($token === '' || !ctype_digit($token)) {
+            $token = trim($item, " \t\n\r\v\f");
+            if ($token === '' || !preg_match('/^[1-9]\d*$/', $token)) {
                 continue;
             }
             $pid = (int)$token;
-            if ($pid > 0) {
-                $result[$pid] = $pid;
-            }
+            $result[$pid] = $pid;
         }
         return array_values($result);
     }
@@ -416,8 +463,15 @@ class OperatorInquiryScopeService
 
     /**
      * 格式化单条询盘的原始多端口展示字符串（供 Excel Sheet4 等原始明细展示，绝不因逗号多值丢弃后续端口）。
+     * - 当 $allowedPortSet === null（超管/全局权限/刘彪整 C 端）时，保留该询盘完整真实端口关联展示；
+     * - 当 $allowedPortSet !== null（普通运营人员端口级权限）时，仅展示其合法授权端口集合内的端口，避免泄露他人或未授权端口元数据。
+     *
+     * @param mixed                 $rawPortId
+     * @param array                 $portMetaMap
+     * @param array<int, bool>|null $allowedPortSet
+     * @return string
      */
-    public static function formatLeadMultiPortDisplay($rawPortId, array $portMetaMap): string
+    public static function formatLeadMultiPortDisplay($rawPortId, array $portMetaMap, ?array $allowedPortSet = null): string
     {
         $portIds = self::parseLeadPortIds($rawPortId);
         if (empty($portIds)) {
@@ -425,6 +479,9 @@ class OperatorInquiryScopeService
         }
         $labels = [];
         foreach ($portIds as $pid) {
+            if ($allowedPortSet !== null && !isset($allowedPortSet[$pid])) {
+                continue;
+            }
             $labels[] = self::formatSinglePortDisplayName($pid, $portMetaMap, false, '');
         }
         return implode(' / ', $labels);
