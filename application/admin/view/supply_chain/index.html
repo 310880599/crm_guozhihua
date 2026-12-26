@@ -141,7 +141,9 @@
     .sc-table { width: 100%; border-collapse: collapse; font-size: 13px; }
     .sc-table th, .sc-table td { padding: 8px 10px; border-bottom: 1px solid #eef0f2; }
     .sc-table thead th { background: #f8f9fa; font-weight: 600; color: #444; position: sticky; top: 0; z-index: 1; }
-    .sc-table td.sc-num, .sc-table th.sc-num { text-align: right; }
+    .sc-table td.sc-num, .sc-table th.sc-num { text-align: right; white-space: nowrap; }
+    .sc-col-left .sc-col-body { overflow-x: auto; }
+    .sc-col-left .sc-table td.sc-name { word-break: break-all; }
     .sc-table tbody tr.sc-row { cursor: pointer; }
     .sc-table tbody tr.sc-row:hover { background: #f5f8ff; }
     .sc-table tbody tr.sc-row.is-active { background: #e8f0fe; box-shadow: inset 3px 0 0 #4285f4; }
@@ -334,6 +336,7 @@
     var SORT_FIELDS = {
         product: [
             {value: 'qty', label: '销量'},
+            {value: 'order_count', label: '单数'},
             {value: 'total_price', label: '销售额'},
             {value: 'purchase_price', label: '采购成本'},
             {value: 'profit', label: '利润'}
@@ -878,7 +881,7 @@
         var offset = (state.page - 1) * LEFT_LIMIT;
         var html = '<table class="sc-table"><thead><tr>';
         if (isProductMode()) {
-            html += '<th style="width:52px;">排名</th><th>产品名称</th><th class="sc-num">销量</th><th class="sc-num">销售额</th><th class="sc-num">利润</th>';
+            html += '<th style="width:52px;">排名</th><th>产品名称</th><th class="sc-num">单数</th><th class="sc-num">销量</th><th class="sc-num">销售额</th><th class="sc-num">利润</th>';
         } else {
             html += '<th style="width:52px;">排名</th><th>供应商名称</th><th class="sc-num">产品数</th><th class="sc-num">销量</th><th class="sc-num">销售额</th><th class="sc-num">利润</th>';
         }
@@ -896,7 +899,8 @@
 
             html += '<tr class="sc-row' + (isUnclassified ? ' sc-row-unclassified' : '') + ((isActive || activeSelfUnclassified) ? ' is-active' : '') + '" data-key="' + escapeHtml(key) + '" data-index="' + i + '">';
             html += '<td>' + rank + '</td>';
-            html += '<td>' + escapeHtml(name) + '</td>';
+            html += '<td class="sc-name">' + escapeHtml(name) + '</td>';
+            if (isProductMode()) { html += '<td class="sc-num">' + formatQty(item.order_count) + '</td>'; }
             if (!isProductMode()) { html += '<td class="sc-num">' + formatQty(item.product_count || 0) + '</td>'; }
             html += '<td class="sc-num">' + formatQty(item.qty || 0) + '</td>';
             html += '<td class="sc-num">' + formatMoney(item.total_price || 0) + '</td>';

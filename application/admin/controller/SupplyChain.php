@@ -207,7 +207,7 @@ class SupplyChain extends Common
     }
 
     /**
-     * 导出产品排行榜全量数据为真正的 XLSX 文件（5列：排名、产品名称、销量、销售额、利润）。
+     * 导出产品排行榜全量数据为真正的 XLSX 文件（6列：排名、产品名称、单数、销量、销售额、利润）。
      *
      * 与 getProductRankData() 职责分离：本方法返回文件流或 JSON 错误，不改变原分页 JSON 接口。
      * 权限（P2）：复用供应链分析页面访问权限（动态查询 SupplyChain/index 节点，不写死 ID）。
@@ -715,7 +715,7 @@ class SupplyChain extends Common
     }
 
     /**
-     * 根据全量产品排行列表构建 Spreadsheet（单工作表，严格 5 列：排名、产品名称、销量、销售额、利润）。
+     * 根据全量产品排行列表构建 Spreadsheet（单工作表，严格 6 列：排名、产品名称、单数、销量、销售额、利润）。
      *
      * @param array $list
      * @return \PhpOffice\PhpSpreadsheet\Spreadsheet
@@ -726,13 +726,13 @@ class SupplyChain extends Common
         $sheet = $spreadsheet->getActiveSheet();
         $sheet->setTitle('产品排行');
 
-        $headers = ['排名', '产品名称', '销量', '销售额', '利润'];
+        $headers = ['排名', '产品名称', '单数', '销量', '销售额', '利润'];
         foreach ($headers as $colIndex => $title) {
             $col = $colIndex + 1;
             $sheet->setCellValueByColumnAndRow($col, 1, $title);
         }
 
-        $headerStyle = $sheet->getStyle('A1:E1');
+        $headerStyle = $sheet->getStyle('A1:F1');
         $headerStyle->getFont()->setBold(true);
         $headerStyle->getFill()
             ->setFillType(\PhpOffice\PhpSpreadsheet\Style\Fill::FILL_SOLID)
@@ -749,6 +749,7 @@ class SupplyChain extends Common
                 $productName = SupplyChainService::UNCLASSIFIED_PRODUCT_NAME;
             }
 
+            $orderCount = (int)($item['order_count'] ?? 0);
             $qty = $this->toExportFloat($item['qty'] ?? 0);
             $totalPrice = $this->toExportFloat($item['total_price'] ?? 0);
             $profit = $this->toExportFloat($item['profit'] ?? 0);
@@ -766,16 +767,21 @@ class SupplyChain extends Common
             );
             $sheet->setCellValueExplicit(
                 'C' . $rowIndex,
-                $qty,
+                $orderCount,
                 \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
             );
             $sheet->setCellValueExplicit(
                 'D' . $rowIndex,
-                $totalPrice,
+                $qty,
                 \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
             );
             $sheet->setCellValueExplicit(
                 'E' . $rowIndex,
+                $totalPrice,
+                \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
+            );
+            $sheet->setCellValueExplicit(
+                'F' . $rowIndex,
                 $profit,
                 \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_NUMERIC
             );
@@ -788,26 +794,30 @@ class SupplyChain extends Common
 
         $sheet->getStyle('A2:A' . $lastDataRow)->getAlignment()
             ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
-        $sheet->getStyle('C2:E' . $lastDataRow)->getAlignment()
+        $sheet->getStyle('C2:F' . $lastDataRow)->getAlignment()
             ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_RIGHT);
         $sheet->getStyle('B2:B' . $lastDataRow)->getAlignment()
             ->setHorizontal(\PhpOffice\PhpSpreadsheet\Style\Alignment::HORIZONTAL_LEFT);
 
         $sheet->getStyle('C2:C' . $lastDataRow)
             ->getNumberFormat()
+            ->setFormatCode('#,##0');
+        $sheet->getStyle('D2:D' . $lastDataRow)
+            ->getNumberFormat()
             ->setFormatCode('#,##0.####');
-        $sheet->getStyle('D2:E' . $lastDataRow)
+        $sheet->getStyle('E2:F' . $lastDataRow)
             ->getNumberFormat()
             ->setFormatCode('#,##0.00');
 
         $sheet->freezePane('A2');
-        $sheet->setAutoFilter('A1:E' . $lastDataRow);
+        $sheet->setAutoFilter('A1:F' . $lastDataRow);
 
         $sheet->getColumnDimension('A')->setWidth(8);
         $sheet->getColumnDimension('B')->setWidth(30);
-        $sheet->getColumnDimension('C')->setWidth(14);
-        $sheet->getColumnDimension('D')->setWidth(16);
+        $sheet->getColumnDimension('C')->setWidth(10);
+        $sheet->getColumnDimension('D')->setWidth(14);
         $sheet->getColumnDimension('E')->setWidth(16);
+        $sheet->getColumnDimension('F')->setWidth(16);
 
         return $spreadsheet;
     }

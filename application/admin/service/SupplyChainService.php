@@ -65,18 +65,19 @@ class SupplyChainService
     /** supplier_id 为空时的展示名称 */
     const UNCLASSIFIED_SUPPLIER_NAME = '未分类供应商';
 
-    /** 允许的排序字段白名单，防止排序字段被外部任意传入 */
-    const SORT_FIELD_WHITELIST = ['qty', 'total_price', 'purchase_price', 'profit', 'product_count'];
+    /** 允许的排序字段白名单，防止排序字段被外部任意传入。order_count 仅产品聚合行具备该字段。 */
+    const SORT_FIELD_WHITELIST = ['qty', 'total_price', 'purchase_price', 'profit', 'product_count', 'order_count'];
 
     /** 排序字段缺省/降级时使用的默认字段 */
     const DEFAULT_SORT_FIELD = 'qty';
 
     /**
-     * 产品排行：按规范化 product_name（trim 后完全相同）分组统计销量、销售额、进价、利润。
+     * 产品排行：按规范化 product_name（trim 后完全相同）分组统计单数、销量、销售额、进价、利润。
      *
      * summary 基于筛选条件下的完整聚合结果计算（分页前），而非当前页数据：
      *   product_count：有效（非空）产品名称数量，"未分类产品"不计入
      *   qty/total_price/purchase_price/profit：全部分组（含"未分类产品"）之和
+     *   不输出单数合计：各产品 order_count 相加不等于公司去重订单数。
      *
      * @param array $params timebucket/at_time/month_keys/keyword/sort_field/sort_order/page/limit
      * @return array{list: array<int, array>, total: int, summary: array}
@@ -788,6 +789,8 @@ class SupplyChainService
      * 分组键：normalizeProductName(product_name)；空名称归入「未分类产品」。
      * 利润经 resolveLineProfit() 读取 allocated_profit。
      * 结果不依赖 product_id 作为唯一键。
+     * 单数 order_count：同一分组内按订单主键去重；同一订单多条同产品明细只计 1。
+     * 去重集合仅作内部辅助，不写入返回结果。
      *
      * @param array $rows fetchAllocatedRows() 返回的行级数据
      * @return array<int, array>
@@ -795,6 +798,7 @@ class SupplyChainService
     private function aggregateRowsByProductName(array $rows): array
     {
         $aggregated = [];
+        $orderIdSets = [];
         foreach ($rows as $row) {
             $groupKey = $this->normalizeProductName($row['product_name'] ?? '');
 
@@ -806,22 +810,54 @@ class SupplyChainService
                     'purchase_price' => 0.0,
                     'profit' => 0.0,
                 ];
+                $orderIdSets[$groupKey] = [];
             }
 
             $aggregated[$groupKey]['qty'] += (float)($row['qty'] ?? 0);
             $aggregated[$groupKey]['total_price'] += (float)($row['total_price'] ?? 0);
             $aggregated[$groupKey]['purchase_price'] += (float)($row['purchase_price'] ?? 0);
             $aggregated[$groupKey]['profit'] += $this->resolveLineProfit($row);
+
+            $dedupeKey = $this->resolveOrderCountDedupeKey($row);
+            if ($dedupeKey !== '') {
+                $orderIdSets[$groupKey][$dedupeKey] = true;
+            }
         }
 
-        foreach ($aggregated as &$item) {
+        foreach ($aggregated as $groupKey => &$item) {
             $item['total_price'] = round($item['total_price'], 2);
             $item['purchase_price'] = round($item['purchase_price'], 2);
             $item['profit'] = round($item['profit'], 2);
+            $item['order_count'] = (int)count($orderIdSets[$groupKey] ?? []);
         }
         unset($item);
 
         return array_values($aggregated);
+    }
+
+    /**
+     * 产品单数去重键。
+     *
+     * 真实 fetchRows() 路径在 INNER JOIN 下必含 oi.order_id 与 o.id，二者等价。
+     * 优先使用 order_id，缺失时回退 o_id。若二者均无效，不把所有异常行合并成虚假的 1 单：
+     * 改用 item_id 作为逐行唯一键；item_id 也缺失则该行不计入单数（销量等累加不受影响）。
+     */
+    private function resolveOrderCountDedupeKey(array $row): string
+    {
+        $orderId = (int)($row['order_id'] ?? 0);
+        if ($orderId <= 0) {
+            $orderId = (int)($row['o_id'] ?? 0);
+        }
+        if ($orderId > 0) {
+            return 'o:' . $orderId;
+        }
+
+        $itemId = (int)($row['item_id'] ?? 0);
+        if ($itemId > 0) {
+            return 'i:' . $itemId;
+        }
+
+        return '';
     }
 
     /**
@@ -1005,10 +1041,10 @@ class SupplyChainService
      *
      * 默认排序字段：qty desc（销量最多的排前面）。
      *
-     * product_count 字段仅存在于供应商排行（每行自带 product_count）；产品排行 /
-     * 产品-供应商明细 / 供应商-产品明细 等接口的行数据里没有这个字段。
-     * 排序字段虽已加入全局白名单（供供应商排行使用），但若当前列表行不包含该字段
-     * （即当前接口场景不支持按 product_count 排序），安全降级为默认 qty desc，
+     * product_count 字段仅存在于供应商排行（每行自带 product_count）；order_count 仅存在于
+     * 产品名聚合行。产品-供应商明细等接口的行数据没有这些字段。
+     * 排序字段虽已加入全局白名单，但若当前列表行不包含该字段
+     * （即当前接口场景不支持该排序），安全降级为默认 qty desc，
      * 不产生 "Undefined index" 提示，也不按 0 处理导致排序结果失真。
      */
     private function sortAndPaginate(array $list, array $params): array
