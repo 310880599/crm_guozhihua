@@ -1147,10 +1147,14 @@ class ShippingApplyService
         }
 
         $summaryMap = $this->buildDraftProductSummaries($applyIds);
+        $orderLinkMap = $this->loadLinkedOrderStateMap(array_column($rows, 'order_id'));
+        $canViewDraftDetail = (int)($admin['is_open'] ?? 0) === 1;
 
         $data = [];
         foreach ($rows as $row) {
             $id = (int)($row['id'] ?? 0);
+            $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
+            $canEditDraft = $orderLink['state'] === self::ORDER_LINK_NORMAL;
             $data[] = [
                 'id' => $id,
                 '_mask_order_id' => (int)($row['order_id'] ?? 0),
@@ -1163,6 +1167,10 @@ class ShippingApplyService
                 'update_time' => trim((string)($row['update_time'] ?? '')),
                 'status' => (int)($row['status'] ?? 0),
                 'product_summary' => isset($summaryMap[$id]) ? $summaryMap[$id] : '',
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'can_edit_draft' => $canEditDraft ? 1 : 0,
+                'can_view_draft_detail' => (!$canEditDraft && $canViewDraftDetail) ? 1 : 0,
             ];
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
@@ -1444,6 +1452,184 @@ class ShippingApplyService
         if ($adminId !== $prUserId && $adminId !== $atUserId) {
             throw new Exception('您无权为该订单创建发货申请。');
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 订单回收联动：关联订单办理状态（仅描述 crm_client_order，与申请自身 is_deleted 无关）
+    // -------------------------------------------------------------------------
+
+    const ORDER_LINK_NORMAL = 'normal';
+    const ORDER_LINK_RECYCLED = 'recycled';
+    const ORDER_LINK_MISSING = 'missing';
+    const ORDER_LINK_INELIGIBLE = 'ineligible';
+    const ORDER_LINK_UNKNOWN = 'unknown';
+
+    /**
+     * 固定状态码与固定提示，不携带订单业务字段
+     *
+     * @param string $state
+     * @return array{state:string,text:string}
+     */
+    protected function buildLinkedOrderState($state)
+    {
+        $texts = [
+            self::ORDER_LINK_NORMAL => '',
+            self::ORDER_LINK_RECYCLED => '关联订单已移入订单回收',
+            self::ORDER_LINK_MISSING => '关联订单不存在',
+            self::ORDER_LINK_INELIGIBLE => '关联订单当前不是审核通过状态',
+            self::ORDER_LINK_UNKNOWN => '暂时无法确认关联订单状态',
+        ];
+        $state = is_string($state) && array_key_exists($state, $texts) ? $state : self::ORDER_LINK_UNKNOWN;
+        return ['state' => $state, 'text' => $texts[$state]];
+    }
+
+    /**
+     * @param mixed $orderId
+     * @return int 无效返回 0
+     */
+    protected function normalizeLinkedOrderId($orderId)
+    {
+        if (is_int($orderId)) {
+            return $orderId > 0 ? $orderId : 0;
+        }
+        if (is_string($orderId) && preg_match('/^[1-9]\d{0,17}$/', $orderId)) {
+            return (int)$orderId;
+        }
+        return 0;
+    }
+
+    /**
+     * 严格解析订单状态整数；缺失或非法返回 null
+     *
+     * @param mixed $value
+     * @return int|null
+     */
+    protected function parseLinkedOrderFlag($value)
+    {
+        if (is_int($value)) {
+            return $value;
+        }
+        if (is_string($value) && preg_match('/^-?\d{1,9}$/', $value)) {
+            return (int)$value;
+        }
+        return null;
+    }
+
+    /**
+     * 判定关联订单办理状态（纯逻辑）
+     *
+     * @param mixed $orderId
+     * @param array|null $orderRow crm_client_order 行
+     * @return array{state:string,text:string}
+     */
+    protected function classifyLinkedOrderState($orderId, $orderRow)
+    {
+        $orderId = $this->normalizeLinkedOrderId($orderId);
+        if ($orderId <= 0 || empty($orderRow) || !is_array($orderRow)) {
+            return $this->buildLinkedOrderState(self::ORDER_LINK_MISSING);
+        }
+        if ($this->normalizeLinkedOrderId($orderRow['id'] ?? 0) !== $orderId) {
+            return $this->buildLinkedOrderState(self::ORDER_LINK_MISSING);
+        }
+
+        $orderDeleted = $this->parseLinkedOrderFlag($orderRow['is_deleted'] ?? null);
+        if ($orderDeleted === 1) {
+            return $this->buildLinkedOrderState(self::ORDER_LINK_RECYCLED);
+        }
+        $checkStatus = $this->parseLinkedOrderFlag($orderRow['check_status'] ?? null);
+        if ($orderDeleted !== 0 || $checkStatus !== 2) {
+            return $this->buildLinkedOrderState(self::ORDER_LINK_INELIGIBLE);
+        }
+        return $this->buildLinkedOrderState(self::ORDER_LINK_NORMAL);
+    }
+
+    /**
+     * 批量读取订单状态字段（测试可覆盖）
+     *
+     * @param int[] $orderIds
+     * @return array
+     */
+    protected function queryLinkedOrderStateRows(array $orderIds)
+    {
+        $rows = Db::name('crm_client_order')
+            ->whereIn('id', $orderIds)
+            ->field('id,check_status,is_deleted')
+            ->select();
+        return (array)$rows;
+    }
+
+    /**
+     * 一次查询得到 order_id => 状态；查询失败整体为 unknown
+     *
+     * @param array $orderIds
+     * @return array<int,array{state:string,text:string}>
+     */
+    protected function loadLinkedOrderStateMap(array $orderIds)
+    {
+        $ids = [];
+        foreach ($orderIds as $raw) {
+            $id = $this->normalizeLinkedOrderId($raw);
+            if ($id > 0) {
+                $ids[$id] = $id;
+            }
+        }
+        if (empty($ids)) {
+            return [];
+        }
+
+        $map = [];
+        try {
+            $rows = $this->queryLinkedOrderStateRows(array_values($ids));
+        } catch (\Throwable $e) {
+            try {
+                if (class_exists('\\think\\facade\\Log')) {
+                    \think\facade\Log::write('[ShippingApplyService::loadLinkedOrderStateMap] ' . $e->getMessage(), 'error');
+                }
+            } catch (\Throwable $ignore) {
+                // 日志失败不影响 unknown 结果
+            }
+            foreach ($ids as $id) {
+                $map[$id] = $this->buildLinkedOrderState(self::ORDER_LINK_UNKNOWN);
+            }
+            return $map;
+        }
+
+        $rowMap = [];
+        foreach ($rows as $row) {
+            if (is_array($row)) {
+                $id = $this->normalizeLinkedOrderId($row['id'] ?? 0);
+                if ($id > 0) {
+                    $rowMap[$id] = $row;
+                }
+            }
+        }
+        foreach ($ids as $id) {
+            $map[$id] = $this->classifyLinkedOrderState($id, isset($rowMap[$id]) ? $rowMap[$id] : null);
+        }
+        return $map;
+    }
+
+    /**
+     * @param array $map
+     * @param mixed $orderId
+     * @return array{state:string,text:string}
+     */
+    protected function pickLinkedOrderState(array $map, $orderId)
+    {
+        $id = $this->normalizeLinkedOrderId($orderId);
+        if ($id <= 0) {
+            return $this->buildLinkedOrderState(self::ORDER_LINK_MISSING);
+        }
+        return isset($map[$id]) ? $map[$id] : $this->buildLinkedOrderState(self::ORDER_LINK_UNKNOWN);
+    }
+
+    /**
+     * @param mixed $orderId
+     * @return array{state:string,text:string}
+     */
+    protected function loadLinkedOrderState($orderId)
+    {
+        return $this->pickLinkedOrderState($this->loadLinkedOrderStateMap([$orderId]), $orderId);
     }
 
     /**
@@ -2198,6 +2384,8 @@ class ShippingApplyService
         }
 
         $orderId = (int)($apply['order_id'] ?? 0);
+        $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
+        $orderOperable = $orderLink['state'] === self::ORDER_LINK_NORMAL;
         $applyItems = Db::name('crm_shipping_apply_item')
             ->where('shipping_apply_id', $applyId)
             ->field('order_item_id,product_name,apply_product_name,apply_qty,apply_line_no')
@@ -2235,6 +2423,8 @@ class ShippingApplyService
                 'data' => [
                     'apply_id' => $applyId,
                     'apply_no' => trim((string)($apply['apply_no'] ?? '')),
+                    'order_link_state' => $orderLink['state'],
+                    'order_link_state_text' => $orderLink['text'],
                     'items' => [],
                 ],
             ];
@@ -2279,7 +2469,7 @@ class ShippingApplyService
                 'manager_invalid' => !empty($managerInfo['manager_invalid']),
                 'manager_status' => (string)($managerInfo['manager_status'] ?? ''),
                 'manager_invalid_reason' => (string)($managerInfo['manager_invalid_reason'] ?? ''),
-                'can_authorize' => $canAuthorize ? 1 : 0,
+                'can_authorize' => ($canAuthorize && $orderOperable) ? 1 : 0,
                 'substitute_record_id' => (int)($display['pm_substitute_record_id'] ?? 0),
                 'substitute_status' => (int)($display['pm_substitute_record_status'] ?? -1),
                 'substitute_manager_id' => $display['substitute_manager_id'],
@@ -2300,6 +2490,8 @@ class ShippingApplyService
             'data' => [
                 'apply_id' => $applyId,
                 'apply_no' => trim((string)($apply['apply_no'] ?? '')),
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
                 'items' => $items,
             ],
         ];
@@ -7025,14 +7217,18 @@ class ShippingApplyService
 
         $summaryMap = $this->buildDraftProductSummaries($applyIds);
         $snapshotEditMap = $this->mapFailedAppliesHasSubmitSnapshot($rows);
+        $orderLinkMap = $this->loadLinkedOrderStateMap(array_column($rows, 'order_id'));
 
         $data = [];
         foreach ($rows as $row) {
             $id = (int)($row['id'] ?? 0);
             $status = (int)($row['status'] ?? 0);
             $rowApplicantId = (int)($row['applicant_id'] ?? 0);
-            // 编辑：本轮 submit 快照 + 必须本人（admin 看他人不可代编）
-            $canEdit = (!empty($snapshotEditMap[$id]) && $rowApplicantId === $adminId) ? 1 : 0;
+            $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
+            $orderOperable = $orderLink['state'] === self::ORDER_LINK_NORMAL;
+            // 编辑：本轮 submit 快照 + 必须本人（admin 看他人不可代编）+ 关联订单可办理
+            $canEdit = ($orderOperable && !empty($snapshotEditMap[$id]) && $rowApplicantId === $adminId) ? 1 : 0;
+            $editBlockReason = $orderOperable ? '' : ($orderLink['text'] . '，暂时不能编辑');
             // 删除按钮：仅指定 admin + 当前失败未删（列表已过滤）；非授权依据
             $canDelete = ($isDesignatedAdmin
                 && in_array($status, self::FAILED_APPLY_LIST_STATUSES, true)) ? 1 : 0;
@@ -7055,6 +7251,9 @@ class ShippingApplyService
                 'product_summary' => isset($summaryMap[$id]) ? $summaryMap[$id] : '',
                 'can_edit_rejected' => $canEdit,
                 'can_delete' => $canDelete,
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'edit_block_reason' => $editBlockReason,
             ];
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
@@ -11931,11 +12130,13 @@ class ShippingApplyService
         }
 
         $summaryMap = $this->buildDraftProductSummaries($applyIds);
+        $orderLinkMap = $this->loadLinkedOrderStateMap(array_column($rows, 'order_id'));
 
         $data = [];
         foreach ($rows as $row) {
             $id = (int)($row['id'] ?? 0);
             $status = (int)($row['status'] ?? 0);
+            $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
             $data[] = [
                 'id' => $id,
                 '_mask_order_id' => (int)($row['order_id'] ?? 0),
@@ -11958,6 +12159,9 @@ class ShippingApplyService
                 'matched_approval_type' => (int)($row['matched_approval_type'] ?? 0),
                 // 本轮只读入口；写操作属 M4-2B-2B，后端强制不可审
                 'can_approve' => false,
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'approval_paused' => $orderLink['state'] === self::ORDER_LINK_NORMAL ? 0 : 1,
             ];
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
@@ -11994,8 +12198,9 @@ class ShippingApplyService
      * @param mixed $applyId
      * @return array{code:int,msg:string,data:array}
      */
-    public function getApplyDetailForView($applyId)
+    public function getApplyDetailForView($applyId, $readonlyLink = false)
     {
+        $readonlyLink = $readonlyLink === true;
         $admin = $this->getCurrentAdminInfo();
         $viewerId = (int)$admin['admin_id'];
         if ($viewerId <= 0) {
@@ -12026,6 +12231,9 @@ class ShippingApplyService
             return ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
         }
         $applyStatus = (int)($apply['status'] ?? -1);
+        if ($applyStatus === 0) {
+            return $this->buildDraftDetailForView($apply, $admin);
+        }
         if (!in_array($applyStatus, self::HISTORICAL_SUBMIT_SUCCESS_STATUSES, true)) {
             return ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
         }
@@ -12075,6 +12283,287 @@ class ShippingApplyService
             return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
         }
 
+        $itemRows = $this->formatApplyItemsForView($items, $viewerRole, $canViewAllPurchase, $viewerManagerId);
+
+        $progress = $this->buildApprovalProgress($apply, $tasks);
+        $logRows = $this->formatApprovalLogsForView($logs, $viewerRole);
+        // 可审上下文与 viewer_role 分开计算；仅用于详情按钮展示，写权限仍由 decideApply 校验
+        $approvalAction = $this->resolveViewerApprovalActionContext($apply, $viewerId, $tasks);
+        $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
+        if ($readonlyLink || $orderLink['state'] !== self::ORDER_LINK_NORMAL) {
+            $approvalAction = [
+                'can_approve' => false,
+                'approval_task_id' => 0,
+                'approval_type' => 0,
+                'approval_round' => 0,
+                'approval_action_label' => '',
+            ];
+        }
+        $orderLinkNotice = $this->buildApplyDetailOrderLinkNotice($applyStatus, $orderLink, $readonlyLink);
+
+        $header = [
+            'id' => (int)$apply['id'],
+            'apply_no' => trim((string)($apply['apply_no'] ?? '')),
+            'order_id' => (int)($apply['order_id'] ?? 0),
+            'order_no' => trim((string)($apply['order_no'] ?? '')),
+            'customer_name' => trim((string)($apply['customer_name'] ?? '')),
+            'applicant_id' => (int)($apply['applicant_id'] ?? 0),
+            'applicant_name' => trim((string)($apply['applicant_name'] ?? '')),
+            'submit_time' => trim((string)($apply['submit_time'] ?? '')),
+            'order_amount' => round((float)($apply['order_amount'] ?? 0), 2),
+            'approval_threshold' => round((float)($apply['approval_threshold'] ?? 0), 2),
+            'approval_route' => (int)($apply['approval_route'] ?? 0),
+            'approval_route_text' => $this->mapApprovalRouteText((int)($apply['approval_route'] ?? 0)),
+            'approval_round' => $round,
+            'status' => $applyStatus,
+            'status_text' => $this->mapApplyStatusText($applyStatus),
+            'shipping_date' => trim((string)($apply['shipping_date'] ?? '')),
+            'shipping_method' => trim((string)($apply['shipping_method'] ?? '')),
+            'receiver_name' => trim((string)($apply['receiver_name'] ?? '')),
+            'receiver_phone' => trim((string)($apply['receiver_phone'] ?? '')),
+            'receiver_address' => trim((string)($apply['receiver_address'] ?? '')),
+            'shipping_remark' => trim((string)($apply['shipping_remark'] ?? '')),
+            'product_director_name' => trim((string)($apply['product_director_name'] ?? '')),
+        ];
+
+        return [
+            'code' => 0,
+            'msg' => '获取成功',
+            'data' => [
+                'apply' => $header,
+                'items' => $itemRows,
+                'approval_progress' => $progress,
+                'approval_logs' => $logRows,
+                'can_approve' => !empty($approvalAction['can_approve']),
+                'approval_task_id' => (int)($approvalAction['approval_task_id'] ?? 0),
+                'approval_type' => (int)($approvalAction['approval_type'] ?? 0),
+                'approval_round' => (int)($approvalAction['approval_round'] ?? 0),
+                'approval_action_label' => (string)($approvalAction['approval_action_label'] ?? ''),
+                'viewer_role' => $viewerRole,
+                'is_draft_view' => false,
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'order_link_notice' => $orderLinkNotice,
+            ],
+        ];
+    }
+
+    /**
+     * 草稿只读查看主体：启用中的申请人本人或原有超管
+     *
+     * @param array $apply
+     * @param array $admin getCurrentAdminInfo 结果
+     * @return bool
+     */
+    protected function canViewDraftDetail(array $apply, array $admin)
+    {
+        $viewerId = (int)($admin['admin_id'] ?? 0);
+        if ($viewerId <= 0 || (int)($admin['is_open'] ?? 0) !== 1) {
+            return false;
+        }
+        if ($this->parseLinkedOrderFlag($apply['status'] ?? null) !== 0
+            || $this->parseLinkedOrderFlag($apply['is_deleted'] ?? null) !== 0
+        ) {
+            return false;
+        }
+        return (int)($apply['applicant_id'] ?? 0) === $viewerId
+            || $this->isShippingApplySuperAdmin($viewerId);
+    }
+
+    /**
+     * 草稿只读详情：只读已保存的申请与明细，不读取实时订单内容，不签发审批操作
+     *
+     * @param array $apply
+     * @param array $admin
+     * @return array
+     */
+    protected function buildDraftDetailForView(array $apply, array $admin)
+    {
+        try {
+            if (!$this->canViewDraftDetail($apply, $admin)) {
+                return ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
+            }
+
+            $applyId = (int)$apply['id'];
+            $items = (array)Db::name('crm_shipping_apply_item')
+                ->where('shipping_apply_id', $applyId)
+                ->field('id,shipping_apply_id,order_item_id,apply_line_no,product_name,apply_product_name,spec_model,apply_spec_model,apply_qty,apply_unit_price,apply_sales_amount,apply_purchase_unit_price,apply_purchase_amount,factory_id,factory_name,product_manager_id,product_manager_name,remark,unit')
+                ->order('apply_line_no', 'asc')
+                ->order('id', 'asc')
+                ->select();
+
+            $logs = (array)Db::name('crm_shipping_approval_log')
+                ->where('shipping_apply_id', $applyId)
+                ->field('id,shipping_apply_id,task_id,operator_id,operator_name,operator_role,action,before_status,after_status,opinion,create_time')
+                ->order('id', 'asc')
+                ->select();
+        } catch (\Throwable $e) {
+            if (class_exists('\\think\\facade\\Log')) {
+                \think\facade\Log::write('[ShippingApplyService::buildDraftDetailForView] ' . $e->getMessage(), 'error');
+            }
+            return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
+        }
+
+        $viewerRole = (int)($apply['applicant_id'] ?? 0) === (int)$admin['admin_id'] ? 'applicant' : 'super_admin';
+        // 草稿编辑页已向申请人与超管展示采购价，只读分支沿用同一范围
+        $itemRows = $this->formatApplyItemsForView($items, $viewerRole, true, 0);
+        $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
+
+        $draftAmount = $apply['order_amount'] ?? null;
+        $draftAmount = ($draftAmount !== null && $draftAmount !== '') ? round((float)$draftAmount, 2) : null;
+
+        $header = [
+            'id' => $applyId,
+            'apply_no' => trim((string)($apply['apply_no'] ?? '')),
+            'order_id' => (int)($apply['order_id'] ?? 0),
+            'order_no' => trim((string)($apply['order_no'] ?? '')),
+            'customer_name' => trim((string)($apply['customer_name'] ?? '')),
+            'applicant_id' => (int)($apply['applicant_id'] ?? 0),
+            'applicant_name' => trim((string)($apply['applicant_name'] ?? '')),
+            'create_time' => trim((string)($apply['create_time'] ?? '')),
+            'update_time' => trim((string)($apply['update_time'] ?? '')),
+            'order_amount' => $draftAmount,
+            'status' => 0,
+            'status_text' => $this->mapApplyStatusText(0),
+            'shipping_date' => trim((string)($apply['shipping_date'] ?? '')),
+            'shipping_method' => trim((string)($apply['shipping_method'] ?? '')),
+            'receiver_name' => trim((string)($apply['receiver_name'] ?? '')),
+            'receiver_phone' => trim((string)($apply['receiver_phone'] ?? '')),
+            'receiver_address' => trim((string)($apply['receiver_address'] ?? '')),
+            'shipping_remark' => trim((string)($apply['shipping_remark'] ?? '')),
+        ];
+
+        return [
+            'code' => 0,
+            'msg' => '获取成功',
+            'data' => [
+                'apply' => $header,
+                'items' => $itemRows,
+                'approval_progress' => [],
+                'approval_logs' => $this->formatApprovalLogsForView($logs, $viewerRole),
+                'can_approve' => false,
+                'approval_task_id' => 0,
+                'approval_type' => 0,
+                'approval_action_label' => '',
+                'viewer_role' => $viewerRole,
+                'is_draft_view' => true,
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'order_link_notice' => $this->buildApplyDetailOrderLinkNotice(0, $orderLink, true),
+            ],
+        ];
+    }
+
+    /**
+     * 详情页顶部提示（固定文案）
+     *
+     * @param int $applyStatus
+     * @param array $orderLink
+     * @param bool $readonlyLink
+     * @return string
+     */
+    protected function buildApplyDetailOrderLinkNotice($applyStatus, array $orderLink, $readonlyLink = false)
+    {
+        $applyStatus = (int)$applyStatus;
+        $state = (string)($orderLink['state'] ?? self::ORDER_LINK_UNKNOWN);
+        $text = (string)($orderLink['text'] ?? '');
+
+        if ($state === self::ORDER_LINK_NORMAL) {
+            if ($applyStatus === 0) {
+                return '当前为草稿只读详情，关联订单可正常办理。如需编辑或提交，请返回草稿箱继续办理。';
+            }
+            if (!$readonlyLink) {
+                return '';
+            }
+            if (in_array($applyStatus, [20, 40], true)) {
+                return '当前为只读详情，关联订单可正常办理。如需编辑或再次提交，请返回审核失败列表继续办理。';
+            }
+            if (in_array($applyStatus, [10, 30], true)) {
+                return '当前为只读详情，关联订单可正常办理。如需审批，请返回待我审核列表继续办理。';
+            }
+            return '';
+        }
+
+        $restoreHint = $state === self::ORDER_LINK_RECYCLED ? '订单恢复后' : '订单恢复为可办理状态后';
+        if ($state === self::ORDER_LINK_UNKNOWN) {
+            $restoreHint = '请稍后刷新页面，确认订单可办理后';
+        }
+
+        if ($applyStatus === 0) {
+            return $text . '，该草稿当前仅可查看，不能编辑、保存或提交。' . $restoreHint . '可返回草稿箱继续办理。';
+        }
+        if (in_array($applyStatus, [20, 40], true)) {
+            return $text . '，该申请当前仅可查看，不能编辑、保存或再次提交。' . $restoreHint . '可返回审核失败列表继续办理。';
+        }
+        if (in_array($applyStatus, [10, 30], true)) {
+            return $text . '，审批已暂停，原审批状态与记录保持不变。' . $restoreHint . '由原审批人在待我审核列表继续办理。';
+        }
+        // 审批通过 / 已取消：只陈述订单事实
+        return $text . '。';
+    }
+
+    /**
+     * 旧编辑链接失败后，判断是否可转入只读详情。
+     * 先校验查看权限，再确认关联订单确实不可办理；查询异常不跳转。
+     *
+     * @param mixed $applyId
+     * @param string $kind draft|rejected
+     * @return bool
+     */
+    public function canRedirectEditToReadonlyDetail($applyId, $kind)
+    {
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, self::APPLY_VIEW_DENY_MSG);
+            $admin = $this->getCurrentAdminInfo();
+            $viewerId = (int)($admin['admin_id'] ?? 0);
+            if ($viewerId <= 0 || (int)($admin['is_open'] ?? 0) !== 1) {
+                return false;
+            }
+
+            $apply = Db::name('crm_shipping_apply')
+                ->where('id', $applyId)
+                ->field('id,order_id,applicant_id,status,is_deleted,approval_round')
+                ->find();
+            if (empty($apply) || !is_array($apply) || (int)($apply['is_deleted'] ?? 0) !== 0) {
+                return false;
+            }
+
+            if ($kind === 'draft') {
+                if (!$this->canViewDraftDetail($apply, $admin)) {
+                    return false;
+                }
+            } elseif ($kind === 'rejected') {
+                $status = (int)($apply['status'] ?? -1);
+                if (!in_array($status, self::FAILED_APPLY_LIST_STATUSES, true)
+                    || (int)($apply['applicant_id'] ?? 0) !== $viewerId
+                    || (int)($apply['approval_round'] ?? 0) < 1
+                ) {
+                    return false;
+                }
+                $access = $this->resolveApplyViewAccess($apply, $viewerId);
+                if (empty($access['ok'])) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+
+            $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
+            return in_array($orderLink['state'], [
+                self::ORDER_LINK_RECYCLED,
+                self::ORDER_LINK_MISSING,
+                self::ORDER_LINK_INELIGIBLE,
+            ], true);
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * 详情明细展示：只使用已保存的发货明细，空价格保持 null
+     */
+    protected function formatApplyItemsForView(array $items, $viewerRole, $canViewAllPurchase, $viewerManagerId)
+    {
         $itemRows = [];
         foreach ($items as $item) {
             if (!is_array($item)) {
@@ -12133,53 +12622,7 @@ class ShippingApplyService
                 'remark' => trim((string)($item['remark'] ?? '')),
             ];
         }
-
-        $progress = $this->buildApprovalProgress($apply, $tasks);
-        $logRows = $this->formatApprovalLogsForView($logs, $viewerRole);
-        // 可审上下文与 viewer_role 分开计算；仅用于详情按钮展示，写权限仍由 decideApply 校验
-        $approvalAction = $this->resolveViewerApprovalActionContext($apply, $viewerId, $tasks);
-
-        $header = [
-            'id' => (int)$apply['id'],
-            'apply_no' => trim((string)($apply['apply_no'] ?? '')),
-            'order_id' => (int)($apply['order_id'] ?? 0),
-            'order_no' => trim((string)($apply['order_no'] ?? '')),
-            'customer_name' => trim((string)($apply['customer_name'] ?? '')),
-            'applicant_id' => (int)($apply['applicant_id'] ?? 0),
-            'applicant_name' => trim((string)($apply['applicant_name'] ?? '')),
-            'submit_time' => trim((string)($apply['submit_time'] ?? '')),
-            'order_amount' => round((float)($apply['order_amount'] ?? 0), 2),
-            'approval_threshold' => round((float)($apply['approval_threshold'] ?? 0), 2),
-            'approval_route' => (int)($apply['approval_route'] ?? 0),
-            'approval_route_text' => $this->mapApprovalRouteText((int)($apply['approval_route'] ?? 0)),
-            'approval_round' => $round,
-            'status' => $applyStatus,
-            'status_text' => $this->mapApplyStatusText($applyStatus),
-            'shipping_date' => trim((string)($apply['shipping_date'] ?? '')),
-            'shipping_method' => trim((string)($apply['shipping_method'] ?? '')),
-            'receiver_name' => trim((string)($apply['receiver_name'] ?? '')),
-            'receiver_phone' => trim((string)($apply['receiver_phone'] ?? '')),
-            'receiver_address' => trim((string)($apply['receiver_address'] ?? '')),
-            'shipping_remark' => trim((string)($apply['shipping_remark'] ?? '')),
-            'product_director_name' => trim((string)($apply['product_director_name'] ?? '')),
-        ];
-
-        return [
-            'code' => 0,
-            'msg' => '获取成功',
-            'data' => [
-                'apply' => $header,
-                'items' => $itemRows,
-                'approval_progress' => $progress,
-                'approval_logs' => $logRows,
-                'can_approve' => !empty($approvalAction['can_approve']),
-                'approval_task_id' => (int)($approvalAction['approval_task_id'] ?? 0),
-                'approval_type' => (int)($approvalAction['approval_type'] ?? 0),
-                'approval_round' => (int)($approvalAction['approval_round'] ?? 0),
-                'approval_action_label' => (string)($approvalAction['approval_action_label'] ?? ''),
-                'viewer_role' => $viewerRole,
-            ],
-        ];
+        return $itemRows;
     }
 
     /**
@@ -12934,6 +13377,14 @@ class ShippingApplyService
             return $this->buildApprovalFailResult('审批失败，请稍后重试。');
         }
 
+        // 事务外预读，仅用于确定订单加锁目标，避免提前建立事务快照
+        try {
+            $lockOrderId = $this->prefetchApprovalLockOrderId($applyId);
+        } catch (\Throwable $e) {
+            $this->logApprovalError('decideApply.prefetch_order', $e);
+            return $this->buildApprovalFailResult('审批失败，请稍后重试。');
+        }
+
         $txStarted = false;
         $commitAttempted = false;
         $planned = null;
@@ -12947,6 +13398,7 @@ class ShippingApplyService
                 'decision' => $decision,
                 'opinion_text' => $opinionText,
                 'operator' => $operator,
+                'lock_order_id' => $lockOrderId,
             ]);
 
             $commitAttempted = true;
@@ -13006,6 +13458,17 @@ class ShippingApplyService
         $operator = $ctx['operator'];
         $operatorId = (int)$operator['admin_id'];
         $operatorName = (string)$operator['username'];
+
+        // 锁序：关联订单 → 申请 → 本轮任务。此处只加锁，校验放到权限检查之后
+        $lockOrderId = $this->normalizeLinkedOrderId($ctx['lock_order_id'] ?? 0);
+        $lockedOrder = null;
+        if ($lockOrderId > 0) {
+            try {
+                $lockedOrder = $this->lockOrderForApproval($lockOrderId);
+            } catch (\Throwable $e) {
+                throw new \RuntimeException('lockOrderForApproval: ' . $e->getMessage(), 0, $e);
+            }
+        }
 
         $apply = $this->lockShippingApplyForApproval($applyId);
         if (empty($apply) || !is_array($apply)) {
@@ -13101,6 +13564,9 @@ class ShippingApplyService
         } else {
             throw new Exception('当前申请状态不可审批');
         }
+
+        // 通过与驳回共用：规划任何写入前校验已锁定的关联订单
+        $this->assertLockedOrderApprovable($apply, $lockOrderId, $lockedOrder);
 
         $now = date('Y-m-d H:i:s');
         $plan = $this->planApprovalDecisionMutations([
@@ -14221,6 +14687,73 @@ class ShippingApplyService
             );
         }
         return $text;
+    }
+
+    /**
+     * 审批事务外预读关联订单 ID，仅作加锁目标
+     *
+     * @param int $applyId
+     * @return int 申请不存在或关联无效时返回 0
+     */
+    protected function prefetchApprovalLockOrderId($applyId)
+    {
+        $row = Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->field('id,order_id')
+            ->find();
+        if (empty($row) || !is_array($row)) {
+            return 0;
+        }
+        return $this->normalizeLinkedOrderId($row['order_id'] ?? 0);
+    }
+
+    /**
+     * 审批事务内锁定关联订单；不存在时返回 null，不在此处抛业务异常
+     *
+     * @param int $orderId
+     * @return array|null
+     */
+    protected function lockOrderForApproval($orderId)
+    {
+        $orderId = (int)$orderId;
+        if ($orderId <= 0) {
+            return null;
+        }
+        $row = Db::name('crm_client_order')
+            ->where('id', $orderId)
+            ->field('id,check_status,is_deleted')
+            ->lock(true)
+            ->find();
+        return empty($row) ? null : $row;
+    }
+
+    /**
+     * 校验已锁定订单可继续审批。不校验订单负责人/协同人。
+     *
+     * @param array $apply 已锁定申请
+     * @param int $lockOrderId 预读加锁目标
+     * @param array|null $lockedOrder
+     * @throws Exception
+     */
+    protected function assertLockedOrderApprovable(array $apply, $lockOrderId, $lockedOrder)
+    {
+        $applyOrderId = $this->normalizeLinkedOrderId($apply['order_id'] ?? 0);
+        $lockOrderId = $this->normalizeLinkedOrderId($lockOrderId);
+        if ($applyOrderId <= 0) {
+            throw new Exception('关联订单不存在，不能审批');
+        }
+        if ($lockOrderId <= 0 || $applyOrderId !== $lockOrderId) {
+            throw new Exception('发货申请关联订单已变化，请刷新后重试');
+        }
+
+        $orderLink = $this->classifyLinkedOrderState($lockOrderId, $lockedOrder);
+        if ($orderLink['state'] === self::ORDER_LINK_NORMAL) {
+            return;
+        }
+        if ($orderLink['state'] === self::ORDER_LINK_RECYCLED) {
+            throw new Exception('关联订单已移入订单回收，审批已暂停');
+        }
+        throw new Exception($orderLink['text'] . '，不能审批');
     }
 
     /**

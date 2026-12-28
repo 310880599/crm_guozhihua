@@ -168,7 +168,9 @@
 
 <script type="text/html" id="failed-ship-action-tpl">
     <a class="layui-btn layui-btn-xs failed-ship-detail-btn" lay-event="viewDetail">查看详情</a>
-    {{# if (d.can_edit_rejected == 1) { }}
+    {{# if (d.order_link_state !== 'normal') { }}
+    <span class="failed-ship-edit-disabled" title="{{ d._edit_block_title }}">不可编辑</span>
+    {{# } else if (d.can_edit_rejected == 1) { }}
     <a class="layui-btn layui-btn-xs failed-ship-edit-btn" lay-event="editRejected">编辑</a>
     {{# } else { }}
     <span class="failed-ship-edit-disabled" title="尚未完成历史审批数据保护，暂时不能编辑">不可编辑</span>
@@ -244,13 +246,24 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         }
     }
 
-    function openDetail(id) {
+    function orderLinkBlocked(row) {
+        return !row || row.order_link_state !== 'normal';
+    }
+
+    function orderLinkBlockReason(row) {
+        return (row && row.edit_block_reason) ? String(row.edit_block_reason) : '暂时无法确认关联订单状态，暂时不能编辑';
+    }
+
+    function openDetail(id, readonlyLink) {
         id = parseInt(id, 10);
         if (!id || id <= 0) {
             layer.msg('申请ID无效', { icon: 2 });
             return;
         }
         var url = detailUrlBase + (detailUrlBase.indexOf('?') >= 0 ? '&' : '?') + 'id=' + id;
+        if (readonlyLink) {
+            url += '&readonly=1';
+        }
         layer.open({
             type: 2,
             title: '发货申请详情',
@@ -461,6 +474,18 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
             templet: function (d) { return escapeHtml(d.status_text || ''); }
         },
         {
+            field: 'order_link_state_text',
+            title: '关联订单状态',
+            width: 210,
+            templet: function (d) {
+                if (!orderLinkBlocked(d)) {
+                    return '正常';
+                }
+                var text = escapeHtml(d.order_link_state_text || '暂时无法确认关联订单状态');
+                return '<span style="color:#FF5722;" title="' + escapeHtml(orderLinkBlockReason(d)) + '">' + text + '</span>';
+            }
+        },
+        {
             title: '操作',
             width: isDesignatedFailedAdmin ? 260 : 180,
             fixed: 'right',
@@ -479,6 +504,17 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         text: { none: '暂无审核失败的发货申请' },
         where: buildWhere(),
         cols: [cols],
+        parseData: function (res) {
+            var rows = (res && res.data) ? res.data : [];
+            if (Object.prototype.toString.call(rows) === '[object Array]') {
+                rows.forEach(function (row) {
+                    if (row) {
+                        row._edit_block_title = escapeHtml(orderLinkBlockReason(row));
+                    }
+                });
+            }
+            return res;
+        },
         done: function (res) {
             if (res && typeof res.code !== 'undefined' && parseInt(res.code, 10) !== 0) {
                 layer.msg(res.msg || '加载失败', { icon: 2 });
@@ -526,8 +562,12 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
             return;
         }
         if (obj.event === 'viewDetail') {
-            openDetail(id);
+            openDetail(id, orderLinkBlocked(obj.data));
         } else if (obj.event === 'editRejected') {
+            if (orderLinkBlocked(obj.data)) {
+                layer.msg(escapeHtml(orderLinkBlockReason(obj.data)), { icon: 0 });
+                return;
+            }
             if (parseInt(obj.data.can_edit_rejected, 10) !== 1) {
                 layer.msg('该申请尚未完成历史审批数据保护，暂时不能编辑', { icon: 0 });
                 return;

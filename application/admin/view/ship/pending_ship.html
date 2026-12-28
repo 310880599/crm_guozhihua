@@ -154,13 +154,20 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         };
     }
 
-    function openDetail(id) {
+    function isApprovalPaused(row) {
+        return !row || parseInt(row.approval_paused, 10) !== 0 || row.order_link_state !== 'normal';
+    }
+
+    function openDetail(id, readonlyLink) {
         id = parseInt(id, 10);
         if (!id || id <= 0) {
             layer.msg('申请ID无效', { icon: 2 });
             return;
         }
         var url = detailUrlBase + (detailUrlBase.indexOf('?') >= 0 ? '&' : '?') + 'id=' + id;
+        if (readonlyLink) {
+            url += '&readonly=1';
+        }
         layer.open({
             type: 2,
             title: '发货申请详情',
@@ -261,6 +268,18 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
                 templet: function (d) { return escapeHtml(d.status_text || ''); }
             },
             {
+                field: 'approval_paused',
+                title: '关联订单状态',
+                width: 290,
+                templet: function (d) {
+                    if (!isApprovalPaused(d)) {
+                        return '正常';
+                    }
+                    var text = escapeHtml('审批暂停：' + (d.order_link_state_text || '暂时无法确认关联订单状态'));
+                    return '<span style="color:#FF5722;" title="' + text + '">' + text + '</span>';
+                }
+            },
+            {
                 title: '操作',
                 width: 100,
                 fixed: 'right',
@@ -321,7 +340,7 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
             return;
         }
         if (obj.event === 'viewDetail') {
-            openDetail(id);
+            openDetail(id, isApprovalPaused(obj.data));
         }
     });
 });

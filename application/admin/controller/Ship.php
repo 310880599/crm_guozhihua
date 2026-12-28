@@ -138,6 +138,8 @@ class Ship extends Common
             $draftData = $service->getDraftForEdit($draftId);
             if (is_array($draftData)) {
                 $draftData = $this->maskShippingOutput($draftData);
+            } elseif ($service->canRedirectEditToReadonlyDetail(Request::param('id', 0), 'draft')) {
+                return $this->redirect('Ship/applyDetail', ['id' => $draftId, 'readonly' => 1]);
             }
         }
 
@@ -560,8 +562,12 @@ class Ship extends Common
             return $this->error('无权编辑该发货申请，或申请当前不可编辑。');
         }
 
-        $result = $this->getShippingApplyService()->getRejectedApplyForEdit($applyId);
+        $service = $this->getShippingApplyService();
+        $result = $service->getRejectedApplyForEdit($applyId);
         if (!is_array($result) || (int)($result['code'] ?? -1) !== 0) {
+            if ($service->canRedirectEditToReadonlyDetail($idRaw, 'rejected')) {
+                return $this->redirect('Ship/applyDetail', ['id' => $applyId, 'readonly' => 1]);
+            }
             $msg = is_array($result) ? trim((string)($result['msg'] ?? '')) : '';
             if ($msg === '') {
                 $msg = '无权编辑该发货申请，或申请当前不可编辑。';
@@ -939,7 +945,10 @@ class Ship extends Common
             return $this->error('无权查看或记录不存在');
         }
 
-        $result = $this->getShippingApplyService()->getApplyDetailForView($applyId);
+        // readonly 只会收紧展示，不能授予任何权限
+        $readonlyRaw = Request::param('readonly', '');
+        $readonlyLink = $readonlyRaw === '1' || $readonlyRaw === 1;
+        $result = $this->getShippingApplyService()->getApplyDetailForView($applyId, $readonlyLink);
         if (!is_array($result) || (int)($result['code'] ?? -1) !== 0) {
             $msg = is_array($result) ? trim((string)($result['msg'] ?? '')) : '';
             if ($msg === '') {
@@ -951,7 +960,10 @@ class Ship extends Common
         $data = isset($result['data']) && is_array($result['data']) ? $result['data'] : [];
         $data = $this->maskShippingOutput($data);
         // 仅信任 Service 返回的可审上下文；不因 URL 来源授予写权限
-        $canApprove = !empty($data['can_approve']);
+        $canApprove = !empty($data['can_approve'])
+            && !$readonlyLink
+            && empty($data['is_draft_view'])
+            && ($data['order_link_state'] ?? '') === ShippingApplyService::ORDER_LINK_NORMAL;
         $approvalTaskId = (int)($data['approval_task_id'] ?? 0);
         if (!$canApprove || $approvalTaskId <= 0) {
             $data['can_approve'] = false;
@@ -959,6 +971,9 @@ class Ship extends Common
             $data['approval_type'] = (int)($data['approval_type'] ?? 0);
             $data['approval_round'] = (int)($data['approval_round'] ?? 0);
             $data['approval_action_label'] = (string)($data['approval_action_label'] ?? '');
+            if (!empty($data['is_draft_view'])) {
+                unset($data['approval_round']);
+            }
         } else {
             $data['can_approve'] = true;
             $data['approval_task_id'] = $approvalTaskId;

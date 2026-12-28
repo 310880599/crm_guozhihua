@@ -111,6 +111,15 @@
         box-sizing: border-box;
         resize: vertical;
     }
+    .apply-detail-order-notice {
+        margin-bottom: 12px;
+        padding: 10px 14px;
+        line-height: 22px;
+        color: #a66b00;
+        background: #fff8e6;
+        border: 1px solid #f5d48a;
+        border-radius: 2px;
+    }
     .apply-detail-reject-hint {
         color: #999;
         font-size: 12px;
@@ -123,6 +132,8 @@
     <div class="apply-detail-toolbar">
         <button type="button" class="layui-btn layui-btn-sm apply-detail-close-btn" id="btn-close-detail">关闭</button>
     </div>
+
+    <div class="apply-detail-order-notice" id="sec-order-notice" style="display:none;"></div>
 
     <div class="layui-card">
         <div class="layui-card-header">基本信息</div>
@@ -164,14 +175,14 @@
         </div>
     </div>
 
-    <div class="layui-card">
+    <div class="layui-card" id="card-progress">
         <div class="layui-card-header">审批进度</div>
         <div class="layui-card-body">
             <div class="apply-progress" id="sec-progress"></div>
         </div>
     </div>
 
-    <div class="layui-card">
+    <div class="layui-card" id="card-logs">
         <div class="layui-card-header">历史操作</div>
         <div class="layui-card-body" style="overflow-x:auto;">
             <table class="layui-table" lay-size="sm">
@@ -258,6 +269,31 @@ layui.use(['layer'], function () {
     var canApprove = detailPayload.can_approve === true
         || detailPayload.can_approve === 1
         || detailPayload.can_approve === '1';
+    var isDraftView = detailPayload.is_draft_view === true || parseInt(detailPayload.apply.status, 10) === 0;
+    var orderLinkState = String(detailPayload.order_link_state || 'unknown');
+    if (isDraftView || orderLinkState !== 'normal') {
+        canApprove = false;
+    }
+    var orderNotice = String(detailPayload.order_link_notice || '');
+    if (!orderNotice && orderLinkState !== 'normal') {
+        orderNotice = String(detailPayload.order_link_state_text || '暂时无法确认关联订单状态');
+    }
+    if (orderNotice) {
+        $('#sec-order-notice').text(orderNotice).show();
+    }
+    // 订单不可办理时打开的详情，刷新后仍保持只读
+    if (orderLinkState !== 'normal' && !isDraftView && window.history && window.history.replaceState) {
+        try {
+            var curHref = String(window.location.href || '');
+            if (curHref && !/[?&]readonly=1(&|#|$)/.test(curHref) && !/\/readonly\/1(\/|\.|$)/.test(curHref)) {
+                var hashPos = curHref.indexOf('#');
+                var baseHref = hashPos >= 0 ? curHref.substring(0, hashPos) : curHref;
+                var hashPart = hashPos >= 0 ? curHref.substring(hashPos) : '';
+                window.history.replaceState(window.history.state, '',
+                    baseHref + (baseHref.indexOf('?') >= 0 ? '&' : '?') + 'readonly=1' + hashPart);
+            }
+        } catch (ignoreHistory) {}
+    }
     var approvalTaskId = parseInt(detailPayload.approval_task_id, 10) || 0;
     var approvalActionLabel = String(detailPayload.approval_action_label || '审核');
     var decideLocked = false;
@@ -288,6 +324,21 @@ layui.use(['layer'], function () {
         + '<div class="layui-col-md4">' + kv('审批路线', apply.approval_route_text) + '</div>'
         + '<div class="layui-col-md4">' + kv('当前状态', apply.status_text) + '</div>'
         + '<div class="layui-col-md4">' + kv('审批轮次', apply.approval_round) + '</div>';
+    if (isDraftView) {
+        basicHtml = ''
+            + '<div class="layui-col-md4">' + kv('发货申请编号', apply.apply_no) + '</div>'
+            + '<div class="layui-col-md4">' + kv('原订单编号', apply.order_no) + '</div>'
+            + '<div class="layui-col-md4">' + kv('客户名称', apply.customer_name) + '</div>'
+            + '<div class="layui-col-md4">' + kv('申请人', apply.applicant_name) + '</div>'
+            + '<div class="layui-col-md4">' + kv('创建时间', apply.create_time) + '</div>'
+            + '<div class="layui-col-md4">' + kv('最近修改时间', apply.update_time) + '</div>'
+            + '<div class="layui-col-md4">' + kv('原订单总金额', formatAmount(apply.order_amount)) + '</div>'
+            + '<div class="layui-col-md4">' + kv('当前状态', apply.status_text) + '</div>';
+        $('#card-progress').hide();
+        if (!logs.length) {
+            $('#card-logs').hide();
+        }
+    }
     $('#sec-basic').html(basicHtml);
 
     var shippingHtml = ''

@@ -31,7 +31,9 @@
     .draft-ship-wrap .layui-table-view[lay-id="draft-table"]:has(.layui-table-fixed-r:not(.layui-hide))
         .layui-table-main a[lay-event="deleteDraft"],
     .draft-ship-wrap .layui-table-view[lay-id="draft-table"]:has(.layui-table-fixed-r:not(.layui-hide))
-        .layui-table-main a[lay-event="authorizePm"] {
+        .layui-table-main a[lay-event="authorizePm"],
+    .draft-ship-wrap .layui-table-view[lay-id="draft-table"]:has(.layui-table-fixed-r:not(.layui-hide))
+        .layui-table-main a[lay-event="viewDraftDetail"] {
         visibility: hidden;
         pointer-events: none;
     }
@@ -83,10 +85,14 @@
 </div>
 
 <script type="text/html" id="draft-action-tpl">
+    {{# if (d.can_edit_draft == 1 && d.order_link_state === 'normal') { }}
     <a class="layui-btn layui-btn-xs" lay-event="continueEdit">继续编辑</a>
     <a class="layui-btn layui-btn-normal layui-btn-xs" style="margin-left:6px;" lay-event="submitApplyGuide" title="仅原申请人可在编辑页正式提交">提交审核</a>
     {{# if (d._is_super_admin) { }}
     <a class="layui-btn layui-btn-normal layui-btn-xs" style="margin-left:6px;" lay-event="authorizePm">指定替代经理</a>
+    {{# } }}
+    {{# } else if (d.can_view_draft_detail == 1) { }}
+    <a class="layui-btn layui-btn-normal layui-btn-xs" lay-event="viewDraftDetail">查看详情</a>
     {{# } }}
     <a class="layui-btn layui-btn-danger layui-btn-xs" style="margin-left:6px;" lay-event="deleteDraft">删除草稿</a>
 </script>
@@ -109,6 +115,7 @@ layui.use(['table', 'form', 'layer'], function () {
 
     var listUrl = '{:url("Ship/draftShip")}';
     var editUrlBase = '{:url("Ship/createShip")}';
+    var detailUrlBase = '{:url("Ship/applyDetail")}';
     var deletingMap = {};
     var authorizingMap = {};
     var isSuperAdmin = false;
@@ -131,6 +138,14 @@ layui.use(['table', 'form', 'layer'], function () {
             return '0.00';
         }
         return n.toFixed(2);
+    }
+
+    function canEditDraft(row) {
+        return !!row && parseInt(row.can_edit_draft, 10) === 1 && row.order_link_state === 'normal';
+    }
+
+    function draftBlockReason(row) {
+        return (row && row.order_link_state_text) ? String(row.order_link_state_text) : '暂时无法确认关联订单状态';
     }
 
     var tableIns = table.render({
@@ -201,6 +216,18 @@ layui.use(['table', 'form', 'layer'], function () {
                 title: '状态',
                 width: 80,
                 templet: function () { return '草稿'; }
+            },
+            {
+                field: 'order_link_state_text',
+                title: '关联订单状态',
+                width: 210,
+                templet: function (d) {
+                    if (canEditDraft(d)) {
+                        return '正常';
+                    }
+                    var reason = escapeHtml(draftBlockReason(d));
+                    return '<span style="color:#FF5722;" title="' + reason + '">' + reason + '</span>';
+                }
             },
             {
                 title: '操作',
@@ -314,6 +341,28 @@ layui.use(['table', 'form', 'layer'], function () {
         var id = parseInt(obj.data && obj.data.id, 10);
         if (!id || id <= 0 || String(id) !== String(obj.data.id)) {
             layer.msg('草稿ID无效', { icon: 2 });
+            return;
+        }
+
+        if (obj.event === 'viewDraftDetail') {
+            if (parseInt(obj.data.can_view_draft_detail, 10) !== 1) {
+                layer.msg('无权查看该草稿', { icon: 2 });
+                return;
+            }
+            layer.open({
+                type: 2,
+                title: '发货草稿详情',
+                area: ['92%', '92%'],
+                maxmin: true,
+                shadeClose: true,
+                content: detailUrlBase + (detailUrlBase.indexOf('?') >= 0 ? '&' : '?') + 'id=' + id + '&readonly=1'
+            });
+            return;
+        }
+
+        if ((obj.event === 'continueEdit' || obj.event === 'submitApplyGuide' || obj.event === 'authorizePm')
+            && !canEditDraft(obj.data)) {
+            layer.msg(escapeHtml(draftBlockReason(obj.data)) + '，暂时不能办理', { icon: 0 });
             return;
         }
 
@@ -440,15 +489,23 @@ layui.use(['table', 'form', 'layer'], function () {
     function renderPmSubstituteList(payload) {
         var items = (payload && payload.items) ? payload.items : [];
         var $box = $('#pm-sub-list');
+        var orderOperable = !!payload && payload.order_link_state === 'normal';
+        var blockHtml = orderOperable ? '' : ('<div style="margin-bottom:10px;color:#FF5722;">'
+            + escapeHtml(draftBlockReason(payload)) + '，暂时不能指定、修改或撤销替代授权</div>');
         if (!items.length) {
+            if (!orderOperable) {
+                $box.html(blockHtml);
+                return;
+            }
             $box.html('<div style="padding:20px;color:#999;text-align:center;">当前草稿没有发货产品</div>');
             return;
         }
-        var html = '';
+        var html = blockHtml;
         items.forEach(function (it) {
             var canAuth = parseInt(it.can_authorize, 10) === 1;
             var displayStatus = String(it.display_status || '');
-            var showActions = canAuth || displayStatus === 'authorized' || displayStatus === 'substitute_unavailable';
+            var showActions = orderOperable
+                && (canAuth || displayStatus === 'authorized' || displayStatus === 'substitute_unavailable');
             html += '<div class="pm-sub-item" data-oid="' + escapeHtml(String(it.order_item_id || '')) + '"'
                 + ' data-token="' + escapeHtml(String(it.version_token || 'none')) + '"'
                 + ' style="border:1px solid #e6e6e6;border-radius:2px;padding:10px 12px;margin-bottom:10px;">';
