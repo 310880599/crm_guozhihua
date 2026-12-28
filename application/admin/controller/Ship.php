@@ -54,6 +54,12 @@ class Ship extends Common
     /** 审核失败受控软删除 CSRF Token 长度 */
     const DELETE_REJECTED_CSRF_TOKEN_HEX_LEN = 64;
 
+    /** 发货申请恢复 CSRF：Session 键（与删除、审批及其他动作严格分离） */
+    const RESTORE_CSRF_SESSION_KEY = 'ship_restore_csrf';
+
+    /** 发货申请恢复 CSRF Token 长度 */
+    const RESTORE_CSRF_TOKEN_HEX_LEN = 64;
+
     /**
      * @return ShippingConfigService
      */
@@ -458,6 +464,204 @@ class Ship extends Common
                 'data' => [],
             ]);
         }
+    }
+
+    /**
+     * 发货申请回收（仅启用的 admin_id=1）
+     * GET：列表页并签发独立恢复 CSRF
+     * POST：仅 op=list
+     */
+    public function recycleShip()
+    {
+        $method = $this->resolveRecycleRequestMethod();
+        if ($method !== 'GET' && $method !== 'POST') {
+            return json(['code' => -200, 'msg' => '不支持的请求方式', 'count' => 0, 'data' => []]);
+        }
+
+        $service = $this->getShippingApplyService();
+        $auth = $this->authorizeRecycleRequest($service);
+        if ($auth['aid'] <= 0) {
+            if ($method === 'POST') {
+                return json(['code' => -200, 'msg' => $auth['msg'], 'count' => 0, 'data' => []]);
+            }
+            return $this->error($auth['msg']);
+        }
+
+        if ($method === 'POST') {
+            $params = $this->request->post(false);
+            $params = is_array($params) ? $params : [];
+            $op = array_key_exists('op', $params) ? $params['op'] : null;
+            if ($op !== 'list') {
+                return json(['code' => -200, 'msg' => '无效的操作', 'count' => 0, 'data' => []]);
+            }
+            $filters = array_intersect_key($params, array_flip([
+                'page', 'limit', 'keyword', 'recycle_type', 'applicant_name', 'start_time', 'end_time',
+            ]));
+            return json($service->listRecycledApplies($filters));
+        }
+
+        try {
+            $restoreCsrfToken = $this->ensureRestoreCsrfToken($auth['aid']);
+        } catch (\Throwable $e) {
+            $restoreCsrfToken = '';
+        }
+        $this->assign('restoreCsrfTokenJson', json_encode((string)$restoreCsrfToken, JSON_UNESCAPED_SLASHES));
+        $this->assign('restoreUrlJson', json_encode((string)url('Ship/restoreApply'), JSON_UNESCAPED_SLASHES));
+
+        return $this->fetch('ship/recycle_ship');
+    }
+
+    /**
+     * 发货申请回收只读详情（仅 GET；不签发审批 CSRF）
+     */
+    public function recycleDetail()
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'GET') {
+            return json(['code' => -200, 'msg' => '详情接口仅支持查看', 'data' => []]);
+        }
+
+        $service = $this->getShippingApplyService();
+        $auth = $this->authorizeRecycleRequest($service);
+        if ($auth['aid'] <= 0) {
+            return $this->error($auth['msg']);
+        }
+
+        $query = $this->request->get(false);
+        $applyId = $this->parseDecidePositiveInt(is_array($query) && array_key_exists('id', $query) ? $query['id'] : null);
+        if ($applyId <= 0) {
+            return $this->error(ShippingApplyService::APPLY_VIEW_DENY_MSG);
+        }
+
+        $result = $service->getRecycledApplyDetailForView($applyId);
+        $code = is_array($result) ? (int)($result['code'] ?? -1) : -1;
+        $data = is_array($result) && isset($result['data']) && is_array($result['data']) ? $result['data'] : [];
+        if ($code !== 0) {
+            $msg = is_array($result) ? trim((string)($result['msg'] ?? '')) : '';
+            if ($msg === '') {
+                $msg = ShippingApplyService::APPLY_VIEW_DENY_MSG;
+            }
+            $reason = (string)($data['reason'] ?? '');
+            if ($reason !== 'not_in_recycle' && $reason !== 'not_recyclable') {
+                return $this->error($msg);
+            }
+            // 过期提示只携带文案，不含业务详情
+            $data = ['recycle_stale' => true, 'recycle_stale_msg' => $msg];
+        } else {
+            $data = $this->maskShippingOutput($data);
+            $data['can_edit_phone'] = 0;
+        }
+
+        $data['can_approve'] = false;
+        $data['approval_task_id'] = 0;
+        $data['approval_type'] = 0;
+        $data['approval_action_label'] = '';
+        if (!empty($data['is_draft_view'])) {
+            unset($data['approval_round']);
+        } else {
+            $data['approval_round'] = 0;
+        }
+        $data['is_recycle_view'] = true;
+
+        $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
+        $this->assign('applyId', $applyId);
+        $this->assign('decideCsrfTokenJson', json_encode(''));
+        $this->assign('decideUrlJson', json_encode(''));
+
+        return $this->fetch('ship/apply_detail');
+    }
+
+    /**
+     * 恢复已删除发货申请（仅 POST；独立 CSRF；仅启用的 admin_id=1）
+     *
+     * @return \think\response\Json
+     */
+    public function restoreApply()
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'POST') {
+            return json(['code' => -200, 'msg' => '仅支持 POST 提交', 'data' => ['reason' => 'invalid_method']]);
+        }
+
+        $service = $this->getShippingApplyService();
+        $auth = $this->authorizeRecycleRequest($service);
+        if ($auth['aid'] <= 0) {
+            return json(['code' => -200, 'msg' => $auth['msg'], 'data' => ['reason' => 'forbidden']]);
+        }
+
+        $params = $this->request->post(false);
+        $params = is_array($params) ? $params : [];
+        $csrfCheck = $this->validateRestoreCsrfToken(
+            array_key_exists('csrf_token', $params) ? $params['csrf_token'] : null,
+            $auth['aid']
+        );
+        if ($csrfCheck['ok'] !== true) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg'], 'data' => ['reason' => 'csrf']]);
+        }
+
+        $applyId = $this->parseDecidePositiveInt(array_key_exists('apply_id', $params) ? $params['apply_id'] : null);
+        if ($applyId <= 0) {
+            return json(['code' => -200, 'msg' => '申请ID无效', 'data' => ['reason' => 'invalid_param']]);
+        }
+        $version = array_key_exists('recycle_version', $params) ? $params['recycle_version'] : null;
+        if (!$service->isValidRecycleVersionFormat($version)) {
+            return json(['code' => -200, 'msg' => '删除版本无效，请刷新后重试', 'data' => ['reason' => 'invalid_param']]);
+        }
+
+        try {
+            $result = $service->restoreRecycledApply($applyId, $version);
+            if (is_array($result)) {
+                return json($result);
+            }
+        } catch (\Throwable $e) {
+            try {
+                if (class_exists('\\think\\facade\\Log')) {
+                    \think\facade\Log::write('[Ship::restoreApply] apply_id=' . $applyId . ' ' . get_class($e), 'error');
+                }
+            } catch (\Throwable $ignore) {
+            }
+        }
+        // 未预期异常无法确认是否已提交，按不确定结果提示
+        return json([
+            'code' => -200,
+            'msg'  => '恢复结果待确认，请刷新列表核验，勿重复操作',
+            'data' => ['apply_id' => $applyId, 'reason' => 'result_uncertain', 'result_uncertain' => true],
+        ]);
+    }
+
+    /**
+     * 仅接受原始请求方法与实际方法一致的请求
+     *
+     * @return string
+     */
+    protected function resolveRecycleRequestMethod()
+    {
+        if (array_key_exists('_method', $_POST) || $this->request->server('HTTP_X_HTTP_METHOD_OVERRIDE')) {
+            return '';
+        }
+        $origin = strtoupper((string)$this->request->method(true));
+        $method = strtoupper((string)$this->request->method());
+        return $origin === $method ? $method : '';
+    }
+
+    /**
+     * 回收入口鉴权：身份仅来自 Session，并实时查库
+     *
+     * @param ShippingApplyService $service
+     * @return array{aid:int,msg:string}
+     */
+    protected function authorizeRecycleRequest(ShippingApplyService $service)
+    {
+        $aidRaw = $this->getSubmitSessionAid();
+        $aid = $this->normalizeSubmitSessionAid($aidRaw);
+        if ($aid <= 0) {
+            return [
+                'aid' => 0,
+                'msg' => ($aidRaw === null || $aidRaw === '' || $aidRaw === false) ? '请先登录' : '登录状态无效',
+            ];
+        }
+        if (!$service->isDesignatedRecycleApplyAdmin($aid)) {
+            return ['aid' => 0, 'msg' => ShippingApplyService::RECYCLE_DENY_MSG];
+        }
+        return ['aid' => $aid, 'msg' => ''];
     }
 
     /**
@@ -2031,6 +2235,111 @@ class Ship extends Common
 
         if (!hash_equals((string)$record['token'], $raw)) {
             return ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        }
+
+        return ['ok' => true, 'msg' => ''];
+    }
+
+    // -------------------------------------------------------------------------
+    // 发货申请恢复独立 CSRF（Session 键 ship_restore_csrf）
+    // -------------------------------------------------------------------------
+
+    /**
+     * @return mixed
+     */
+    protected function getRestoreCsrfSessionRecord()
+    {
+        return session(self::RESTORE_CSRF_SESSION_KEY);
+    }
+
+    /**
+     * @param array $record
+     * @return void
+     */
+    protected function setRestoreCsrfSessionRecord(array $record)
+    {
+        session(self::RESTORE_CSRF_SESSION_KEY, $record);
+    }
+
+    /**
+     * @param mixed $token
+     * @return bool
+     */
+    protected function isValidRestoreCsrfTokenFormat($token)
+    {
+        return is_string($token)
+            && strlen($token) === self::RESTORE_CSRF_TOKEN_HEX_LEN
+            && preg_match('/^[a-fA-F0-9]{' . self::RESTORE_CSRF_TOKEN_HEX_LEN . '}$/D', $token) === 1;
+    }
+
+    /**
+     * @param int $aid
+     * @return string
+     * @throws \RuntimeException
+     */
+    protected function ensureRestoreCsrfToken($aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            throw new \RuntimeException('登录状态无效');
+        }
+
+        $record = $this->getRestoreCsrfSessionRecord();
+        if (is_array($record)
+            && isset($record['aid'], $record['token'])
+            && (int)$record['aid'] === $aid
+            && $this->isValidRestoreCsrfTokenFormat($record['token'])
+        ) {
+            return (string)$record['token'];
+        }
+
+        try {
+            $token = bin2hex(random_bytes(32));
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+        if (!$this->isValidRestoreCsrfTokenFormat($token)) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+
+        $this->setRestoreCsrfSessionRecord([
+            'aid'   => $aid,
+            'token' => $token,
+        ]);
+
+        return $token;
+    }
+
+    /**
+     * @param mixed $raw
+     * @param int   $aid
+     * @return array{ok:bool,msg:string}
+     */
+    protected function validateRestoreCsrfToken($raw, $aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            return ['ok' => false, 'msg' => '登录状态无效'];
+        }
+        $fail = ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        if (!$this->isValidRestoreCsrfTokenFormat($raw)) {
+            return $fail;
+        }
+
+        $record = $this->getRestoreCsrfSessionRecord();
+        if (!is_array($record)
+            || !isset($record['aid'], $record['token'])
+            || !$this->isValidRestoreCsrfTokenFormat($record['token'])
+        ) {
+            return $fail;
+        }
+
+        if ((int)$record['aid'] !== $aid) {
+            return ['ok' => false, 'msg' => '登录身份已变化，请刷新页面后重试'];
+        }
+
+        if (!hash_equals((string)$record['token'], $raw)) {
+            return $fail;
         }
 
         return ['ok' => true, 'msg' => ''];

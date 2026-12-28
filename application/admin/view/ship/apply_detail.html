@@ -260,6 +260,16 @@ layui.use(['layer'], function () {
         );
     }
 
+    if (detailPayload && detailPayload.recycle_stale === true) {
+        renderFail(String(detailPayload.recycle_stale_msg || '该发货申请已恢复或不在回收中，请刷新回收列表'));
+        try {
+            if (window.parent && window.parent !== window && typeof window.parent.refreshRecycleShipList === 'function') {
+                window.parent.refreshRecycleShipList();
+            }
+        } catch (ignoreRecycleRefresh) {}
+        return;
+    }
+
     if (!detailPayload || !detailPayload.apply) {
         renderFail('无权查看或记录不存在');
         return;
@@ -271,7 +281,8 @@ layui.use(['layer'], function () {
         || detailPayload.can_approve === '1';
     var isDraftView = detailPayload.is_draft_view === true || parseInt(detailPayload.apply.status, 10) === 0;
     var orderLinkState = String(detailPayload.order_link_state || 'unknown');
-    if (isDraftView || orderLinkState !== 'normal') {
+    var isRecycleView = detailPayload.is_recycle_view === true;
+    if (isDraftView || isRecycleView || orderLinkState !== 'normal') {
         canApprove = false;
     }
     var orderNotice = String(detailPayload.order_link_notice || '');
@@ -282,7 +293,7 @@ layui.use(['layer'], function () {
         $('#sec-order-notice').text(orderNotice).show();
     }
     // 订单不可办理时打开的详情，刷新后仍保持只读
-    if (orderLinkState !== 'normal' && !isDraftView && window.history && window.history.replaceState) {
+    if (orderLinkState !== 'normal' && !isDraftView && !isRecycleView && window.history && window.history.replaceState) {
         try {
             var curHref = String(window.location.href || '');
             if (curHref && !/[?&]readonly=1(&|#|$)/.test(curHref) && !/\/readonly\/1(\/|\.|$)/.test(curHref)) {

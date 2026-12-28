@@ -1,0 +1,584 @@
+{include file="common/head"/}
+<style>
+    .recycle-ship-wrap {
+        padding: 12px 16px 20px;
+    }
+    .recycle-ship-wrap .layui-card {
+        box-shadow: none;
+        margin-top: 8px;
+    }
+    .recycle-ship-table-box {
+        overflow-x: auto;
+    }
+    .recycle-ship-apply-no-link {
+        color: #1E9FFF;
+        cursor: pointer;
+    }
+    .recycle-ship-apply-no-link:hover {
+        text-decoration: underline;
+    }
+    /* 右侧固定操作列可见时，隐藏主表中的重复按钮 */
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"]:has(.layui-table-fixed-r:not(.layui-hide))
+        .layui-table-main a.recycle-ship-detail-btn,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"]:has(.layui-table-fixed-r:not(.layui-hide))
+        .layui-table-main a.recycle-ship-restore-btn {
+        visibility: hidden;
+        pointer-events: none;
+    }
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r .layui-table-body,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r table,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r td,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r .layui-table-cell {
+        background-color: #fff;
+    }
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r .layui-table-header,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r .layui-table-header th {
+        background-color: #f2f2f2;
+    }
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r tbody tr:hover > td,
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r tbody tr.layui-table-hover > td {
+        background-color: #f2f2f2;
+    }
+    .recycle-ship-wrap .layui-table-view[lay-id="recycle-ship-table"] .layui-table-fixed-r {
+        box-shadow: -2px 0 6px rgba(0, 0, 0, 0.08);
+        border-left: 1px solid #e6e6e6;
+    }
+    .recycle-ship-wrap .recycle-ship-detail-btn {
+        background-color: #1E9FFF !important;
+        color: #fff !important;
+        border: 1px solid #1E9FFF !important;
+        border-radius: 2px;
+        opacity: 1 !important;
+    }
+    .recycle-ship-wrap .recycle-ship-restore-btn {
+        background-color: #5FB878 !important;
+        color: #fff !important;
+        border: 1px solid #5FB878 !important;
+        border-radius: 2px;
+        margin-left: 6px;
+        opacity: 1 !important;
+    }
+    .recycle-ship-wrap .recycle-ship-restore-btn.is-disabled {
+        background-color: #c2c2c2 !important;
+        border-color: #c2c2c2 !important;
+    }
+    .recycle-ship-restore-dialog {
+        padding: 16px 20px 8px;
+        line-height: 26px;
+        color: #333;
+    }
+    .recycle-ship-restore-dialog p {
+        margin: 0 0 4px;
+    }
+    .recycle-ship-restore-dialog .k {
+        display: inline-block;
+        width: 84px;
+        color: #888;
+    }
+    .recycle-ship-restore-dialog .warn {
+        margin-top: 8px;
+        padding: 8px 10px;
+        line-height: 22px;
+        color: #a66b00;
+        background: #fff8e6;
+        border: 1px solid #f5d48a;
+    }
+</style>
+</head>
+<body class="skin-<?php if(!empty($_COOKIE['skin'])){echo $_COOKIE['skin'];}else{echo '0';setcookie('skin','0');}?>">
+<div class="admin-main layui-anim layui-anim-upbit recycle-ship-wrap">
+    <fieldset class="layui-elem-field">
+        <legend>发货申请回收</legend>
+        <div class="layui-card">
+            <div class="layui-form layui-card-header layuiadmin-card-header-auto" style="border-bottom: transparent; height: auto;">
+                <div class="layui-form-item" style="margin-bottom: 0;">
+                    <div class="layui-inline">
+                        <label class="layui-form-label" style="width: 70px;">关键字</label>
+                        <div class="layui-input-inline" style="width: 220px;">
+                            <input type="text" id="keyword" name="keyword" placeholder="申请编号 / 订单编号 / 客户名称" autocomplete="off" class="layui-input" maxlength="100">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label" style="width: 70px;">类型</label>
+                        <div class="layui-input-inline" style="width: 150px;">
+                            <select id="recycle_type" name="recycle_type">
+                                <option value="all" selected>全部</option>
+                                <option value="draft">草稿</option>
+                                <option value="failed">审核失败</option>
+                                <option value="pm_rejected">产品经理驳回</option>
+                                <option value="director_rejected">产品总监驳回</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label" style="width: 70px;">申请人</label>
+                        <div class="layui-input-inline" style="width: 140px;">
+                            <input type="text" id="applicant_name" name="applicant_name" placeholder="申请人姓名" autocomplete="off" class="layui-input" maxlength="100">
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <label class="layui-form-label" style="width: 70px;">删除日期</label>
+                        <div class="layui-input-inline" style="width: 120px;">
+                            <input type="text" id="start_time" name="start_time" placeholder="开始日期" autocomplete="off" class="layui-input" readonly>
+                        </div>
+                        <div class="layui-form-mid">-</div>
+                        <div class="layui-input-inline" style="width: 120px;">
+                            <input type="text" id="end_time" name="end_time" placeholder="结束日期" autocomplete="off" class="layui-input" readonly>
+                        </div>
+                    </div>
+                    <div class="layui-inline">
+                        <button type="button" class="layui-btn layuiadmin-btn-list" id="btn-search">
+                            <i class="layui-icon layui-icon-search" style="vertical-align: sub;"></i>查询
+                        </button>
+                        <button type="button" class="layui-btn layui-btn-primary" id="btn-reset">重置</button>
+                    </div>
+                </div>
+            </div>
+            <div class="layui-card-body recycle-ship-table-box">
+                <table class="layui-table" id="recycle-ship-table" lay-filter="recycle-ship-table"></table>
+            </div>
+        </div>
+    </fieldset>
+</div>
+
+<script type="text/html" id="recycle-ship-action-tpl">
+    <a class="layui-btn layui-btn-xs recycle-ship-detail-btn" lay-event="viewDetail">查看详情</a>
+    {{# if (d._restore_ready) { }}
+    <a class="layui-btn layui-btn-xs recycle-ship-restore-btn" lay-event="restoreApply">恢复</a>
+    {{# } else { }}
+    <a class="layui-btn layui-btn-xs recycle-ship-restore-btn is-disabled" lay-event="restoreApply" title="请刷新页面后重试">恢复</a>
+    {{# } }}
+</script>
+
+{include file="common/foot"/}
+<script>
+layui.use(['table', 'form', 'layer', 'laydate'], function () {
+    var table = layui.table;
+    var layer = layui.layer;
+    var form = layui.form;
+    var laydate = layui.laydate;
+    var $ = layui.$;
+
+    var listUrl = '{:url("Ship/recycleShip")}';
+    var detailUrlBase = '{:url("Ship/recycleDetail")}';
+    var restoreUrl = {$restoreUrlJson|default='""'|raw};
+    var restoreCsrfToken = {$restoreCsrfTokenJson|default='""'|raw};
+    var restoreReady = !!(restoreUrl && restoreCsrfToken);
+    var restoring = false;
+    var confirmIndex = null;
+    var currentPage = 1;
+    var currentRows = 0;
+    var appliedWhere = null;
+    var channel = null;
+
+    function escapeHtml(str) {
+        return String(str == null ? '' : str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function buildWhere() {
+        return {
+            op: 'list',
+            keyword: $.trim($('#keyword').val() || ''),
+            recycle_type: $('#recycle_type').val() || 'all',
+            applicant_name: $.trim($('#applicant_name').val() || ''),
+            start_time: $.trim($('#start_time').val() || ''),
+            end_time: $.trim($('#end_time').val() || '')
+        };
+    }
+
+    function targetText(row) {
+        var status = parseInt(row.status, 10);
+        if (status === 0) {
+            return '草稿箱';
+        }
+        if (status === 20 || status === 40) {
+            return '审核失败列表';
+        }
+        return '';
+    }
+
+    function limitText(row) {
+        if (row.order_link_state === 'normal') {
+            return '';
+        }
+        return String(row.restore_limit_text || '暂时无法确认关联订单状态，恢复后仍可能只能只读查看');
+    }
+
+    function openDetail(id) {
+        var url = detailUrlBase + (detailUrlBase.indexOf('?') >= 0 ? '&' : '?') + 'id=' + id;
+        layer.open({
+            type: 2,
+            title: '发货申请回收详情',
+            area: ['92%', '92%'],
+            maxmin: true,
+            shadeClose: true,
+            content: url
+        });
+    }
+
+    function topWindow() {
+        var win = window;
+        for (var depth = 0; depth < 8; depth++) {
+            try {
+                if (!win.parent || win.parent === win || !win.parent.document) {
+                    break;
+                }
+                win = win.parent;
+            } catch (crossOrigin) {
+                break;
+            }
+        }
+        return win;
+    }
+
+    function refreshFailedBadge() {
+        var win = window;
+        for (var depth = 0; win && depth < 8; depth++) {
+            try {
+                if (typeof win.crmRefreshFailedShipBadge === 'function') {
+                    win.crmRefreshFailedShipBadge();
+                    return;
+                }
+            } catch (ignoreLevel) {}
+            try {
+                if (!win.parent || win.parent === win) {
+                    break;
+                }
+                win = win.parent;
+            } catch (crossOrigin) {
+                break;
+            }
+        }
+    }
+
+    // 只调用已打开列表页暴露的刷新函数；编辑页没有该函数，不会被打断
+    function refreshSiblingLists(fnName) {
+        var host = topWindow();
+        if (host === window || !host.document || !host.document.getElementsByTagName) {
+            return;
+        }
+        var frames = host.document.getElementsByTagName('iframe');
+        for (var i = 0; i < frames.length; i++) {
+            try {
+                var win = frames[i].contentWindow;
+                if (win && win !== window && typeof win[fnName] === 'function') {
+                    win[fnName]();
+                }
+            } catch (ignoreFrame) {}
+        }
+    }
+
+    function safeRun(fn) {
+        try {
+            fn();
+        } catch (ignore) {}
+    }
+
+    function refreshLinkedPages(status) {
+        if (status === 0 || status === null) {
+            safeRun(function () { refreshSiblingLists('refreshDraftShipList'); });
+        }
+        if (status === 20 || status === 40 || status === null) {
+            safeRun(function () { refreshSiblingLists('refreshFailedShipList'); });
+            safeRun(refreshFailedBadge);
+        }
+    }
+
+    function broadcastChange(status) {
+        if (!channel) {
+            return;
+        }
+        var type = 'recycle_changed';
+        if (status === 0) {
+            type = 'draft_restored';
+        } else if (status === 20 || status === 40) {
+            type = 'failed_restored';
+        }
+        channel.postMessage({ type: type });
+    }
+
+    function reloadTable(page, where) {
+        if (where) {
+            appliedWhere = where;
+        }
+        tableIns.reload({ where: appliedWhere, page: { curr: page > 0 ? page : 1 } });
+    }
+
+    function refreshCurrent() {
+        reloadTable(currentPage);
+    }
+
+    function refreshAfterRemoval() {
+        reloadTable(currentRows <= 1 && currentPage > 1 ? currentPage - 1 : currentPage);
+    }
+
+    function verifyAfterUnknown(msg) {
+        layer.msg(escapeHtml(msg), { icon: 0, time: 4000 });
+        safeRun(refreshCurrent);
+        refreshLinkedPages(null);
+        safeRun(function () { broadcastChange(null); });
+    }
+
+    function parseResponse(raw) {
+        if (raw && typeof raw === 'object') {
+            return raw;
+        }
+        try {
+            var obj = JSON.parse(String(raw || ''));
+            return obj && typeof obj === 'object' ? obj : null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    function doRestore(row) {
+        if (restoring) {
+            return;
+        }
+        restoring = true;
+        var loadingIndex = layer.load(1, { shade: [0.15, '#000'] });
+        var unknownMsg = '恢复结果待确认，已刷新列表，请核验后再操作';
+        $.ajax({
+            url: restoreUrl,
+            type: 'POST',
+            dataType: 'text',
+            timeout: 60000,
+            data: {
+                apply_id: parseInt(row.id, 10),
+                recycle_version: String(row.recycle_version),
+                csrf_token: restoreCsrfToken
+            }
+        }).done(function (raw) {
+            var res = parseResponse(raw);
+            if (!res || typeof res.code === 'undefined') {
+                verifyAfterUnknown('未能识别恢复结果，可能登录已失效，请刷新页面核验');
+                return;
+            }
+            var data = res.data && typeof res.data === 'object' ? res.data : {};
+            if (data.result_uncertain === true || data.result_uncertain === 1 || data.reason === 'result_uncertain') {
+                verifyAfterUnknown(res.msg || unknownMsg);
+                return;
+            }
+            if (parseInt(res.code, 10) === 0) {
+                var status = parseInt(data.status, 10);
+                if (isNaN(status)) {
+                    status = parseInt(row.status, 10);
+                }
+                var limited = data.order_link_state !== 'normal';
+                layer.msg(escapeHtml(res.msg || '恢复成功'), { icon: limited ? 0 : 1, time: limited ? 4500 : 2000 });
+                safeRun(refreshAfterRemoval);
+                refreshLinkedPages(status);
+                safeRun(function () { broadcastChange(status); });
+                return;
+            }
+            layer.msg(escapeHtml(res.msg || '恢复失败'), { icon: 2, time: 3500 });
+            if (data.reason !== 'csrf' && data.reason !== 'forbidden') {
+                safeRun(refreshCurrent);
+            }
+        }).fail(function () {
+            verifyAfterUnknown('网络异常，恢复结果未能确认，已刷新列表，请核验后再操作');
+        }).always(function () {
+            restoring = false;
+            layer.close(loadingIndex);
+        });
+    }
+
+    function confirmRestore(row) {
+        if (restoring || confirmIndex !== null) {
+            return;
+        }
+        if (!restoreReady) {
+            layer.msg('恢复校验未就绪，请刷新页面后重试', { icon: 2 });
+            return;
+        }
+        var target = targetText(row);
+        if (!target || !/^[a-f0-9]{64}$/.test(String(row.recycle_version || ''))) {
+            layer.msg('该记录信息已失效，请刷新后重试', { icon: 2 });
+            safeRun(refreshCurrent);
+            return;
+        }
+        var limit = limitText(row);
+        var html = '<div class="recycle-ship-restore-dialog">'
+            + '<p><span class="k">申请编号</span>' + escapeHtml(row.apply_no || '-') + '</p>'
+            + '<p><span class="k">删除前状态</span>' + escapeHtml(row.status_text || '-') + '</p>'
+            + '<p><span class="k">恢复去向</span>' + escapeHtml(target) + '</p>'
+            + (limit ? '<div class="warn">' + escapeHtml(limit) + '。</div>' : '')
+            + '</div>';
+        confirmIndex = layer.open({
+            type: 1,
+            title: '确认恢复发货申请',
+            area: ['460px', 'auto'],
+            shadeClose: false,
+            content: html,
+            btn: ['确认恢复', '取消'],
+            yes: function (index) {
+                layer.close(index);
+                confirmIndex = null;
+                doRestore(row);
+            },
+            end: function () {
+                confirmIndex = null;
+            }
+        });
+    }
+
+    laydate.render({ elem: '#start_time', type: 'date', format: 'yyyy-MM-dd' });
+    laydate.render({ elem: '#end_time', type: 'date', format: 'yyyy-MM-dd' });
+
+    function textCell(field, title, extra) {
+        var col = {
+            field: field,
+            title: title,
+            templet: function (d) { return escapeHtml(d[field] || '-'); }
+        };
+        for (var k in extra) {
+            if (Object.prototype.hasOwnProperty.call(extra, k)) {
+                col[k] = extra[k];
+            }
+        }
+        return col;
+    }
+
+    appliedWhere = buildWhere();
+    var tableIns = table.render({
+        elem: '#recycle-ship-table',
+        id: 'recycle-ship-table',
+        url: listUrl,
+        method: 'post',
+        page: true,
+        limit: 10,
+        limits: [10, 20, 50],
+        text: { none: '暂无已删除的发货申请' },
+        where: appliedWhere,
+        cols: [[
+            {
+                field: 'apply_no',
+                title: '发货申请编号',
+                minWidth: 160,
+                templet: function (d) {
+                    return '<a class="recycle-ship-apply-no-link" lay-event="viewDetail" title="查看详情">'
+                        + escapeHtml(d.apply_no || '-') + '</a>';
+                }
+            },
+            textCell('order_no', '关联订单编号', { minWidth: 150 }),
+            textCell('customer_name', '客户名称', { minWidth: 130 }),
+            textCell('applicant_name', '申请人', { width: 110 }),
+            textCell('status_text', '删除前状态', { width: 130 }),
+            textCell('deleted_by_text', '删除人', { minWidth: 130 }),
+            textCell('deleted_at', '删除时间', { width: 170 }),
+            {
+                field: 'order_link_state_text',
+                title: '关联订单状态',
+                width: 210,
+                templet: function (d) {
+                    if (d.order_link_state === 'normal') {
+                        return '正常';
+                    }
+                    return '<span style="color:#FF5722;" title="' + escapeHtml(limitText(d)) + '">'
+                        + escapeHtml(d.order_link_state_text || '暂时无法确认关联订单状态') + '</span>';
+                }
+            },
+            {
+                title: '操作',
+                width: 200,
+                fixed: 'right',
+                toolbar: '#recycle-ship-action-tpl'
+            }
+        ]],
+        parseData: function (res) {
+            var rows = (res && res.data) ? res.data : [];
+            if (Object.prototype.toString.call(rows) === '[object Array]') {
+                rows.forEach(function (row) {
+                    if (row) {
+                        row._restore_ready = restoreReady;
+                    }
+                });
+            }
+            return res;
+        },
+        done: function (res, curr, count) {
+            currentPage = parseInt(curr, 10) || 1;
+            var rows = res && res.data && res.data.length ? res.data : [];
+            currentRows = rows.length;
+            if (res && typeof res.code !== 'undefined' && parseInt(res.code, 10) !== 0) {
+                layer.msg(escapeHtml(res.msg || '加载失败'), { icon: 2 });
+                return;
+            }
+            var total = parseInt(count, 10) || 0;
+            if (!rows.length && total > 0 && currentPage > 1) {
+                var size = parseInt(tableIns.config.limit, 10) || 10;
+                var last = Math.max(1, Math.ceil(total / size));
+                if (last < currentPage) {
+                    setTimeout(function () { reloadTable(last); }, 0);
+                }
+            }
+        }
+    });
+
+    window.refreshRecycleShipList = function () {
+        safeRun(refreshCurrent);
+    };
+
+    if (typeof window.BroadcastChannel === 'function') {
+        safeRun(function () {
+            channel = new window.BroadcastChannel('crm_ship_recycle_refresh');
+            channel.onmessage = function (ev) {
+                var type = ev && ev.data ? ev.data.type : '';
+                if (type === 'draft_restored') {
+                    safeRun(refreshCurrent);
+                    refreshLinkedPages(0);
+                } else if (type === 'failed_restored') {
+                    safeRun(refreshCurrent);
+                    refreshLinkedPages(20);
+                } else if (type === 'recycle_changed') {
+                    safeRun(refreshCurrent);
+                    refreshLinkedPages(null);
+                }
+            };
+        });
+    }
+
+    $('#btn-search').on('click', function () {
+        reloadTable(1, buildWhere());
+    });
+
+    $('#btn-reset').on('click', function () {
+        $('#keyword').val('');
+        $('#recycle_type').val('all');
+        $('#applicant_name').val('');
+        $('#start_time').val('');
+        $('#end_time').val('');
+        form.render('select');
+        reloadTable(1, buildWhere());
+    });
+
+    $('#keyword, #applicant_name').on('keydown', function (e) {
+        if (e.keyCode === 13) {
+            e.preventDefault();
+            reloadTable(1, buildWhere());
+        }
+    });
+
+    table.on('tool(recycle-ship-table)', function (obj) {
+        var row = obj.data || {};
+        var id = parseInt(row.id, 10);
+        if (!id || id <= 0 || String(id) !== String(row.id)) {
+            layer.msg('申请ID无效', { icon: 2 });
+            return;
+        }
+        if (obj.event === 'viewDetail') {
+            openDetail(id);
+        } else if (obj.event === 'restoreApply') {
+            confirmRestore(row);
+        }
+    });
+});
+</script>
+</body>
+</html>

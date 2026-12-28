@@ -8219,6 +8219,1101 @@ class ShippingApplyService
     }
 
     // -------------------------------------------------------------------------
+    // 发货申请回收：列表 / 只读详情 / 恢复（仅启用的 admin_id=1）
+    // -------------------------------------------------------------------------
+
+    /** 回收池状态白名单：草稿、产品经理驳回、产品总监驳回 */
+    const RECYCLE_APPLY_STATUSES = [0, 20, 40];
+
+    /** 恢复审计 action */
+    const RESTORE_APPLY_AUDIT_ACTION = 'restore_apply';
+
+    /** 删除 / 恢复生命周期日志 */
+    const RECYCLE_LIFECYCLE_ACTIONS = ['delete_draft', 'delete_rejected', 'restore_apply'];
+
+    /** 回收列表类型筛选（命名值） */
+    const RECYCLE_TYPE_STATUS_MAP = [
+        'all' => [0, 20, 40],
+        'draft' => [0],
+        'failed' => [20, 40],
+        'pm_rejected' => [20],
+        'director_rejected' => [40],
+    ];
+
+    const RECYCLE_LIST_PAGE_MAX = 100000;
+    const RECYCLE_DENY_MSG = '无权访问发货申请回收';
+    const RECYCLE_STALE_MSG = '该发货申请已恢复或不在回收中，请刷新回收列表';
+    const RECYCLE_STALE_VERSION_MSG = '该发货申请的删除记录已变化，请刷新后重新确认';
+    const RECYCLE_NOT_RECYCLABLE_MSG = '该发货申请状态异常，不在回收范围内';
+    const RESTORE_APPLY_FAIL_MSG = '恢复失败，请稍后重试';
+
+    /**
+     * 发货申请回收指定管理员：仅 admin_id=1 且数据库当前 is_open=1
+     *
+     * @param mixed $adminId
+     * @return bool
+     */
+    public function isDesignatedRecycleApplyAdmin($adminId)
+    {
+        try {
+            $adminId = $this->parseStrictPositiveInt($adminId, self::RECYCLE_DENY_MSG);
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if ($adminId !== self::DESIGNATED_FAILED_APPLY_ADMIN_ID) {
+            return false;
+        }
+        return $this->isDesignatedFailedApplyAdmin($adminId);
+    }
+
+    /**
+     * 读取当前会话对应的回收管理员；每次实时查库，不复用旧元数据
+     *
+     * @return array|null
+     */
+    protected function loadRecycleApplyAdmin()
+    {
+        try {
+            $aid = $this->parseStrictPositiveInt(session('aid'), self::RECYCLE_DENY_MSG);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ($aid !== self::DESIGNATED_FAILED_APPLY_ADMIN_ID) {
+            return null;
+        }
+        $row = $this->queryRecycleAdminRow($aid);
+        if (empty($row) || !is_array($row)
+            || (int)($row['admin_id'] ?? 0) !== $aid
+            || $this->parseLinkedOrderFlag($row['is_open'] ?? null) !== 1
+        ) {
+            return null;
+        }
+        $admin = [
+            'admin_id' => $aid,
+            'username' => trim((string)($row['username'] ?? '')),
+            'is_open' => 1,
+        ];
+        return $this->isDesignatedFailedApplyAdmin($aid, $admin) ? $admin : null;
+    }
+
+    /**
+     * @param int $adminId
+     * @return array|null
+     */
+    protected function queryRecycleAdminRow($adminId)
+    {
+        $row = Db::name('admin')
+            ->where('admin_id', (int)$adminId)
+            ->field('admin_id,username,is_open')
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * @return array|null 查询异常按无权处理
+     */
+    protected function resolveRecycleApplyAdmin()
+    {
+        try {
+            return $this->loadRecycleApplyAdmin();
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('auth', get_class($e));
+            return null;
+        }
+    }
+
+    /**
+     * 回收相关应用日志：只写最小信息，日志失败不外抛
+     *
+     * @param string $event
+     * @param string $info
+     * @return void
+     */
+    protected function writeRecycleAppLog($event, $info)
+    {
+        try {
+            $this->persistRecycleAppLog('[ShippingApplyService::recycle.' . $event . '] ' . $info);
+        } catch (\Throwable $ignore) {
+            // 日志失败不得覆盖业务结果
+        }
+    }
+
+    /**
+     * @param string $message
+     * @return void
+     */
+    protected function persistRecycleAppLog($message)
+    {
+        if (class_exists('\\think\\facade\\Log')) {
+            \think\facade\Log::write($message, 'error');
+        }
+    }
+
+    /**
+     * 判定申请是否处于回收池
+     *
+     * @param array $apply
+     * @return string ok|not_in_recycle|not_recyclable
+     */
+    protected function classifyRecycleApplyState(array $apply)
+    {
+        $deleted = $this->parseLinkedOrderFlag($apply['is_deleted'] ?? null);
+        if ($deleted === 0) {
+            return 'not_in_recycle';
+        }
+        $status = $this->parseLinkedOrderFlag($apply['status'] ?? null);
+        if ($deleted === 1 && in_array($status, self::RECYCLE_APPLY_STATUSES, true)) {
+            return 'ok';
+        }
+        $this->writeRecycleAppLog('abnormal_state', 'apply_id=' . (int)($apply['id'] ?? 0)
+            . ' is_deleted=' . ($deleted === null ? 'invalid' : $deleted)
+            . ' status=' . ($status === null ? 'invalid' : $status));
+        return 'not_recyclable';
+    }
+
+    /**
+     * @param int $status
+     * @return array{target:string,text:string}
+     */
+    protected function resolveRestoreTarget($status)
+    {
+        return (int)$status === 0
+            ? ['target' => 'draft', 'text' => '草稿箱']
+            : ['target' => 'failed', 'text' => '审核失败列表'];
+    }
+
+    /**
+     * 关联订单对恢复后办理的限制说明
+     *
+     * @param array $orderLink
+     * @return string
+     */
+    protected function buildRestoreOrderLimitText(array $orderLink)
+    {
+        if (($orderLink['state'] ?? '') === self::ORDER_LINK_NORMAL) {
+            return '';
+        }
+        $text = trim((string)($orderLink['text'] ?? ''));
+        if ($text === '') {
+            $text = '暂时无法确认关联订单状态';
+        }
+        return $text . '，恢复后仍可能只能只读查看，不能编辑、保存或提交';
+    }
+
+    /**
+     * 删除版本：仅用于并发一致性校验，不是授权凭据。
+     * 缺少生命周期日志时以 0 参与计算，不伪造日志。
+     *
+     * @param array $apply
+     * @param int $lifecycleLogId
+     * @return string
+     */
+    protected function computeRecycleVersion(array $apply, $lifecycleLogId)
+    {
+        $deletedBy = $apply['deleted_by'] ?? null;
+        $deletedAt = $apply['deleted_at'] ?? null;
+        $payload = [
+            'v' => 1,
+            'apply_id' => (int)($apply['id'] ?? 0),
+            'status' => (int)($apply['status'] ?? -1),
+            'approval_round' => (int)($apply['approval_round'] ?? 0),
+            'deleted_by' => ($deletedBy === null || $deletedBy === '') ? null : (int)$deletedBy,
+            'deleted_at' => ($deletedAt === null || $deletedAt === '') ? null : (string)$deletedAt,
+            'lifecycle_log_id' => max(0, (int)$lifecycleLogId),
+        ];
+        return hash('sha256', json_encode($payload));
+    }
+
+    /**
+     * @param mixed $raw
+     * @return bool
+     */
+    public function isValidRecycleVersionFormat($raw)
+    {
+        return is_string($raw) && preg_match('/^[a-f0-9]{64}$/D', $raw) === 1;
+    }
+
+    /**
+     * 批量读取生命周期日志；查询异常上抛
+     *
+     * @param int[] $applyIds
+     * @return array
+     */
+    protected function queryRecycleLifecycleLogs(array $applyIds)
+    {
+        return (array)Db::name('crm_shipping_approval_log')
+            ->whereIn('shipping_apply_id', $applyIds)
+            ->whereIn('action', self::RECYCLE_LIFECYCLE_ACTIONS)
+            ->field('id,shipping_apply_id,operator_id,operator_name,action,create_time')
+            ->order('id', 'desc')
+            ->select();
+    }
+
+    /**
+     * @param int[] $applyIds
+     * @return array<int,array> apply_id => 最近一条生命周期日志
+     */
+    protected function loadLatestRecycleLifecycleMap(array $applyIds)
+    {
+        if (empty($applyIds)) {
+            return [];
+        }
+        $map = [];
+        foreach ($this->queryRecycleLifecycleLogs($applyIds) as $log) {
+            if (!is_array($log)) {
+                continue;
+            }
+            $aid = (int)($log['shipping_apply_id'] ?? 0);
+            if ($aid > 0 && (!isset($map[$aid]) || (int)$log['id'] > (int)$map[$aid]['id'])) {
+                $map[$aid] = $log;
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * 最近生命周期日志若为删除动作，则视为本次删除日志
+     *
+     * @param array|null $log
+     * @return array|null
+     */
+    protected function pickCurrentDeleteLog($log)
+    {
+        if (!is_array($log)) {
+            return null;
+        }
+        $action = (string)($log['action'] ?? '');
+        return ($action === 'delete_draft' || $action === self::DELETE_REJECTED_AUDIT_ACTION) ? $log : null;
+    }
+
+    /**
+     * @param int[] $adminIds
+     * @return array
+     */
+    protected function queryRecycleDeleterRows(array $adminIds)
+    {
+        return (array)Db::name('admin')
+            ->whereIn('admin_id', $adminIds)
+            ->field('admin_id,username,is_open')
+            ->select();
+    }
+
+    /**
+     * @param array $adminIds
+     * @return array<int,array>|null 查询失败返回 null
+     */
+    protected function loadRecycleDeleterMap(array $adminIds)
+    {
+        $ids = [];
+        foreach ($adminIds as $raw) {
+            $id = (int)$raw;
+            if ($id > 0) {
+                $ids[$id] = $id;
+            }
+        }
+        if (empty($ids)) {
+            return [];
+        }
+        try {
+            $rows = $this->queryRecycleDeleterRows(array_values($ids));
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('deleter', get_class($e));
+            return null;
+        }
+        $map = [];
+        foreach ($rows as $row) {
+            if (is_array($row)) {
+                $map[(int)($row['admin_id'] ?? 0)] = $row;
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * @param mixed $deletedBy
+     * @param array|null $deleterMap
+     * @param array|null $deleteLog
+     * @return string
+     */
+    protected function formatRecycleDeleterText($deletedBy, $deleterMap, $deleteLog)
+    {
+        $id = (int)$deletedBy;
+        if ($id <= 0) {
+            return '未知';
+        }
+        if (!is_array($deleterMap)) {
+            return '账号#' . $id;
+        }
+        if (isset($deleterMap[$id])) {
+            $name = trim((string)($deleterMap[$id]['username'] ?? ''));
+            if ($name === '') {
+                $name = '账号#' . $id;
+            }
+            return (int)($deleterMap[$id]['is_open'] ?? 0) === 1 ? $name : $name . '（已停用）';
+        }
+        $logName = '';
+        if (is_array($deleteLog) && (int)($deleteLog['operator_id'] ?? 0) === $id) {
+            $logName = trim((string)($deleteLog['operator_name'] ?? ''));
+        }
+        return ($logName !== '' ? $logName : '账号#' . $id) . '（账号不存在）';
+    }
+
+    /**
+     * 列表字符串参数：仅接受字符串或整数
+     *
+     * @param array $params
+     * @param string $key
+     * @return string|null 类型非法返回 null
+     */
+    protected function readRecycleListText(array $params, $key)
+    {
+        if (!array_key_exists($key, $params) || $params[$key] === null) {
+            return '';
+        }
+        $raw = $params[$key];
+        if (!is_string($raw) && !is_int($raw)) {
+            return null;
+        }
+        $text = trim((string)$raw);
+        return mb_check_encoding($text, 'UTF-8') ? $text : null;
+    }
+
+    /**
+     * @param array $params
+     * @param string $key
+     * @param int $default
+     * @param int $max
+     * @return int|null
+     */
+    protected function readRecycleListPageInt(array $params, $key, $default, $max)
+    {
+        if (!array_key_exists($key, $params) || $params[$key] === null || $params[$key] === '') {
+            return $default;
+        }
+        $raw = $params[$key];
+        if (is_int($raw)) {
+            $n = $raw;
+        } elseif (is_string($raw) && preg_match('/^-?\d{1,9}$/D', trim($raw))) {
+            $n = (int)trim($raw);
+        } else {
+            return null;
+        }
+        if ($n < 1) {
+            return $default;
+        }
+        return min($n, $max);
+    }
+
+    /**
+     * 解析回收列表筛选；非法时抛出 Exception
+     *
+     * @param array $params
+     * @return array
+     * @throws Exception
+     */
+    protected function parseRecycleListFilters(array $params)
+    {
+        $page = $this->readRecycleListPageInt($params, 'page', 1, self::RECYCLE_LIST_PAGE_MAX);
+        $limit = $this->readRecycleListPageInt($params, 'limit', 10, self::MY_APPLY_LIST_LIMIT_MAX);
+        if ($page === null || $limit === null) {
+            throw new Exception('分页参数无效');
+        }
+
+        $type = 'all';
+        if (array_key_exists('recycle_type', $params) && $params['recycle_type'] !== null && $params['recycle_type'] !== '') {
+            $typeRaw = $params['recycle_type'];
+            if (!is_string($typeRaw) || !array_key_exists($typeRaw, self::RECYCLE_TYPE_STATUS_MAP)) {
+                throw new Exception('回收类型无效');
+            }
+            $type = $typeRaw;
+        }
+
+        $keyword = $this->readRecycleListText($params, 'keyword');
+        if ($keyword === null) {
+            throw new Exception('关键字参数无效');
+        }
+        if (mb_strlen($keyword, 'UTF-8') > self::MY_APPLY_KEYWORD_MAX) {
+            throw new Exception('关键字过长');
+        }
+        $applicantName = $this->readRecycleListText($params, 'applicant_name');
+        if ($applicantName === null) {
+            throw new Exception('申请人参数无效');
+        }
+        if (mb_strlen($applicantName, 'UTF-8') > self::MY_APPLY_KEYWORD_MAX) {
+            throw new Exception('申请人姓名过长');
+        }
+
+        $startTime = $this->readRecycleListText($params, 'start_time');
+        if ($startTime === null) {
+            throw new Exception('开始日期参数无效');
+        }
+        $endTime = $this->readRecycleListText($params, 'end_time');
+        if ($endTime === null) {
+            throw new Exception('结束日期参数无效');
+        }
+        // 结束日期取当日 23:59:59，包含结束日期当天
+        $startBound = $startTime === '' ? null : $this->parseMyApplyDateBound($startTime, true);
+        if ($startTime !== '' && $startBound === null) {
+            throw new Exception('开始日期格式无效');
+        }
+        $endBound = $endTime === '' ? null : $this->parseMyApplyDateBound($endTime, false);
+        if ($endTime !== '' && $endBound === null) {
+            throw new Exception('结束日期格式无效');
+        }
+        if ($startBound !== null && $endBound !== null && strcmp($startBound, $endBound) > 0) {
+            throw new Exception('开始日期不能晚于结束日期');
+        }
+
+        return [
+            'page' => $page,
+            'limit' => $limit,
+            'statuses' => array_values(array_intersect(self::RECYCLE_TYPE_STATUS_MAP[$type], self::RECYCLE_APPLY_STATUSES)),
+            'keyword' => $keyword,
+            'applicant_name' => $applicantName,
+            'start_bound' => $startBound,
+            'end_bound' => $endBound,
+        ];
+    }
+
+    /**
+     * 发货申请回收列表（只读）
+     *
+     * @param array $params
+     * @return array{code:int,msg:string,count:int,data:array}
+     */
+    public function listRecycledApplies($params = [])
+    {
+        $fail = function ($msg) {
+            return ['code' => -200, 'msg' => $msg, 'count' => 0, 'data' => []];
+        };
+        if ($this->resolveRecycleApplyAdmin() === null) {
+            return $fail(self::RECYCLE_DENY_MSG);
+        }
+        if (!is_array($params)) {
+            return $fail('参数类型无效');
+        }
+        try {
+            $f = $this->parseRecycleListFilters($params);
+        } catch (Exception $e) {
+            return $fail($e->getMessage());
+        }
+
+        try {
+            $query = Db::name('crm_shipping_apply')
+                ->where('is_deleted', 1)
+                ->whereIn('status', self::RECYCLE_APPLY_STATUSES);
+            if ($f['statuses'] !== self::RECYCLE_APPLY_STATUSES) {
+                $query->whereIn('status', $f['statuses']);
+            }
+            if ($f['keyword'] !== '') {
+                $keyword = $f['keyword'];
+                $query->where(function ($q) use ($keyword) {
+                    $q->whereLike('apply_no', '%' . $keyword . '%')
+                        ->whereOr('order_no', 'like', '%' . $keyword . '%')
+                        ->whereOr('customer_name', 'like', '%' . $keyword . '%');
+                });
+            }
+            if ($f['applicant_name'] !== '') {
+                $query->whereLike('applicant_name', '%' . $f['applicant_name'] . '%');
+            }
+            if ($f['start_bound'] !== null) {
+                $query->where('deleted_at', '>=', $f['start_bound']);
+            }
+            if ($f['end_bound'] !== null) {
+                $query->where('deleted_at', '<=', $f['end_bound']);
+            }
+
+            if ($f['page'] === 1) {
+                $this->probeAbnormalRecycleApplies();
+            }
+
+            $count = (int)(clone $query)->count('id');
+            if ($count <= 0) {
+                return ['code' => 0, 'msg' => '获取成功', 'count' => 0, 'data' => []];
+            }
+            $rows = (array)(clone $query)
+                ->field('id,order_id,apply_no,order_no,customer_name,applicant_name,status,approval_round,is_deleted,deleted_by,deleted_at')
+                ->order('deleted_at', 'desc')
+                ->order('id', 'desc')
+                ->page($f['page'], $f['limit'])
+                ->select();
+
+            $applyIds = array_map('intval', array_column($rows, 'id'));
+            $lifecycleMap = $this->loadLatestRecycleLifecycleMap($applyIds);
+            $deleterMap = $this->loadRecycleDeleterMap(array_column($rows, 'deleted_by'));
+            $orderLinkMap = $this->loadLinkedOrderStateMap(array_column($rows, 'order_id'));
+
+            $data = [];
+            foreach ($rows as $row) {
+                $id = (int)($row['id'] ?? 0);
+                $status = (int)($row['status'] ?? -1);
+                $lifecycle = isset($lifecycleMap[$id]) ? $lifecycleMap[$id] : null;
+                $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
+                $target = $this->resolveRestoreTarget($status);
+                $data[] = [
+                    'id' => $id,
+                    '_mask_order_id' => (int)($row['order_id'] ?? 0),
+                    'apply_no' => trim((string)($row['apply_no'] ?? '')),
+                    'order_no' => trim((string)($row['order_no'] ?? '')),
+                    'customer_name' => trim((string)($row['customer_name'] ?? '')),
+                    'applicant_name' => trim((string)($row['applicant_name'] ?? '')),
+                    'status' => $status,
+                    'status_text' => $this->mapApplyStatusText($status),
+                    'deleted_by_text' => $this->formatRecycleDeleterText(
+                        $row['deleted_by'] ?? null,
+                        $deleterMap,
+                        $this->pickCurrentDeleteLog($lifecycle)
+                    ),
+                    'deleted_at' => trim((string)($row['deleted_at'] ?? '')),
+                    'order_link_state' => $orderLink['state'],
+                    'order_link_state_text' => $orderLink['text'],
+                    'restore_limit_text' => $this->buildRestoreOrderLimitText($orderLink),
+                    'restore_target' => $target['target'],
+                    'restore_target_text' => $target['text'],
+                    'recycle_version' => $this->computeRecycleVersion($row, $lifecycle ? (int)$lifecycle['id'] : 0),
+                ];
+            }
+            $data = PhonePrivacyService::maskShippingApplyList($data);
+            return ['code' => 0, 'msg' => '获取成功', 'count' => $count, 'data' => $data];
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('list', get_class($e));
+            return $fail('列表加载失败，请稍后重试');
+        }
+    }
+
+    /**
+     * 只读探测异常删除状态并登记应用日志；失败不影响列表
+     *
+     * @return void
+     */
+    protected function probeAbnormalRecycleApplies()
+    {
+        try {
+            $rows = (array)Db::name('crm_shipping_apply')
+                ->whereRaw('(is_deleted NOT IN (0,1) OR (is_deleted = 1 AND status NOT IN ('
+                    . implode(',', array_map('intval', self::RECYCLE_APPLY_STATUSES)) . ')))')
+                ->field('id,is_deleted,status')
+                ->order('id', 'desc')
+                ->limit(5)
+                ->select();
+            foreach ($rows as $row) {
+                $this->writeRecycleAppLog('abnormal_state', 'apply_id=' . (int)$row['id']
+                    . ' is_deleted=' . (int)$row['is_deleted'] . ' status=' . (int)$row['status']);
+            }
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('probe', get_class($e));
+        }
+    }
+
+    /**
+     * 回收只读详情（独立鉴权；不复用普通详情入口）
+     *
+     * @param mixed $applyId
+     * @return array{code:int,msg:string,data:array}
+     */
+    public function getRecycledApplyDetailForView($applyId)
+    {
+        $deny = ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
+        $admin = $this->resolveRecycleApplyAdmin();
+        if ($admin === null) {
+            return $deny;
+        }
+        $viewerId = (int)$admin['admin_id'];
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, self::APPLY_VIEW_DENY_MSG);
+        } catch (Exception $e) {
+            return $deny;
+        }
+
+        try {
+            $apply = Db::name('crm_shipping_apply')->where('id', $applyId)->find();
+            if (empty($apply) || !is_array($apply)) {
+                return $deny;
+            }
+            $state = $this->classifyRecycleApplyState($apply);
+            if ($state !== 'ok') {
+                return [
+                    'code' => -200,
+                    'msg' => $state === 'not_in_recycle' ? self::RECYCLE_STALE_MSG : self::RECYCLE_NOT_RECYCLABLE_MSG,
+                    'data' => ['reason' => $state],
+                ];
+            }
+
+            $status = (int)$apply['status'];
+            $rawLogs = [];
+            if ($status === 0) {
+                $result = $this->assembleDraftDetailForView($apply, $viewerId, $rawLogs);
+            } else {
+                $isApplicant = (int)($apply['applicant_id'] ?? 0) === $viewerId;
+                // 采购价沿用普通详情范围：指定 admin 仅在有效审批轮次下可见
+                $access = [
+                    'ok' => true,
+                    'role' => $isApplicant ? 'applicant' : 'designated_all_apply_admin',
+                    'can_view_all_purchase' => $isApplicant || (int)($apply['approval_round'] ?? 0) > 0,
+                    'viewer_manager_id' => 0,
+                ];
+                $result = $this->assembleFormalDetailForView($apply, $viewerId, $access, true, false, $rawLogs);
+            }
+            if (!is_array($result) || (int)($result['code'] ?? -1) !== 0) {
+                return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
+            }
+            $data = $result['data'];
+
+            $lifecycleLogs = [];
+            foreach ((array)$rawLogs as $log) {
+                if (is_array($log) && in_array(trim((string)($log['action'] ?? '')), self::RECYCLE_LIFECYCLE_ACTIONS, true)) {
+                    $lifecycleLogs[] = $log;
+                }
+            }
+            $latest = empty($lifecycleLogs) ? null : end($lifecycleLogs);
+            $deleteLog = $this->pickCurrentDeleteLog($latest);
+            $deleterText = $this->formatRecycleDeleterText(
+                $apply['deleted_by'] ?? null,
+                $this->loadRecycleDeleterMap([$apply['deleted_by'] ?? 0]),
+                $deleteLog
+            );
+            $deletedAt = trim((string)($apply['deleted_at'] ?? ''));
+            $target = $this->resolveRestoreTarget($status);
+            $orderLink = $this->buildLinkedOrderState($data['order_link_state'] ?? self::ORDER_LINK_UNKNOWN);
+            $orderLimit = $this->buildRestoreOrderLimitText($orderLink);
+
+            $snapshotAbnormal = false;
+            if ($status !== 0) {
+                try {
+                    $this->assertRejectedEditSubmitSnapshotGate($applyId, (int)($apply['approval_round'] ?? 0), $apply);
+                } catch (\Throwable $e) {
+                    $snapshotAbnormal = true;
+                }
+            }
+
+            $notice = '该发货申请已删除，当前为回收只读详情。删除人：' . $deleterText
+                . '，删除时间：' . ($deletedAt !== '' ? $deletedAt : '-')
+                . '。恢复后将回到' . $target['text'] . '。';
+            $notice .= $orderLimit !== '' ? $orderLimit . '。' : '关联订单正常，恢复后由原合法办理人按原规则继续办理。';
+            if ($snapshotAbnormal) {
+                $notice .= '本轮提交快照缺失或异常，恢复后仍不能编辑或再次提交。';
+            }
+            if ($deleteLog === null) {
+                $notice .= '未找到本次删除对应的审计日志，删除信息以申请记录为准。';
+            }
+
+            $logs = array_merge((array)$data['approval_logs'], $this->formatRecycleLifecycleLogsForView($lifecycleLogs));
+            usort($logs, function ($a, $b) {
+                return (int)$a['id'] <=> (int)$b['id'];
+            });
+            $data['approval_logs'] = $logs;
+
+            $data['can_approve'] = false;
+            $data['approval_task_id'] = 0;
+            $data['approval_type'] = 0;
+            $data['approval_action_label'] = '';
+            if ($status === 0) {
+                unset($data['approval_round']);
+            } else {
+                $data['approval_round'] = 0;
+            }
+            $data['is_recycle_view'] = true;
+            $data['order_link_notice'] = $notice;
+            $data['recycle_info'] = [
+                'deleted_by_text' => $deleterText,
+                'deleted_at' => $deletedAt,
+                'restore_target' => $target['target'],
+                'restore_target_text' => $target['text'],
+                'restore_limit_text' => $orderLimit,
+                'snapshot_abnormal' => $snapshotAbnormal,
+            ];
+            return ['code' => 0, 'msg' => '获取成功', 'data' => $data];
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('detail', get_class($e));
+            return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
+        }
+    }
+
+    /**
+     * 回收详情中的删除 / 恢复历史：只提取白名单字段
+     *
+     * @param array $logs
+     * @return array
+     */
+    protected function formatRecycleLifecycleLogsForView(array $logs)
+    {
+        $pick = function (array $src, $key, $max = 100) {
+            $v = $src[$key] ?? null;
+            if (!is_string($v) && !is_int($v)) {
+                return '';
+            }
+            return mb_substr(trim((string)$v), 0, $max, 'UTF-8');
+        };
+        $rows = [];
+        foreach ($logs as $log) {
+            $action = trim((string)($log['action'] ?? ''));
+            $decoded = json_decode(trim((string)($log['opinion'] ?? '')), true);
+            $decoded = is_array($decoded) ? $decoded : [];
+
+            if ($action === self::RESTORE_APPLY_AUDIT_ACTION) {
+                $actionText = '恢复申请';
+                $prevBy = $pick($decoded, 'prev_deleted_by_name');
+                if ($prevBy === '') {
+                    $prevById = (int)$pick($decoded, 'prev_deleted_by');
+                    $prevBy = $prevById > 0 ? '账号#' . $prevById : '未知';
+                }
+                $prevAt = $pick($decoded, 'prev_deleted_at', 19);
+                $text = '已恢复；原删除人：' . $prevBy . '；原删除时间：' . ($prevAt !== '' ? $prevAt : '-');
+            } elseif ($action === 'delete_draft' || $action === self::DELETE_REJECTED_AUDIT_ACTION) {
+                $actionText = $action === 'delete_draft' ? '删除草稿' : '删除审核失败申请';
+                $reason = $pick($decoded, 'delete_reason', self::DELETE_REJECTED_REASON_MAX);
+                $text = $reason !== '' ? '删除原因：' . $reason : '已移入发货申请回收';
+            } else {
+                continue;
+            }
+
+            $before = isset($log['before_status']) && $log['before_status'] !== '' ? (int)$log['before_status'] : null;
+            $after = isset($log['after_status']) && $log['after_status'] !== '' ? (int)$log['after_status'] : null;
+            $rows[] = [
+                'id' => (int)($log['id'] ?? 0),
+                'action' => $action,
+                'action_text' => $actionText,
+                'operator_name' => trim((string)($log['operator_name'] ?? '')),
+                'operator_role' => trim((string)($log['operator_role'] ?? '')),
+                'before_status' => $before,
+                'after_status' => $after,
+                'before_status_text' => $before === null ? '' : $this->mapApplyStatusText($before),
+                'after_status_text' => $after === null ? '' : $this->mapApplyStatusText($after),
+                'opinion_text' => $text,
+                'create_time' => trim((string)($log['create_time'] ?? '')),
+            ];
+        }
+        return $rows;
+    }
+
+    /**
+     * 恢复已删除的草稿 / 审核失败申请。
+     * 事务内只锁申请主表主键行，不锁订单，避免与“订单→申请”锁序反向。
+     *
+     * @param mixed $applyId
+     * @param mixed $recycleVersion
+     * @return array{code:int,msg:string,data:array}
+     */
+    public function restoreRecycledApply($applyId, $recycleVersion)
+    {
+        $admin = $this->resolveRecycleApplyAdmin();
+        if ($admin === null) {
+            return $this->buildRestoreApplyFailResult(self::RECYCLE_DENY_MSG, 'forbidden');
+        }
+        $adminId = (int)$admin['admin_id'];
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, '申请ID无效');
+        } catch (Exception $e) {
+            return $this->buildRestoreApplyFailResult('申请ID无效', 'invalid_param');
+        }
+        if (!$this->isValidRecycleVersionFormat($recycleVersion)) {
+            return $this->buildRestoreApplyFailResult('删除版本无效，请刷新后重试', 'invalid_param');
+        }
+
+        try {
+            $this->beginRestoreApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('restore.begin', get_class($e));
+            return $this->buildRestoreApplyFailResult(self::RESTORE_APPLY_FAIL_MSG, 'failed');
+        }
+
+        $reject = null;
+        try {
+            // 事务内第一条语句必须是申请行锁，之后的普通读取才建立在拿锁之后的快照上
+            $apply = $this->findRestoreApplyForUpdate($applyId);
+            $lockedAdmin = $this->loadRecycleApplyAdmin();
+            if ($lockedAdmin === null || (int)$lockedAdmin['admin_id'] !== $adminId) {
+                $reject = [self::RECYCLE_DENY_MSG, 'forbidden'];
+            } elseif (empty($apply) || !is_array($apply)) {
+                $reject = ['发货申请不存在', 'not_found'];
+            } else {
+                $state = $this->classifyRecycleApplyState($apply);
+                if ($state === 'not_in_recycle') {
+                    $reject = [self::RECYCLE_STALE_MSG, 'not_in_recycle'];
+                } elseif ($state !== 'ok') {
+                    $reject = [self::RECYCLE_NOT_RECYCLABLE_MSG, 'not_recyclable'];
+                }
+            }
+
+            $lifecycle = null;
+            if ($reject === null) {
+                $lifecycle = $this->findLatestRecycleLifecycleLog($applyId);
+                $currentVersion = $this->computeRecycleVersion($apply, $lifecycle ? (int)$lifecycle['id'] : 0);
+                if (!hash_equals($currentVersion, $recycleVersion)) {
+                    $reject = [self::RECYCLE_STALE_VERSION_MSG, 'stale_version'];
+                }
+            }
+
+            if ($reject !== null) {
+                $this->safeRollbackRestoreApplyTransaction();
+                return $this->buildRestoreApplyFailResult($reject[0], $reject[1]);
+            }
+
+            $status = (int)$apply['status'];
+            $round = (int)($apply['approval_round'] ?? 0);
+            $applyNo = trim((string)($apply['apply_no'] ?? ''));
+            $orderId = $apply['order_id'] ?? 0;
+            $prevDeletedBy = isset($apply['deleted_by']) && $apply['deleted_by'] !== '' ? (int)$apply['deleted_by'] : null;
+            $prevDeletedAt = isset($apply['deleted_at']) && $apply['deleted_at'] !== '' ? (string)$apply['deleted_at'] : null;
+            $prevUpdateTime = isset($apply['update_time']) && $apply['update_time'] !== '' ? (string)$apply['update_time'] : null;
+            $deleteLog = $this->pickCurrentDeleteLog($lifecycle);
+            $restoredAt = $this->currentRestoreApplyTime();
+
+            $prevDeletedByName = '';
+            if ($prevDeletedBy !== null && $prevDeletedBy > 0) {
+                if ($deleteLog !== null && (int)($deleteLog['operator_id'] ?? 0) === $prevDeletedBy) {
+                    $prevDeletedByName = trim((string)($deleteLog['operator_name'] ?? ''));
+                }
+                if ($prevDeletedByName === '') {
+                    $deleter = $this->queryRecycleAdminRow($prevDeletedBy);
+                    $prevDeletedByName = $deleter ? trim((string)($deleter['username'] ?? '')) : '';
+                }
+            }
+
+            $opinionJson = $this->encodeRestoreApplyOpinion([
+                'apply_no' => $applyNo,
+                'original_applicant_id' => (int)($apply['applicant_id'] ?? 0),
+                'operator_admin_id' => $adminId,
+                'before_status' => $status,
+                'after_status' => $status,
+                'current_stage' => (int)($apply['current_stage'] ?? 0),
+                'approval_round' => $round,
+                'prev_deleted_by' => $prevDeletedBy,
+                'prev_deleted_by_name' => $prevDeletedByName,
+                'prev_deleted_at' => $prevDeletedAt,
+                'prev_delete_log_id' => $deleteLog ? (int)$deleteLog['id'] : 0,
+                'lifecycle_log_id' => $lifecycle ? (int)$lifecycle['id'] : 0,
+                'prev_update_time' => $prevUpdateTime,
+                'restored_at' => $restoredAt,
+                'is_deleted_before' => 1,
+                'is_deleted_after' => 0,
+                'recycle_version_prefix' => substr($currentVersion, 0, 16),
+            ]);
+
+            $affected = $this->updateRestoreApplyRow($applyId, $status, $round, $restoredAt);
+            if ($affected !== 1) {
+                throw new \RuntimeException('restore_update_affected');
+            }
+
+            $operatorName = trim((string)$lockedAdmin['username']);
+            if ($operatorName === '') {
+                $operatorName = 'admin#' . $adminId;
+            }
+            $logId = $this->insertRestoreApplyAuditLog([
+                'shipping_apply_id' => $applyId,
+                'task_id' => null,
+                'operator_id' => $adminId,
+                'operator_name' => mb_substr($operatorName, 0, 100, 'UTF-8'),
+                'operator_role' => 'system_admin',
+                'action' => self::RESTORE_APPLY_AUDIT_ACTION,
+                'before_status' => $status,
+                'after_status' => $status,
+                'opinion' => $opinionJson,
+                'create_time' => $restoredAt,
+            ]);
+            if ($logId <= 0) {
+                throw new \RuntimeException('restore_audit_insert');
+            }
+        } catch (\Throwable $e) {
+            $this->safeRollbackRestoreApplyTransaction();
+            $this->writeRecycleAppLog('restore', 'apply_id=' . $applyId . ' ' . get_class($e));
+            return $this->buildRestoreApplyFailResult(self::RESTORE_APPLY_FAIL_MSG, 'failed');
+        }
+
+        try {
+            $this->commitRestoreApplyTransaction();
+        } catch (\Throwable $commitErr) {
+            // COMMIT 结果不确定：不同连接复查、不重试、不以回滚结果推断
+            $this->writeRecycleAppLog('restore.commit_uncertain', 'apply_id=' . $applyId . ' ' . get_class($commitErr));
+            return [
+                'code' => -200,
+                'msg' => '恢复结果待确认，请刷新列表核验，勿重复操作',
+                'data' => [
+                    'apply_id' => $applyId,
+                    'reason' => 'result_uncertain',
+                    'result_uncertain' => true,
+                ],
+            ];
+        }
+
+        // 已提交成功：后续补充信息失败不得改变成功结果
+        $target = $this->resolveRestoreTarget($status);
+        try {
+            $orderLink = $this->loadLinkedOrderState($orderId);
+        } catch (\Throwable $e) {
+            $orderLink = $this->buildLinkedOrderState(self::ORDER_LINK_UNKNOWN);
+        }
+        $limitText = $this->buildRestoreOrderLimitText($orderLink);
+        $msg = '发货申请已恢复至' . $target['text'];
+        if ($limitText !== '') {
+            $msg .= '。' . $limitText;
+        }
+        return [
+            'code' => 0,
+            'msg' => $msg,
+            'data' => [
+                'apply_id' => $applyId,
+                'apply_no' => $applyNo,
+                'status' => $status,
+                'is_deleted' => 0,
+                'restore_target' => $target['target'],
+                'restore_target_text' => $target['text'],
+                'order_link_state' => $orderLink['state'],
+                'order_link_state_text' => $orderLink['text'],
+                'restore_limit_text' => $limitText,
+                'result_uncertain' => false,
+            ],
+        ];
+    }
+
+    /**
+     * @param array $payload
+     * @return string
+     * @throws \RuntimeException
+     */
+    protected function encodeRestoreApplyOpinion(array $payload)
+    {
+        $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
+        if (!is_string($json) || $json === '') {
+            throw new \RuntimeException('restore_audit_encode');
+        }
+        if (strlen($json) > self::APPROVAL_LOG_OPINION_MAX
+            || mb_strlen($json, 'UTF-8') > self::APPROVAL_LOG_OPINION_MAX
+        ) {
+            throw new \RuntimeException('restore_audit_too_long');
+        }
+        return $json;
+    }
+
+    /**
+     * @param string $msg
+     * @param string $reason
+     * @return array
+     */
+    protected function buildRestoreApplyFailResult($msg, $reason)
+    {
+        return [
+            'code' => -200,
+            'msg' => (string)$msg,
+            'data' => ['reason' => (string)$reason, 'result_uncertain' => false],
+        ];
+    }
+
+    /**
+     * @return string
+     */
+    protected function currentRestoreApplyTime()
+    {
+        return date('Y-m-d H:i:s');
+    }
+
+    /**
+     * @return void
+     */
+    protected function beginRestoreApplyTransaction()
+    {
+        $pdo = Db::connect()->getConnection()->getPdo();
+        if ($pdo && $pdo->inTransaction()) {
+            // 外层事务可能已建立旧快照，拒绝嵌套执行
+            throw new \RuntimeException('restore_nested_transaction');
+        }
+        // 预热表结构缓存，保证事务内第一条语句是申请行锁
+        Db::name('crm_shipping_apply')->getFieldsType();
+        Db::startTrans();
+    }
+
+    /**
+     * @return void
+     */
+    protected function commitRestoreApplyTransaction()
+    {
+        Db::commit();
+    }
+
+    /**
+     * @return void
+     */
+    protected function rollbackRestoreApplyTransaction()
+    {
+        Db::rollback();
+    }
+
+    /**
+     * @return void
+     */
+    protected function safeRollbackRestoreApplyTransaction()
+    {
+        try {
+            $this->rollbackRestoreApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeRecycleAppLog('restore.rollback', get_class($e));
+        }
+    }
+
+    /**
+     * @param int $applyId
+     * @return array|null
+     */
+    protected function findRestoreApplyForUpdate($applyId)
+    {
+        $row = Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->lock(true)
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * 锁内读取最近生命周期日志；查询异常上抛，由调用方回滚
+     *
+     * @param int $applyId
+     * @return array|null
+     */
+    protected function findLatestRecycleLifecycleLog($applyId)
+    {
+        $row = Db::name('crm_shipping_approval_log')
+            ->where('shipping_apply_id', (int)$applyId)
+            ->whereIn('action', self::RECYCLE_LIFECYCLE_ACTIONS)
+            ->field('id,shipping_apply_id,operator_id,operator_name,action,create_time')
+            ->order('id', 'desc')
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * 条件撤销软删除；只改删除字段与 update_time
+     *
+     * @param int $applyId
+     * @param int $status
+     * @param int $round
+     * @param string $restoredAt
+     * @return int
+     */
+    protected function updateRestoreApplyRow($applyId, $status, $round, $restoredAt)
+    {
+        return (int)Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->where('is_deleted', 1)
+            ->where('status', (int)$status)
+            ->where('approval_round', (int)$round)
+            ->update([
+                'is_deleted' => 0,
+                'deleted_by' => null,
+                'deleted_at' => null,
+                'update_time' => (string)$restoredAt,
+            ]);
+    }
+
+    /**
+     * @param array $row
+     * @return int
+     */
+    protected function insertRestoreApplyAuditLog(array $row)
+    {
+        return (int)Db::name('crm_shipping_approval_log')->insertGetId($row);
+    }
+
+    // -------------------------------------------------------------------------
     // M4-2C-2B-2C-2：审核失败申请编辑读取 / 独立保存（不放宽 saveDraft；不触发再提）
     // -------------------------------------------------------------------------
 
@@ -12244,6 +13339,24 @@ class ShippingApplyService
             return ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
         }
 
+        return $this->assembleFormalDetailForView($apply, $viewerId, $access, $readonlyLink, true);
+    }
+
+    /**
+     * 正式申请详情组装（仅限调用方完成独立鉴权后使用）
+     *
+     * @param array $apply
+     * @param int $viewerId
+     * @param array $access
+     * @param bool $readonlyLink
+     * @param bool $enableApproval false 时不计算审批上下文
+     * @param array|null $rawLogs 输出原始日志，供回收详情合并生命周期历史
+     * @return array
+     */
+    protected function assembleFormalDetailForView(array $apply, $viewerId, array $access, $readonlyLink = false, $enableApproval = true, &$rawLogs = null)
+    {
+        $applyId = (int)$apply['id'];
+        $applyStatus = (int)($apply['status'] ?? -1);
         $viewerRole = (string)($access['role'] ?? '');
         $canViewAllPurchase = !empty($access['can_view_all_purchase']);
         $viewerManagerId = (int)($access['viewer_manager_id'] ?? 0);
@@ -12287,10 +13400,13 @@ class ShippingApplyService
 
         $progress = $this->buildApprovalProgress($apply, $tasks);
         $logRows = $this->formatApprovalLogsForView($logs, $viewerRole);
+        $rawLogs = $logs;
         // 可审上下文与 viewer_role 分开计算；仅用于详情按钮展示，写权限仍由 decideApply 校验
-        $approvalAction = $this->resolveViewerApprovalActionContext($apply, $viewerId, $tasks);
+        $approvalAction = $enableApproval === true
+            ? $this->resolveViewerApprovalActionContext($apply, $viewerId, $tasks)
+            : [];
         $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
-        if ($readonlyLink || $orderLink['state'] !== self::ORDER_LINK_NORMAL) {
+        if ($enableApproval !== true || $readonlyLink || $orderLink['state'] !== self::ORDER_LINK_NORMAL) {
             $approvalAction = [
                 'can_approve' => false,
                 'approval_task_id' => 0,
@@ -12383,7 +13499,27 @@ class ShippingApplyService
             if (!$this->canViewDraftDetail($apply, $admin)) {
                 return ['code' => -200, 'msg' => self::APPLY_VIEW_DENY_MSG, 'data' => []];
             }
+        } catch (\Throwable $e) {
+            if (class_exists('\\think\\facade\\Log')) {
+                \think\facade\Log::write('[ShippingApplyService::buildDraftDetailForView] ' . $e->getMessage(), 'error');
+            }
+            return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
+        }
 
+        return $this->assembleDraftDetailForView($apply, (int)$admin['admin_id']);
+    }
+
+    /**
+     * 草稿详情组装（仅限调用方完成独立鉴权后使用）
+     *
+     * @param array $apply
+     * @param int $viewerId
+     * @param array|null $rawLogs 输出原始日志，供回收详情合并生命周期历史
+     * @return array
+     */
+    protected function assembleDraftDetailForView(array $apply, $viewerId, &$rawLogs = null)
+    {
+        try {
             $applyId = (int)$apply['id'];
             $items = (array)Db::name('crm_shipping_apply_item')
                 ->where('shipping_apply_id', $applyId)
@@ -12404,7 +13540,8 @@ class ShippingApplyService
             return ['code' => -200, 'msg' => '详情加载失败，请稍后重试', 'data' => []];
         }
 
-        $viewerRole = (int)($apply['applicant_id'] ?? 0) === (int)$admin['admin_id'] ? 'applicant' : 'super_admin';
+        $rawLogs = $logs;
+        $viewerRole = (int)($apply['applicant_id'] ?? 0) === (int)$viewerId ? 'applicant' : 'super_admin';
         // 草稿编辑页已向申请人与超管展示采购价，只读分支沿用同一范围
         $itemRows = $this->formatApplyItemsForView($items, $viewerRole, true, 0);
         $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
@@ -13041,6 +14178,7 @@ class ShippingApplyService
                 || $action === 'submit_finance_cc_anomaly'
                 || $action === 'delete_draft'
                 || $action === self::DELETE_REJECTED_AUDIT_ACTION
+                || $action === self::RESTORE_APPLY_AUDIT_ACTION
             ) {
                 continue;
             }

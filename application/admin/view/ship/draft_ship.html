@@ -270,6 +270,11 @@ layui.use(['table', 'form', 'layer'], function () {
         tableIns.reload(opts);
     }
 
+    /** 供发货申请回收页恢复草稿后刷新列表 */
+    window.refreshDraftShipList = function () {
+        reloadTable(false);
+    };
+
     function getCurrentPage() {
         var cfg = tableIns && tableIns.config ? tableIns.config : {};
         var page = cfg.page;
