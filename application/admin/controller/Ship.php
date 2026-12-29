@@ -66,6 +66,12 @@ class Ship extends Common
     /** 发货申请手动冻结／解冻 CSRF Token 长度 */
     const FREEZE_CSRF_TOKEN_HEX_LEN = 64;
 
+    /** 发货申请受控取消 CSRF：Session 键（与冻结、恢复、删除、审批严格分离） */
+    const CANCEL_CSRF_SESSION_KEY = 'ship_cancel_csrf';
+
+    /** 发货申请受控取消 CSRF Token 长度 */
+    const CANCEL_CSRF_TOKEN_HEX_LEN = 64;
+
     /**
      * @return ShippingConfigService
      */
@@ -569,6 +575,7 @@ class Ship extends Common
         $data['is_recycle_view'] = true;
         $data['can_freeze'] = 0;
         $data['can_unfreeze'] = 0;
+        $data['can_cancel'] = 0;
 
         $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
         $this->assign('applyId', $applyId);
@@ -577,6 +584,8 @@ class Ship extends Common
         $this->assign('freezeCsrfTokenJson', json_encode(''));
         $this->assign('freezeUrlJson', json_encode(''));
         $this->assign('unfreezeUrlJson', json_encode(''));
+        $this->assign('cancelCsrfTokenJson', json_encode(''));
+        $this->assign('cancelUrlJson', json_encode(''));
 
         return $this->fetch('ship/apply_detail');
     }
@@ -1239,6 +1248,27 @@ class Ship extends Common
             $data['can_unfreeze'] = 0;
         }
 
+        // readonly=1 只收紧审批等办理按钮，不能据此关闭指定管理员的受控取消。
+        $cancelCsrfToken = '';
+        $cancelUrl = '';
+        $sessionAidForCancel = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($sessionAidForCancel > 0
+            && $this->getShippingApplyService()->isDesignatedCancelApplyAdmin($sessionAidForCancel)
+            && (int)($data['can_cancel'] ?? 0) > 0
+            && empty($data['is_recycle_view'])
+        ) {
+            try {
+                $cancelCsrfToken = $this->ensureCancelCsrfToken($sessionAidForCancel);
+                $cancelUrl = (string)url('Ship/cancelApply');
+            } catch (\Throwable $e) {
+                $cancelCsrfToken = '';
+                $cancelUrl = '';
+                $data['can_cancel'] = 0;
+            }
+        } else {
+            $data['can_cancel'] = 0;
+        }
+
         $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
         $this->assign('applyId', $applyId);
         $this->assign('decideCsrfTokenJson', json_encode((string)$decideCsrfToken, JSON_UNESCAPED_SLASHES));
@@ -1246,8 +1276,74 @@ class Ship extends Common
         $this->assign('freezeCsrfTokenJson', json_encode((string)$freezeCsrfToken, JSON_UNESCAPED_SLASHES));
         $this->assign('freezeUrlJson', json_encode((string)$freezeUrl, JSON_UNESCAPED_SLASHES));
         $this->assign('unfreezeUrlJson', json_encode((string)$unfreezeUrl, JSON_UNESCAPED_SLASHES));
+        $this->assign('cancelCsrfTokenJson', json_encode((string)$cancelCsrfToken, JSON_UNESCAPED_SLASHES));
+        $this->assign('cancelUrlJson', json_encode((string)$cancelUrl, JSON_UNESCAPED_SLASHES));
 
         return $this->fetch('ship/apply_detail');
+    }
+
+    /**
+     * 管理员受控取消（仅 POST；独立 CSRF；仅启用的 admin_id=1）
+     *
+     * @return \think\response\Json
+     */
+    public function cancelApply()
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'POST') {
+            return json(['code' => -200, 'msg' => '仅支持 POST 提交', 'data' => ['reason' => 'invalid_method']]);
+        }
+
+        $service = $this->getShippingApplyService();
+        $aidRaw = $this->getSubmitSessionAid();
+        $aid = $this->normalizeSubmitSessionAid($aidRaw);
+        if ($aid <= 0) {
+            return json([
+                'code' => -200,
+                'msg' => ($aidRaw === null || $aidRaw === '' || $aidRaw === false) ? '请先登录' : '登录状态无效',
+                'data' => ['reason' => 'forbidden'],
+            ]);
+        }
+        if (!$service->isDesignatedCancelApplyAdmin($aid)) {
+            return json(['code' => -200, 'msg' => ShippingApplyService::CANCEL_DENY_MSG, 'data' => ['reason' => 'forbidden']]);
+        }
+
+        $params = $this->request->post(false);
+        $params = is_array($params) ? $params : [];
+        $csrfCheck = $this->validateCancelCsrfToken(
+            array_key_exists('csrf_token', $params) ? $params['csrf_token'] : null,
+            $aid
+        );
+        if ($csrfCheck['ok'] !== true) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg'], 'data' => ['reason' => 'csrf']]);
+        }
+
+        $applyId = $this->parseDecidePositiveInt(array_key_exists('apply_id', $params) ? $params['apply_id'] : null);
+        if ($applyId <= 0) {
+            return json(['code' => -200, 'msg' => '申请ID无效', 'data' => ['reason' => 'invalid_param']]);
+        }
+        $reason = array_key_exists('cancel_reason', $params) ? $params['cancel_reason'] : '';
+        $expectedSeq = array_key_exists('expected_freeze_seq', $params) ? $params['expected_freeze_seq'] : null;
+        $offlineConfirmed = array_key_exists('offline_unfulfilled_confirmed', $params)
+            ? $params['offline_unfulfilled_confirmed'] : null;
+
+        try {
+            $result = $service->cancelApply($applyId, $reason, $expectedSeq, $offlineConfirmed);
+            if (is_array($result)) {
+                return json($result);
+            }
+        } catch (\Throwable $e) {
+            try {
+                if (class_exists('\\think\\facade\\Log')) {
+                    \think\facade\Log::write('[Ship::cancelApply] apply_id=' . $applyId . ' ' . get_class($e), 'error');
+                }
+            } catch (\Throwable $ignore) {
+            }
+        }
+        return json([
+            'code' => -200,
+            'msg' => '取消结果待确认，请刷新后核验，勿重复操作',
+            'data' => ['apply_id' => $applyId, 'reason' => 'result_uncertain', 'result_uncertain' => true],
+        ]);
     }
 
     /**
@@ -2558,6 +2654,111 @@ class Ship extends Common
         if (!is_array($record)
             || !isset($record['aid'], $record['token'])
             || !$this->isValidFreezeCsrfTokenFormat($record['token'])
+        ) {
+            return $fail;
+        }
+
+        if ((int)$record['aid'] !== $aid) {
+            return ['ok' => false, 'msg' => '登录身份已变化，请刷新页面后重试'];
+        }
+
+        if (!hash_equals((string)$record['token'], $raw)) {
+            return $fail;
+        }
+
+        return ['ok' => true, 'msg' => ''];
+    }
+
+    // -------------------------------------------------------------------------
+    // 发货申请受控取消独立 CSRF（Session 键 ship_cancel_csrf）
+    // -------------------------------------------------------------------------
+
+    /**
+     * @return mixed
+     */
+    protected function getCancelCsrfSessionRecord()
+    {
+        return session(self::CANCEL_CSRF_SESSION_KEY);
+    }
+
+    /**
+     * @param array $record
+     * @return void
+     */
+    protected function setCancelCsrfSessionRecord(array $record)
+    {
+        session(self::CANCEL_CSRF_SESSION_KEY, $record);
+    }
+
+    /**
+     * @param mixed $token
+     * @return bool
+     */
+    protected function isValidCancelCsrfTokenFormat($token)
+    {
+        return is_string($token)
+            && strlen($token) === self::CANCEL_CSRF_TOKEN_HEX_LEN
+            && preg_match('/^[a-fA-F0-9]{' . self::CANCEL_CSRF_TOKEN_HEX_LEN . '}$/D', $token) === 1;
+    }
+
+    /**
+     * @param int $aid
+     * @return string
+     * @throws \RuntimeException
+     */
+    protected function ensureCancelCsrfToken($aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            throw new \RuntimeException('登录状态无效');
+        }
+
+        $record = $this->getCancelCsrfSessionRecord();
+        if (is_array($record)
+            && isset($record['aid'], $record['token'])
+            && (int)$record['aid'] === $aid
+            && $this->isValidCancelCsrfTokenFormat($record['token'])
+        ) {
+            return (string)$record['token'];
+        }
+
+        try {
+            $token = bin2hex(random_bytes(32));
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+        if (!$this->isValidCancelCsrfTokenFormat($token)) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+
+        $this->setCancelCsrfSessionRecord([
+            'aid'   => $aid,
+            'token' => $token,
+        ]);
+
+        return $token;
+    }
+
+    /**
+     * @param mixed $raw
+     * @param int   $aid
+     * @return array{ok:bool,msg:string}
+     */
+    protected function validateCancelCsrfToken($raw, $aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            return ['ok' => false, 'msg' => '登录状态无效'];
+        }
+        $fail = ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        if (!$this->isValidCancelCsrfTokenFormat($raw)) {
+            return $fail;
+        }
+
+        $record = $this->getCancelCsrfSessionRecord();
+        if (!is_array($record)
+            || !isset($record['aid'], $record['token'])
+            || !$this->isValidCancelCsrfTokenFormat($record['token'])
         ) {
             return $fail;
         }

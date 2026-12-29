@@ -152,6 +152,42 @@
         resize: vertical;
         margin-top: 8px;
     }
+    .apply-detail-cancel-notice {
+        margin-bottom: 12px;
+        padding: 10px 14px;
+        line-height: 22px;
+        color: #7a1f1f;
+        background: #fff4f0;
+        border: 1px solid #efc2b8;
+        border-radius: 2px;
+        white-space: pre-wrap;
+        word-break: break-all;
+    }
+    .apply-detail-cancel-actions {
+        margin-top: 8px;
+        padding: 12px 0 4px;
+        text-align: center;
+        border-top: 1px solid #e6e6e6;
+    }
+    .apply-detail-cancel-actions .layui-btn {
+        margin: 0 6px;
+        min-width: 110px;
+    }
+    .apply-detail-cancel-box {
+        padding: 12px 16px 4px;
+        line-height: 22px;
+    }
+    .apply-detail-cancel-box textarea {
+        width: 100%;
+        min-height: 90px;
+        box-sizing: border-box;
+        resize: vertical;
+        margin-top: 8px;
+    }
+    .apply-detail-cancel-check {
+        margin-top: 10px;
+        line-height: 22px;
+    }
     .apply-detail-reject-hint {
         color: #999;
         font-size: 12px;
@@ -167,6 +203,7 @@
 
     <div class="apply-detail-order-notice" id="sec-order-notice" style="display:none;"></div>
     <div class="apply-detail-freeze-notice" id="sec-freeze-notice" style="display:none;"></div>
+    <div class="apply-detail-cancel-notice" id="sec-cancel-notice" style="display:none;"></div>
 
     <div class="layui-card">
         <div class="layui-card-header">基本信息</div>
@@ -242,6 +279,10 @@
         <button type="button" class="layui-btn layui-btn-warm" id="btn-freeze-apply">手动冻结</button>
         <button type="button" class="layui-btn layui-btn-normal" id="btn-unfreeze-apply">解除冻结</button>
     </div>
+
+    <div class="apply-detail-cancel-actions" id="sec-cancel-actions" style="display:none;">
+        <button type="button" class="layui-btn layui-btn-danger" id="btn-cancel-apply">受控取消</button>
+    </div>
 </div>
 
 {include file="common/foot"/}
@@ -266,6 +307,8 @@ layui.use(['layer'], function () {
     var pageFreezeCsrfToken = {$freezeCsrfTokenJson|default='""'|raw};
     var pageFreezeUrl = {$freezeUrlJson|default='""'|raw};
     var pageUnfreezeUrl = {$unfreezeUrlJson|default='""'|raw};
+    var pageCancelCsrfToken = {$cancelCsrfTokenJson|default='""'|raw};
+    var pageCancelUrl = {$cancelUrlJson|default='""'|raw};
     var pageApplyId = parseInt('{$applyId|default=0}', 10) || 0;
 
     function escapeHtml(str) {
@@ -342,6 +385,10 @@ layui.use(['layer'], function () {
     var freezeNotice = String(detailPayload.freeze_notice || '');
     if (freezeNotice) {
         $('#sec-freeze-notice').text(freezeNotice).show();
+    }
+    var cancelNotice = String(detailPayload.cancel_notice || '');
+    if (cancelNotice) {
+        $('#sec-cancel-notice').text(cancelNotice).show();
     }
     // 订单不可办理时打开的详情，刷新后仍保持只读
     if (orderLinkState !== 'normal' && !isDraftView && !isRecycleView && window.history && window.history.replaceState) {
@@ -939,6 +986,149 @@ layui.use(['layer'], function () {
             }
         } else {
             $('#btn-unfreeze-apply').hide();
+        }
+    }
+
+    var canCancel = !isRecycleView && applyStatus !== 60
+        && (detailPayload.can_cancel === 1 || detailPayload.can_cancel === true || detailPayload.can_cancel === '1');
+    var cancelSubmitting = false;
+    var cancelLayerIndex = null;
+    var cancelConfirmText = '请确认该申请尚未通过电话、微信或其他线下方式进入厂家履约。取消将释放数量占用，原申请不能继续办理。';
+
+    function reloadDetailAfterCancel() {
+        notifyRelatedListsRefresh();
+        try {
+            window.location.reload();
+        } catch (eCReload) {}
+    }
+
+    function postCancelAction() {
+        if (cancelSubmitting) {
+            return;
+        }
+        if (!pageCancelUrl || !pageCancelCsrfToken || pageApplyId <= 0) {
+            layer.msg('安全校验未就绪，请刷新页面后重试', { icon: 2 });
+            return;
+        }
+        var reason = $.trim($('#cancel-reason-input').val() || '');
+        if (!reason) {
+            layer.msg('请填写取消原因', { icon: 2 });
+            return;
+        }
+        if (reason.length > 200) {
+            layer.msg('取消原因不能超过200个字符', { icon: 2 });
+            return;
+        }
+        if (!$('#cancel-offline-confirm').prop('checked')) {
+            layer.msg(cancelConfirmText, { icon: 2, time: 3600 });
+            return;
+        }
+        cancelSubmitting = true;
+        $('#btn-cancel-apply').addClass('layui-btn-disabled').prop('disabled', true);
+        $.ajax({
+            url: pageCancelUrl,
+            type: 'POST',
+            dataType: 'text',
+            timeout: 60000,
+            data: {
+                apply_id: pageApplyId,
+                cancel_reason: reason,
+                expected_freeze_seq: freezeSeq,
+                offline_unfulfilled_confirmed: 1,
+                csrf_token: pageCancelCsrfToken
+            }
+        }).done(function (raw) {
+            var parsed = parseDecideResponse(raw);
+            if (!parsed.ok) {
+                layer.msg('请求结果未能确认，请刷新核对', { icon: 0, time: 3500 });
+                reloadDetailAfterCancel();
+                return;
+            }
+            var res = parsed.data || {};
+            var data = (res.data && typeof res.data === 'object') ? res.data : {};
+            var uncertain = data.result_uncertain === true || data.result_uncertain === 1 || data.result_uncertain === '1';
+            if (uncertain) {
+                layer.msg(safeErrorMsg(res.msg, '取消结果待确认，请刷新后核验'), { icon: 0, time: 3500 });
+                reloadDetailAfterCancel();
+                return;
+            }
+            if (parseInt(res.code, 10) === 0) {
+                layer.msg(safeErrorMsg(res.msg, '已受控取消'), { icon: 1, time: 1800 }, function () {
+                    reloadDetailAfterCancel();
+                });
+                return;
+            }
+            cancelSubmitting = false;
+            $('#btn-cancel-apply').removeClass('layui-btn-disabled').prop('disabled', false);
+            layer.msg(safeErrorMsg(res.msg, '取消失败，请刷新后核对'), { icon: 2, time: 3200 });
+        }).fail(function () {
+            layer.msg('请求结果未能确认，请刷新核对', { icon: 0, time: 3500 });
+            reloadDetailAfterCancel();
+        });
+    }
+
+    function openCancelDialog() {
+        if (cancelSubmitting || cancelLayerIndex != null) {
+            return;
+        }
+        var applyNo = apply.apply_no || '';
+        var consequence = '当前为首期范围：内部审批完成、尚未进入厂家履约的受控取消。'
+            + '取消将释放该申请数量占用，原申请不能继续办理，也不能通过解冻、订单恢复或申请回收重新办理。';
+        if (isFrozen) {
+            consequence += ' 该申请当前处于手动冻结。取消将结束申请，而非临时解除冻结。';
+        }
+        var formHtml = ''
+            + '<div class="apply-detail-cancel-box">'
+            + '<div>申请编号：' + escapeHtml(applyNo || '-') + '</div>'
+            + '<div>' + escapeHtml(consequence) + '</div>'
+            + '<div>' + escapeHtml(cancelConfirmText) + '</div>'
+            + '<textarea id="cancel-reason-input" class="layui-textarea" maxlength="200" placeholder="请填写取消原因（必填，1～200字）"></textarea>'
+            + '<label class="apply-detail-cancel-check"><input type="checkbox" id="cancel-offline-confirm" value="1"> '
+            + '我确认该申请尚未通过电话、微信或其他线下方式进入厂家履约（管理员声明，不是系统核验结果）</label>'
+            + '<div class="apply-detail-reject-hint">提交前将去除首尾空格；不会自动重试。</div>'
+            + '</div>';
+        cancelLayerIndex = layer.open({
+            type: 1,
+            title: '受控取消',
+            area: ['560px', '460px'],
+            shadeClose: false,
+            content: formHtml,
+            btn: ['确认', '取消'],
+            yes: function (index) {
+                if (cancelSubmitting) {
+                    return;
+                }
+                var reason = $.trim($('#cancel-reason-input').val() || '');
+                if (!reason) {
+                    layer.msg('请填写取消原因', { icon: 2 });
+                    return;
+                }
+                if (!$('#cancel-offline-confirm').prop('checked')) {
+                    layer.msg('请先勾选线下履约人工确认', { icon: 2 });
+                    return;
+                }
+                layer.confirm(cancelConfirmText + ' 确认对申请 ' + escapeHtml(applyNo || '') + ' 执行受控取消？', {
+                    icon: 3,
+                    title: '二次确认'
+                }, function (cIndex) {
+                    layer.close(cIndex);
+                    postCancelAction();
+                    try { layer.close(index); } catch (eCC) {}
+                });
+            },
+            end: function () {
+                cancelLayerIndex = null;
+            }
+        });
+    }
+
+    if (canCancel && pageCancelCsrfToken && pageCancelUrl && pageApplyId > 0) {
+        $('#sec-cancel-actions').show();
+        if (!window._shipCancelClickBound) {
+            window._shipCancelClickBound = 1;
+            $('#btn-cancel-apply').on('click', function () {
+                openCancelDialog();
+            });
         }
     }
 });

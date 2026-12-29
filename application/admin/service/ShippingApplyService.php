@@ -171,6 +171,19 @@ class ShippingApplyService
     }
 
     /**
+     * 发货申请受控取消：仅当前启用的 admin_id=1。
+     * 复用失败列表指定管理员严格口径，不因 username=admin / group_id=1 / 订单白名单放行。
+     *
+     * @param int $adminId 0 时取 Session aid
+     * @param array|null $adminMeta 可选已查身份（含 is_open）
+     * @return bool
+     */
+    public function isDesignatedCancelApplyAdmin($adminId = 0, $adminMeta = null)
+    {
+        return $this->isDesignatedFailedApplyAdmin($adminId, $adminMeta);
+    }
+
+    /**
      * 获取当前登录管理员信息
      *
      * @return array
@@ -6913,6 +6926,35 @@ class ShippingApplyService
     const ABNORMAL_FREEZE_HANDLE_MSG = '该申请存在异常冻结标记，暂不能办理，请联系管理员核对';
     const APPLY_FROZEN_APPROVE_MSG = '该申请已被管理员手动冻结，暂不可审批';
 
+    /** 首期允许受控取消的未删除申请状态 */
+    const CANCEL_APPLY_STATUSES = [50];
+
+    /** 受控取消后的终态 */
+    const CANCEL_APPLY_TARGET_STATUS = 60;
+
+    /** 受控取消原因最大字符数（去除首尾空白后） */
+    const CANCEL_REASON_MAX = 200;
+
+    const CANCEL_APPLY_AUDIT_ACTION = 'cancel_apply';
+    const CANCEL_DENY_MSG = '无权操作或记录不存在';
+    const CANCEL_FAIL_MSG = '取消失败，请稍后重试';
+    const CANCEL_STALE_MSG = '申请状态已变化，请刷新后重试';
+    const CANCEL_CONFIRM_REQUIRED_MSG = '请确认该申请尚未通过电话、微信或其他线下方式进入厂家履约';
+    const CANCEL_SCOPE_UNAVAILABLE_MSG = '当前无法确认首期受控取消资格，不能取消';
+    const CANCEL_FULFILLMENT_NOT_CONNECTED_MSG = '已检测到厂家履约相关结构，完整资格检查尚未接入，不能取消';
+
+    /**
+     * 首期资格范围码：内部审批完成、尚未进入厂家履约。
+     * 不等于已经核验现实中没有线下履约。
+     */
+    const CANCEL_SCOPE_PHASE1 = 'phase1_internal_approved_pre_fulfillment';
+
+    /**
+     * 未来完整履约资格检查是否已接入。
+     * 本轮必须保持 false；不得改成 true 假装完成检查。
+     */
+    const CANCEL_FULFILLMENT_FULL_CHECK_CONNECTED = false;
+
     /** 统一详情拒绝文案（无权限 / 不存在 / 已删 / 非正式申请统一） */
     const APPLY_VIEW_DENY_MSG = '无权查看或记录不存在';
 
@@ -13532,7 +13574,7 @@ class ShippingApplyService
                 'order_link_state' => $orderLink['state'],
                 'order_link_state_text' => $orderLink['text'],
                 'order_link_notice' => $orderLinkNotice,
-            ] + $freezeView,
+            ] + $freezeView + $this->buildApplyCancelViewFields($apply, $viewerId, $logs, $orderLink, false),
         ];
     }
 
@@ -14401,7 +14443,7 @@ class ShippingApplyService
         }
 
         // M4-2C-6-2：指定 admin 可只读查看全公司有效正式申请（含原失败 20/40）
-        // 查看权限本身不授予编辑 / 再提 / 审批 / 取消权；冻结／解冻由独立入口按指定管理员校验
+        // 查看权限本身不授予编辑 / 再提 / 审批 / 取消权；冻结／解冻／取消由独立入口按指定管理员校验
         // 审批按钮仍由 resolveViewerApprovalActionContext 独立判定
         if (in_array($status, self::ALL_FORMAL_APPLY_LIST_STATUSES, true)
             && (int)($apply['is_deleted'] ?? 0) === 0
@@ -14472,6 +14514,12 @@ class ShippingApplyService
             return [
                 'action_text' => '管理员已解除手动冻结',
                 'opinion_text' => $this->extractFreezeLogReasonText($opinionRaw, true),
+            ];
+        }
+        if ($action === self::CANCEL_APPLY_AUDIT_ACTION) {
+            return [
+                'action_text' => '管理员已受控取消',
+                'opinion_text' => $this->extractCancelLogReasonText($opinionRaw),
             ];
         }
         if ($action === self::REJECTED_EDIT_AUDIT_ACTION || $action === 'edit_rejected') {
@@ -17145,6 +17193,1197 @@ class ShippingApplyService
      * @return int
      */
     protected function insertFreezeApplyAuditLog(array $row)
+    {
+        return (int)Db::name('crm_shipping_approval_log')->insertGetId($row);
+    }
+
+    // -------------------------------------------------------------------------
+    // M4-2C-6-4：管理员受控取消
+    // -------------------------------------------------------------------------
+
+    /**
+     * 规划中的厂家履约相关表。探测使用明确清单，不做表名模糊匹配。
+     *
+     * @return string[]
+     */
+    protected function plannedFulfillmentTableNames()
+    {
+        return [
+            'crm_shipping_factory_bill',
+            'crm_shipping_factory_bill_item',
+            'crm_shipping_delivery',
+            'crm_shipping_delivery_item',
+            'crm_shipping_attachment',
+            'crm_supplier_admin',
+        ];
+    }
+
+    /**
+     * 规划中的厂家履约模块相对路径。出现即视为结构已接入。
+     *
+     * @return string[]
+     */
+    protected function plannedFulfillmentModuleRelativeFiles()
+    {
+        return [
+            'admin/service/ShippingFactoryBillService.php',
+            'admin/controller/ShippingFactoryBill.php',
+            'admin/service/ShippingDeliveryService.php',
+            'admin/controller/ShippingDelivery.php',
+            'admin/service/ShippingFactoryAcceptService.php',
+            'admin/controller/ShippingFactoryAccept.php',
+        ];
+    }
+
+    /**
+     * 规划中的厂家履约模块接入文件。路径无法可靠解析时抛出异常，不得返回空数组。
+     *
+     * @return string[]
+     */
+    protected function plannedFulfillmentModulePaths()
+    {
+        $resolved = $this->resolveCancelFulfillmentAppPaths();
+        if (empty($resolved['ok']) || empty($resolved['paths']) || !is_array($resolved['paths'])) {
+            throw new \RuntimeException('module_app_path_unresolved');
+        }
+        $paths = [];
+        foreach ($resolved['paths'] as $base) {
+            $this->assertCancelFulfillmentAppDirectories($base);
+            foreach ($this->plannedFulfillmentModuleRelativeFiles() as $rel) {
+                $full = $this->joinCancelFulfillmentPath($base, $rel);
+                if ($full === '') {
+                    throw new \RuntimeException('module_path_invalid');
+                }
+                $paths[] = $full;
+            }
+        }
+        if (empty($paths)) {
+            throw new \RuntimeException('module_paths_empty');
+        }
+        return $paths;
+    }
+
+    /**
+     * 读取 APP_PATH 常量。测试可覆盖；不读取 HTTP 参数。
+     *
+     * @return array{defined:bool,value:mixed}
+     */
+    protected function readDefinedCancelFulfillmentAppPath()
+    {
+        if (!defined('APP_PATH')) {
+            return ['defined' => false, 'value' => null];
+        }
+        return ['defined' => true, 'value' => APP_PATH];
+    }
+
+    /**
+     * ThinkPHP 5.1 应用目录。不读取 HTTP 参数。
+     *
+     * @return string
+     */
+    protected function readThinkCancelFulfillmentAppPath()
+    {
+        if (!class_exists('\\think\\Container')) {
+            return '';
+        }
+        try {
+            $app = \think\Container::get('app');
+        } catch (\Throwable $e) {
+            return '';
+        }
+        if (!is_object($app) || !method_exists($app, 'getAppPath')) {
+            return '';
+        }
+        try {
+            $path = $app->getAppPath();
+        } catch (\Throwable $e) {
+            return '';
+        }
+        return is_string($path) ? $path : '';
+    }
+
+    /**
+     * 以当前服务源码位置确定应用目录。
+     *
+     * @return string
+     */
+    protected function readSourceCancelFulfillmentAppPath()
+    {
+        $serviceDir = __DIR__;
+        $adminDir = dirname($serviceDir);
+        $appDir = dirname($adminDir);
+        if ($serviceDir === '' || $adminDir === '' || $appDir === '' || $appDir === $adminDir) {
+            return '';
+        }
+        $serviceName = basename(str_replace('\\', '/', $serviceDir));
+        $adminName = basename(str_replace('\\', '/', $adminDir));
+        if ($serviceName !== 'service' || $adminName !== 'admin') {
+            return '';
+        }
+        return $appDir;
+    }
+
+    /**
+     * 规范化应用根路径。空值、非法字符、无法 realpath 或不是目录时返回空字符串。
+     *
+     * @param mixed $raw
+     * @return string
+     */
+    protected function normalizeCancelFulfillmentAppPath($raw)
+    {
+        if (!is_string($raw)) {
+            return '';
+        }
+        $raw = trim($raw);
+        if ($raw === '' || strpos($raw, "\0") !== false) {
+            return '';
+        }
+        $normalized = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $raw);
+        $normalized = rtrim($normalized, DIRECTORY_SEPARATOR);
+        if ($normalized === '') {
+            return '';
+        }
+        $real = @realpath($normalized);
+        if ($real === false || $real === '' || !is_dir($real)) {
+            return '';
+        }
+        return rtrim(str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $real), DIRECTORY_SEPARATOR);
+    }
+
+    /**
+     * 解析履约模块探测使用的应用目录。失败时 ok=false，不得伪装成模块不存在。
+     *
+     * @return array{ok:bool,paths:string[],reason:string,source:string}
+     */
+    protected function resolveCancelFulfillmentAppPaths()
+    {
+        $const = $this->readDefinedCancelFulfillmentAppPath();
+        if (!is_array($const)) {
+            return ['ok' => false, 'paths' => [], 'reason' => 'app_path_unknown', 'source' => ''];
+        }
+        if (!empty($const['defined'])) {
+            $norm = $this->normalizeCancelFulfillmentAppPath(isset($const['value']) ? $const['value'] : null);
+            if ($norm === '') {
+                return ['ok' => false, 'paths' => [], 'reason' => 'app_path_invalid', 'source' => 'app_path_constant'];
+            }
+            return ['ok' => true, 'paths' => [$norm], 'reason' => '', 'source' => 'app_path_constant'];
+        }
+
+        $candidates = [];
+        $think = $this->normalizeCancelFulfillmentAppPath($this->readThinkCancelFulfillmentAppPath());
+        if ($think !== '') {
+            $candidates[$think] = 'think_app';
+        }
+        $source = $this->normalizeCancelFulfillmentAppPath($this->readSourceCancelFulfillmentAppPath());
+        if ($source !== '' && !isset($candidates[$source])) {
+            $candidates[$source] = 'source_dir';
+        }
+        if (empty($candidates)) {
+            return ['ok' => false, 'paths' => [], 'reason' => 'app_path_unresolved', 'source' => ''];
+        }
+        return [
+            'ok' => true,
+            'paths' => array_keys($candidates),
+            'reason' => '',
+            'source' => implode(',', array_values($candidates)),
+        ];
+    }
+
+    /**
+     * 拼接应用内相对路径。兼容 Windows / Linux 分隔符与尾部分隔符。
+     *
+     * @param mixed $base
+     * @param mixed $relative
+     * @return string
+     */
+    protected function joinCancelFulfillmentPath($base, $relative)
+    {
+        if (!is_string($base) || !is_string($relative)) {
+            return '';
+        }
+        $base = rtrim(str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $base), DIRECTORY_SEPARATOR);
+        $relative = str_replace(['/', '\\'], DIRECTORY_SEPARATOR, $relative);
+        $relative = ltrim($relative, DIRECTORY_SEPARATOR);
+        if ($base === '' || $relative === '' || strpos($base, "\0") !== false || strpos($relative, "\0") !== false) {
+            return '';
+        }
+        if ($relative === '..' || strpos($relative, '..' . DIRECTORY_SEPARATOR) === 0
+            || strpos($relative, DIRECTORY_SEPARATOR . '..' . DIRECTORY_SEPARATOR) !== false
+            || substr($relative, -3) === DIRECTORY_SEPARATOR . '..'
+        ) {
+            return '';
+        }
+        return $base . DIRECTORY_SEPARATOR . $relative;
+    }
+
+    /**
+     * 目录存在且可打开检查。权限不足或打开失败按不可检查处理。
+     *
+     * @param mixed $dir
+     * @return bool
+     */
+    protected function isCancelFulfillmentDirectoryCheckable($dir)
+    {
+        if (!is_string($dir) || $dir === '') {
+            return false;
+        }
+        clearstatcache(true, $dir);
+        if (!@is_dir($dir) || !@is_readable($dir)) {
+            return false;
+        }
+        $handle = @opendir($dir);
+        if ($handle === false) {
+            return false;
+        }
+        closedir($handle);
+        return true;
+    }
+
+    /**
+     * 核实应用根目录及 service / controller 目录有效且可检查。
+     *
+     * @param mixed $appPath
+     * @return void
+     */
+    protected function assertCancelFulfillmentAppDirectories($appPath)
+    {
+        $appPath = $this->normalizeCancelFulfillmentAppPath($appPath);
+        if ($appPath === '') {
+            throw new \RuntimeException('module_app_path_invalid');
+        }
+        $need = [
+            $appPath,
+            $this->joinCancelFulfillmentPath($appPath, 'admin/service'),
+            $this->joinCancelFulfillmentPath($appPath, 'admin/controller'),
+        ];
+        foreach ($need as $dir) {
+            if ($dir === '' || !$this->isCancelFulfillmentDirectoryCheckable($dir)) {
+                throw new \RuntimeException('module_dir_uncheckable');
+            }
+        }
+    }
+
+    /**
+     * 检查规划模块文件。路径无效或检查异常时抛出，不得返回 false 掩盖失败。
+     *
+     * @param mixed $path
+     * @return bool
+     */
+    protected function cancelFulfillmentModuleFileExists($path)
+    {
+        if (!is_string($path) || $path === '') {
+            throw new \RuntimeException('module_path_invalid');
+        }
+        clearstatcache(true, $path);
+        if (@is_file($path) || @file_exists($path)) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * 在已核实的应用目录中检查规划履约模块。失败抛异常；空数组仅表示确认未发现文件。
+     *
+     * @return string[]
+     */
+    protected function inspectPlannedFulfillmentModules()
+    {
+        $resolved = $this->resolveCancelFulfillmentAppPaths();
+        if (empty($resolved['ok']) || empty($resolved['paths']) || !is_array($resolved['paths'])) {
+            throw new \RuntimeException('module_app_path_unresolved');
+        }
+        $found = [];
+        foreach ($resolved['paths'] as $base) {
+            $this->assertCancelFulfillmentAppDirectories($base);
+            foreach ($this->plannedFulfillmentModuleRelativeFiles() as $rel) {
+                $full = $this->joinCancelFulfillmentPath($base, $rel);
+                if ($full === '') {
+                    throw new \RuntimeException('module_path_invalid');
+                }
+                if ($this->cancelFulfillmentModuleFileExists($full)) {
+                    $found[] = $rel;
+                }
+            }
+        }
+        return array_values(array_unique($found));
+    }
+
+    /**
+     * 集中探测履约结构。失败、权限不足、未知结果一律拒绝。
+     *
+     * @return array{ok:bool,phase1_allowed:bool,scope:string,reason:string,found_tables:array,found_modules:array}
+     */
+    public function probeCancelFulfillmentStructure()
+    {
+        $foundTables = [];
+        $foundModules = [];
+        try {
+            $foundTables = $this->queryExistingFulfillmentTables($this->plannedFulfillmentTableNames());
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('probe_query', ['id' => 0]);
+            return [
+                'ok' => false,
+                'phase1_allowed' => false,
+                'scope' => '',
+                'reason' => 'probe_failed',
+                'found_tables' => [],
+                'found_modules' => [],
+            ];
+        }
+        if (!is_array($foundTables)) {
+            return [
+                'ok' => false,
+                'phase1_allowed' => false,
+                'scope' => '',
+                'reason' => 'probe_unknown',
+                'found_tables' => [],
+                'found_modules' => [],
+            ];
+        }
+
+        try {
+            $foundModules = $this->inspectPlannedFulfillmentModules();
+            if (!is_array($foundModules)) {
+                throw new \RuntimeException('module_inspect_unknown');
+            }
+            foreach ($foundModules as $mod) {
+                if (!is_string($mod) || $mod === '') {
+                    throw new \RuntimeException('module_path_invalid');
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('probe_module', ['id' => 0]);
+            return [
+                'ok' => false,
+                'phase1_allowed' => false,
+                'scope' => '',
+                'reason' => 'probe_failed',
+                'found_tables' => $foundTables,
+                'found_modules' => [],
+            ];
+        }
+
+        $structurePresent = !empty($foundTables) || !empty($foundModules);
+        if ($structurePresent && self::CANCEL_FULFILLMENT_FULL_CHECK_CONNECTED !== true) {
+            return [
+                'ok' => true,
+                'phase1_allowed' => false,
+                'scope' => '',
+                'reason' => 'fulfillment_not_connected',
+                'found_tables' => $foundTables,
+                'found_modules' => $foundModules,
+            ];
+        }
+        if ($structurePresent) {
+            // 完整检查尚未实现；即使常量被误改，也不得放行或写假成功。
+            return [
+                'ok' => true,
+                'phase1_allowed' => false,
+                'scope' => '',
+                'reason' => 'fulfillment_check_unimplemented',
+                'found_tables' => $foundTables,
+                'found_modules' => $foundModules,
+            ];
+        }
+
+        return [
+            'ok' => true,
+            'phase1_allowed' => true,
+            'scope' => self::CANCEL_SCOPE_PHASE1,
+            'reason' => 'phase1_modules_absent',
+            'found_tables' => [],
+            'found_modules' => [],
+        ];
+    }
+
+    /**
+     * @param string[] $tableNames
+     * @return string[]
+     */
+    protected function queryExistingFulfillmentTables(array $tableNames)
+    {
+        $names = [];
+        foreach ($tableNames as $name) {
+            $name = trim((string)$name);
+            if ($name !== '' && preg_match('/^[A-Za-z0-9_]+$/', $name)) {
+                $names[] = $name;
+            }
+        }
+        $names = array_values(array_unique($names));
+        if (empty($names)) {
+            throw new \RuntimeException('fulfillment_table_list_empty');
+        }
+        $placeholders = implode(',', array_fill(0, count($names), '?'));
+        $sql = 'SELECT TABLE_NAME AS table_name FROM information_schema.TABLES'
+            . ' WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN (' . $placeholders . ')';
+        $rows = Db::query($sql, $names);
+        if (!is_array($rows)) {
+            throw new \RuntimeException('fulfillment_table_query_unknown');
+        }
+        $found = [];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                throw new \RuntimeException('fulfillment_table_row_unknown');
+            }
+            $table = trim((string)($row['table_name'] ?? $row['TABLE_NAME'] ?? ''));
+            if ($table === '' || !in_array($table, $names, true)) {
+                throw new \RuntimeException('fulfillment_table_name_unknown');
+            }
+            $found[] = $table;
+        }
+        return $found;
+    }
+
+    /**
+     * 取消原因：必填字符串，去首尾空白后 1～200 字。保留换行与引号；去掉 HTML 标签。
+     *
+     * @param mixed $raw
+     * @return string
+     * @throws Exception
+     */
+    public function normalizeCancelReason($raw)
+    {
+        if ($raw === null || is_array($raw) || is_object($raw) || is_bool($raw)
+            || is_int($raw) || is_float($raw)
+        ) {
+            throw new Exception('取消原因无效');
+        }
+        if (!is_string($raw)) {
+            throw new Exception('取消原因无效');
+        }
+        $text = strip_tags($raw);
+        $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
+        if (!is_string($text)) {
+            throw new Exception('取消原因无效');
+        }
+        $text = trim($text);
+        $len = mb_strlen($text, 'UTF-8');
+        if ($len < 1) {
+            throw new Exception('请填写取消原因');
+        }
+        if ($len > self::CANCEL_REASON_MAX) {
+            throw new Exception('取消原因不能超过' . self::CANCEL_REASON_MAX . '个字符');
+        }
+        return $text;
+    }
+
+    /**
+     * 线下履约人工确认。仅接受整数 1 或字符串 "1"；缺失、false、非法类型或值一律拒绝。
+     *
+     * @param mixed $raw
+     * @return int
+     * @throws Exception
+     */
+    public function parseOfflineUnfulfilledConfirmed($raw)
+    {
+        if ($raw === 1 || $raw === '1') {
+            return 1;
+        }
+        throw new Exception(self::CANCEL_CONFIRM_REQUIRED_MSG);
+    }
+
+    /**
+     * 取消资格中的订单状态。允许未删除或已回收，但 check_status 必须为 2。
+     *
+     * @param mixed $orderId
+     * @param array|null $orderRow
+     * @return array{ok:bool,state:string,text:string}
+     */
+    protected function classifyCancelOrderEligibility($orderId, $orderRow)
+    {
+        $orderId = $this->normalizeLinkedOrderId($orderId);
+        if ($orderId <= 0 || empty($orderRow) || !is_array($orderRow)) {
+            $miss = $this->buildLinkedOrderState(self::ORDER_LINK_MISSING);
+            return ['ok' => false, 'state' => $miss['state'], 'text' => $miss['text']];
+        }
+        if ($this->normalizeLinkedOrderId($orderRow['id'] ?? 0) !== $orderId) {
+            $miss = $this->buildLinkedOrderState(self::ORDER_LINK_MISSING);
+            return ['ok' => false, 'state' => $miss['state'], 'text' => $miss['text']];
+        }
+
+        $orderDeleted = $this->parseLinkedOrderFlag($orderRow['is_deleted'] ?? null);
+        $checkStatus = $this->parseLinkedOrderFlag($orderRow['check_status'] ?? null);
+        if ($orderDeleted === null || $checkStatus === null) {
+            $unknown = $this->buildLinkedOrderState(self::ORDER_LINK_UNKNOWN);
+            return ['ok' => false, 'state' => $unknown['state'], 'text' => $unknown['text']];
+        }
+        if ($checkStatus !== 2) {
+            $bad = $this->buildLinkedOrderState(self::ORDER_LINK_INELIGIBLE);
+            return ['ok' => false, 'state' => $bad['state'], 'text' => $bad['text']];
+        }
+        if ($orderDeleted === 1) {
+            $recycled = $this->buildLinkedOrderState(self::ORDER_LINK_RECYCLED);
+            return ['ok' => true, 'state' => $recycled['state'], 'text' => $recycled['text']];
+        }
+        if ($orderDeleted === 0) {
+            $normal = $this->buildLinkedOrderState(self::ORDER_LINK_NORMAL);
+            return ['ok' => true, 'state' => $normal['state'], 'text' => $normal['text']];
+        }
+        $bad = $this->buildLinkedOrderState(self::ORDER_LINK_INELIGIBLE);
+        return ['ok' => false, 'state' => $bad['state'], 'text' => $bad['text']];
+    }
+
+    /**
+     * @param string $opinionRaw
+     * @return string
+     */
+    protected function extractCancelLogReasonText($opinionRaw)
+    {
+        $opinionRaw = trim((string)$opinionRaw);
+        $fallback = '无法完整确认取消信息';
+        if ($opinionRaw === '' || $opinionRaw[0] !== '{') {
+            return $fallback;
+        }
+        $decoded = json_decode($opinionRaw, true);
+        if (!is_array($decoded)) {
+            return $fallback;
+        }
+        $reason = '';
+        if (isset($decoded['reason']) && is_string($decoded['reason'])) {
+            $reason = trim($decoded['reason']);
+        }
+        if ($reason === '') {
+            return $fallback;
+        }
+        $text = '取消原因：' . $reason;
+        $text .= '。范围：内部审批完成、尚未进入厂家履约的受控取消。';
+        if (!empty($decoded['offline_unfulfilled_confirmed'])) {
+            $text .= '管理员已人工确认尚未通过电话、微信或其他线下方式进入厂家履约。';
+        }
+        $frozenBefore = isset($decoded['is_frozen_before']) ? (int)$decoded['is_frozen_before'] : 0;
+        if ($frozenBefore === 1) {
+            $prev = '';
+            if (isset($decoded['freeze_reason_before']) && is_string($decoded['freeze_reason_before'])) {
+                $prev = trim($decoded['freeze_reason_before']);
+            }
+            $text .= '取消前该申请处于手动冻结';
+            if ($prev !== '') {
+                $text .= '，原冻结原因：' . $prev;
+            }
+            $text .= '。取消结束该申请，不是临时解除冻结。';
+        }
+        return $text;
+    }
+
+    /**
+     * 已取消详情的取消摘要。缺失或损坏审计时明确无法完整确认。
+     *
+     * @param array $apply
+     * @param array $logs
+     * @return array{cancel_notice:string,cancel_operator:string,cancel_time:string,cancel_reason:string,cancel_audit_complete:int}
+     */
+    protected function buildCancelledApplySummary(array $apply, array $logs)
+    {
+        $empty = [
+            'cancel_notice' => '',
+            'cancel_operator' => '',
+            'cancel_time' => '',
+            'cancel_reason' => '',
+            'cancel_audit_complete' => 0,
+        ];
+        if ((int)($apply['status'] ?? 0) !== self::CANCEL_APPLY_TARGET_STATUS) {
+            return $empty;
+        }
+
+        $latest = null;
+        foreach ($logs as $log) {
+            if (!is_array($log)) {
+                continue;
+            }
+            if (trim((string)($log['action'] ?? '')) === self::CANCEL_APPLY_AUDIT_ACTION) {
+                $latest = $log;
+            }
+        }
+        if ($latest === null) {
+            return [
+                'cancel_notice' => '该申请状态为已取消，但无法完整确认取消人、时间和原因。',
+                'cancel_operator' => '',
+                'cancel_time' => '',
+                'cancel_reason' => '',
+                'cancel_audit_complete' => 0,
+            ];
+        }
+
+        $decoded = json_decode(trim((string)($latest['opinion'] ?? '')), true);
+        $reason = (is_array($decoded) && isset($decoded['reason']) && is_string($decoded['reason']))
+            ? trim($decoded['reason']) : '';
+        $operator = trim((string)($latest['operator_name'] ?? ''));
+        $time = trim((string)($latest['create_time'] ?? ''));
+        $before = isset($latest['before_status']) ? (int)$latest['before_status'] : 0;
+        $after = isset($latest['after_status']) ? (int)$latest['after_status'] : 0;
+        if ($reason === '' || $operator === '' || $time === '' || $before !== 50 || $after !== 60) {
+            return [
+                'cancel_notice' => '该申请状态为已取消，但无法完整确认取消人、时间和原因。',
+                'cancel_operator' => $operator,
+                'cancel_time' => $time,
+                'cancel_reason' => '',
+                'cancel_audit_complete' => 0,
+            ];
+        }
+
+        $notice = '该申请已受控取消。取消人：' . $operator . '，取消时间：' . $time . '，取消原因：' . $reason . '。';
+        $notice .= '已取消为终态，不能通过解冻、订单恢复或申请回收重新办理。如需继续发货，须按当前订单资格新建申请并重新审批。';
+        return [
+            'cancel_notice' => $notice,
+            'cancel_operator' => $operator,
+            'cancel_time' => $time,
+            'cancel_reason' => $reason,
+            'cancel_audit_complete' => 1,
+        ];
+    }
+
+    /**
+     * 详情取消展示。只在已通过查看鉴权后调用。
+     *
+     * @param array $apply
+     * @param int $viewerId
+     * @param array $logs
+     * @param array $orderLink
+     * @param bool $draftView
+     * @return array
+     */
+    protected function buildApplyCancelViewFields(array $apply, $viewerId, array $logs, array $orderLink, $draftView = false)
+    {
+        $summary = $this->buildCancelledApplySummary($apply, $logs);
+        $canCancel = 0;
+        if (!$draftView
+            && (int)($apply['is_deleted'] ?? 0) === 0
+            && (int)($apply['status'] ?? -1) === 50
+            && (int)($apply['current_stage'] ?? -1) === 0
+            && $this->isDesignatedCancelApplyAdmin((int)$viewerId)
+        ) {
+            $seqOk = true;
+            try {
+                $seq = $this->parseExpectedFreezeSeq($apply['freeze_seq'] ?? null);
+                if ($seq >= self::FREEZE_SEQ_MAX) {
+                    $seqOk = false;
+                }
+            } catch (\Throwable $e) {
+                $seqOk = false;
+            }
+            $orderOk = false;
+            try {
+                $orderRow = null;
+                $oid = $this->normalizeLinkedOrderId($apply['order_id'] ?? 0);
+                if ($oid > 0) {
+                    $rows = $this->queryLinkedOrderStateRows([$oid]);
+                    foreach ((array)$rows as $row) {
+                        if (is_array($row) && $this->normalizeLinkedOrderId($row['id'] ?? 0) === $oid) {
+                            $orderRow = $row;
+                            break;
+                        }
+                    }
+                }
+                $elig = $this->classifyCancelOrderEligibility($apply['order_id'] ?? 0, $orderRow);
+                $orderOk = !empty($elig['ok']);
+            } catch (\Throwable $e) {
+                $orderOk = false;
+            }
+            $probe = $this->probeCancelFulfillmentStructure();
+            if ($seqOk && $orderOk && !empty($probe['ok']) && !empty($probe['phase1_allowed'])) {
+                $canCancel = 1;
+            }
+        }
+
+        return $summary + [
+            'can_cancel' => $canCancel,
+            'cancel_scope_text' => '内部审批完成、尚未进入厂家履约的受控取消',
+        ];
+    }
+
+    /**
+     * @return array|null
+     */
+    protected function resolveCancelApplyAdmin()
+    {
+        try {
+            $aid = $this->parseStrictPositiveInt(session('aid'), self::CANCEL_DENY_MSG);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ($aid !== self::DESIGNATED_FAILED_APPLY_ADMIN_ID) {
+            return null;
+        }
+        try {
+            $row = Db::name('admin')
+                ->where('admin_id', $aid)
+                ->field('admin_id,username,is_open')
+                ->find();
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('auth', ['id' => 0]);
+            return null;
+        }
+        if (empty($row) || !is_array($row)
+            || (int)($row['admin_id'] ?? 0) !== $aid
+            || (int)($row['is_open'] ?? 0) !== 1
+        ) {
+            return null;
+        }
+        $admin = [
+            'admin_id' => $aid,
+            'username' => trim((string)($row['username'] ?? '')),
+            'is_open' => 1,
+        ];
+        return $this->isDesignatedCancelApplyAdmin($aid, $admin) ? $admin : null;
+    }
+
+    /**
+     * @param string $event
+     * @param array $apply
+     * @return void
+     */
+    protected function writeCancelAppLog($event, array $apply)
+    {
+        try {
+            if (class_exists('\\think\\facade\\Log')) {
+                \think\facade\Log::write(
+                    '[ShippingApplyService::cancel] ' . $event
+                    . ' apply_id=' . (int)($apply['id'] ?? 0)
+                    . ' status=' . (string)($apply['status'] ?? '')
+                    . ' is_deleted=' . (string)($apply['is_deleted'] ?? '')
+                    . ' freeze_seq=' . (string)($apply['freeze_seq'] ?? ''),
+                    'error'
+                );
+            }
+        } catch (\Throwable $e) {
+            // 诊断日志失败不得覆盖业务结果
+        }
+    }
+
+    /**
+     * 受控取消。首期仅处理未软删除、内部审批通过且尚未进入厂家履约的申请。
+     *
+     * @param mixed $applyId
+     * @param mixed $reason
+     * @param mixed $expectedSeq
+     * @param mixed $offlineConfirmed
+     * @return array
+     */
+    public function cancelApply($applyId, $reason, $expectedSeq, $offlineConfirmed)
+    {
+        $admin = $this->resolveCancelApplyAdmin();
+        if ($admin === null) {
+            return $this->buildCancelFailResult(self::CANCEL_DENY_MSG, 'forbidden');
+        }
+        $adminId = (int)$admin['admin_id'];
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, '申请ID无效');
+            $reason = $this->normalizeCancelReason($reason);
+            $expectedSeq = $this->parseExpectedFreezeSeq($expectedSeq);
+            $offlineConfirmed = $this->parseOfflineUnfulfilledConfirmed($offlineConfirmed);
+        } catch (Exception $e) {
+            return $this->buildCancelFailResult($e->getMessage(), 'invalid_param');
+        }
+
+        try {
+            $pre = $this->prereadCancelApplyLockTarget($applyId);
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('preread', ['id' => $applyId]);
+            return $this->buildCancelFailResult(self::CANCEL_FAIL_MSG, 'failed');
+        }
+        if (empty($pre) || !is_array($pre)) {
+            return $this->buildCancelFailResult(self::CANCEL_DENY_MSG, 'not_found');
+        }
+        $lockOrderId = $this->normalizeLinkedOrderId($pre['order_id'] ?? 0);
+        if ($lockOrderId <= 0) {
+            return $this->buildCancelFailResult('关联订单不存在，不能取消', 'order_missing');
+        }
+
+        $probe = $this->probeCancelFulfillmentStructure();
+        if (empty($probe['ok'])) {
+            return $this->buildCancelFailResult(self::CANCEL_SCOPE_UNAVAILABLE_MSG, (string)($probe['reason'] ?? 'probe_failed'));
+        }
+        if (empty($probe['phase1_allowed'])) {
+            $msg = ((string)($probe['reason'] ?? '') === 'fulfillment_not_connected'
+                || (string)($probe['reason'] ?? '') === 'fulfillment_check_unimplemented')
+                ? self::CANCEL_FULFILLMENT_NOT_CONNECTED_MSG
+                : self::CANCEL_SCOPE_UNAVAILABLE_MSG;
+            return $this->buildCancelFailResult($msg, (string)($probe['reason'] ?? 'scope'));
+        }
+
+        try {
+            $this->beginCancelApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('begin', ['id' => $applyId]);
+            return $this->buildCancelFailResult(self::CANCEL_FAIL_MSG, 'failed');
+        }
+
+        $applyNo = '';
+        $round = 0;
+        $nextSeq = 0;
+        $now = '';
+        try {
+            $lockedOrder = $this->lockCancelOrderRow($lockOrderId);
+            if (empty($lockedOrder) || !is_array($lockedOrder)) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('关联订单不存在，不能取消', 'order_missing');
+            }
+            $lockedOrderItems = $this->lockOrderItemsForShippingSubmit($lockOrderId);
+            $apply = $this->findCancelApplyForUpdate($applyId);
+            $lockedAdmin = $this->resolveCancelApplyAdmin();
+            if ($lockedAdmin === null || (int)$lockedAdmin['admin_id'] !== $adminId) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult(self::CANCEL_DENY_MSG, 'forbidden');
+            }
+            if (empty($apply) || !is_array($apply)) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult(self::CANCEL_DENY_MSG, 'not_found');
+            }
+
+            $applyOrderId = $this->normalizeLinkedOrderId($apply['order_id'] ?? 0);
+            if ($applyOrderId !== $lockOrderId) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('发货申请关联订单已变化，请刷新后重试', 'order_changed');
+            }
+
+            $deleted = $this->parseLinkedOrderFlag($apply['is_deleted'] ?? null);
+            $status = $this->parseLinkedOrderFlag($apply['status'] ?? null);
+            $stage = $this->parseLinkedOrderFlag($apply['current_stage'] ?? null);
+            if ($deleted !== 0 || $status !== 50) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('当前申请状态不允许取消', 'not_eligible');
+            }
+            if ($stage !== 0) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('申请阶段状态异常，不能取消，请联系管理员核对', 'stage_inconsistent');
+            }
+
+            try {
+                $currentSeq = $this->parseExpectedFreezeSeq($apply['freeze_seq'] ?? null);
+            } catch (\Throwable $e) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('冻结版本无效，请刷新后重试', 'invalid_param');
+            }
+            if ($currentSeq !== $expectedSeq) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult(self::CANCEL_STALE_MSG, 'stale_version');
+            }
+            if ($currentSeq >= self::FREEZE_SEQ_MAX) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('冻结版本已达上限，请联系管理员核对', 'seq_overflow');
+            }
+
+            $orderElig = $this->classifyCancelOrderEligibility($lockOrderId, $lockedOrder);
+            if (empty($orderElig['ok'])) {
+                $this->safeRollbackCancelApplyTransaction();
+                $text = trim((string)($orderElig['text'] ?? ''));
+                if ($text === '') {
+                    $text = '暂时无法确认关联订单状态';
+                }
+                return $this->buildCancelFailResult($text . '，不能取消', 'order_ineligible');
+            }
+
+            $lockedItems = $this->lockCancelApplyItems($applyId);
+            if (empty($lockedItems)) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('申请明细异常，不能取消', 'items_invalid');
+            }
+            $releasedQty = 0;
+            foreach ($lockedItems as $item) {
+                if (!is_array($item)
+                    || (int)($item['shipping_apply_id'] ?? 0) !== $applyId
+                ) {
+                    $this->safeRollbackCancelApplyTransaction();
+                    return $this->buildCancelFailResult('申请明细异常，不能取消', 'items_invalid');
+                }
+                $orderItemId = (int)($item['order_item_id'] ?? 0);
+                if ($orderItemId <= 0 || !isset($lockedOrderItems[$orderItemId])) {
+                    $this->safeRollbackCancelApplyTransaction();
+                    return $this->buildCancelFailResult('申请明细与订单产品行关系异常，不能取消', 'items_invalid');
+                }
+                $qty = (int)($item['apply_qty'] ?? 0);
+                if ($qty > 0) {
+                    $releasedQty += $qty;
+                }
+            }
+
+            $lockedProbe = $this->probeCancelFulfillmentStructure();
+            if (empty($lockedProbe['ok']) || empty($lockedProbe['phase1_allowed'])) {
+                $this->safeRollbackCancelApplyTransaction();
+                $msg = empty($lockedProbe['ok'])
+                    ? self::CANCEL_SCOPE_UNAVAILABLE_MSG
+                    : self::CANCEL_FULFILLMENT_NOT_CONNECTED_MSG;
+                return $this->buildCancelFailResult($msg, (string)($lockedProbe['reason'] ?? 'scope'));
+            }
+            if ((int)$offlineConfirmed !== 1) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult(self::CANCEL_CONFIRM_REQUIRED_MSG, 'invalid_param');
+            }
+
+            $applyNo = trim((string)($apply['apply_no'] ?? ''));
+            $round = (int)($apply['approval_round'] ?? 0);
+            $currentFrozen = $this->parseFreezeFlag($apply['is_frozen'] ?? 0);
+            $prevReason = trim((string)($apply['freeze_reason'] ?? ''));
+            $prevBy = isset($apply['frozen_by']) && $apply['frozen_by'] !== '' && $apply['frozen_by'] !== null
+                ? (int)$apply['frozen_by'] : null;
+            $prevAt = isset($apply['frozen_at']) && $apply['frozen_at'] !== '' ? (string)$apply['frozen_at'] : null;
+            $nextSeq = $currentSeq + 1;
+            $now = $this->currentCancelApplyTime();
+
+            $opinionPayload = [
+                'apply_no' => $applyNo,
+                'apply_id' => $applyId,
+                'operator_admin_id' => $adminId,
+                'before_status' => 50,
+                'after_status' => 60,
+                'approval_round' => $round,
+                'current_stage' => 0,
+                'reason' => $reason,
+                'freeze_seq_before' => $currentSeq,
+                'freeze_seq_after' => $nextSeq,
+                'is_frozen_before' => $currentFrozen,
+                'frozen_by_before' => $prevBy,
+                'frozen_at_before' => $prevAt,
+                'freeze_reason_before' => $prevReason,
+                'order_id' => $lockOrderId,
+                'order_link_state' => (string)$orderElig['state'],
+                'fulfillment_scope' => self::CANCEL_SCOPE_PHASE1,
+                'offline_unfulfilled_confirmed' => 1,
+                'qty_release_mode' => 'status_50_to_60_dynamic',
+                'item_count' => count($lockedItems),
+                'released_qty_sum' => $releasedQty,
+            ];
+            $opinionJson = $this->encodeCancelApplyOpinion($opinionPayload);
+
+            $affected = $this->updateCancelApplyRow($applyId, $now, $currentSeq, $nextSeq);
+            if ($affected !== 1) {
+                throw new \RuntimeException('cancel_update_affected');
+            }
+
+            $operatorName = trim((string)$lockedAdmin['username']);
+            if ($operatorName === '') {
+                $operatorName = 'admin#' . $adminId;
+            }
+            $logId = $this->insertCancelApplyAuditLog([
+                'shipping_apply_id' => $applyId,
+                'task_id' => null,
+                'operator_id' => $adminId,
+                'operator_name' => mb_substr($operatorName, 0, 100, 'UTF-8'),
+                'operator_role' => 'system_admin',
+                'action' => self::CANCEL_APPLY_AUDIT_ACTION,
+                'before_status' => 50,
+                'after_status' => 60,
+                'opinion' => $opinionJson,
+                'create_time' => $now,
+            ]);
+            if ($logId <= 0) {
+                throw new \RuntimeException('cancel_audit_insert');
+            }
+        } catch (\Throwable $e) {
+            $this->safeRollbackCancelApplyTransaction();
+            $this->writeCancelAppLog('cancel', ['id' => $applyId]);
+            $msg = self::CANCEL_FAIL_MSG;
+            if ($e instanceof Exception && !($e instanceof \RuntimeException)) {
+                $biz = trim((string)$e->getMessage());
+                if ($biz !== '') {
+                    $msg = $biz;
+                }
+            }
+            return $this->buildCancelFailResult($msg, 'failed');
+        }
+
+        try {
+            $this->commitCancelApplyTransaction();
+        } catch (\Throwable $commitErr) {
+            $this->writeCancelAppLog('commit_uncertain', ['id' => $applyId]);
+            return [
+                'code' => -200,
+                'msg' => '取消结果待确认，请刷新后核验，勿重复操作',
+                'data' => [
+                    'apply_id' => $applyId,
+                    'reason' => 'result_uncertain',
+                    'result_uncertain' => true,
+                ],
+            ];
+        }
+
+        return [
+            'code' => 0,
+            'msg' => '发货申请已受控取消',
+            'data' => [
+                'apply_id' => $applyId,
+                'apply_no' => $applyNo,
+                'status' => 60,
+                'approval_round' => $round,
+                'is_frozen' => 0,
+                'freeze_seq' => $nextSeq,
+                'result_uncertain' => false,
+            ],
+        ];
+    }
+
+    /**
+     * @param array $payload
+     * @return string
+     * @throws Exception
+     */
+    protected function encodeCancelApplyOpinion(array $payload)
+    {
+        $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
+        if ($json === false || !is_string($json) || $json === '') {
+            throw new Exception('取消审计信息编码失败');
+        }
+        if (!mb_check_encoding($json, 'UTF-8')) {
+            throw new Exception('取消审计信息编码失败');
+        }
+        $charLen = mb_strlen($json, 'UTF-8');
+        if ($charLen === false) {
+            throw new Exception('取消审计信息编码失败');
+        }
+        if ($charLen > self::APPROVAL_LOG_OPINION_MAX
+            || strlen($json) > (self::APPROVAL_LOG_OPINION_MAX * 4)
+        ) {
+            throw new Exception('取消审计信息过长');
+        }
+        return $json;
+    }
+
+    /**
+     * @param string $msg
+     * @param string $reason
+     * @return array
+     */
+    protected function buildCancelFailResult($msg, $reason)
+    {
+        return [
+            'code' => -200,
+            'msg' => (string)$msg,
+            'data' => ['reason' => (string)$reason, 'result_uncertain' => false],
+        ];
+    }
+
+    /**
+     * @return string
+     */
+    protected function currentCancelApplyTime()
+    {
+        return date('Y-m-d H:i:s');
+    }
+
+    /**
+     * @param int $applyId
+     * @return array|null
+     */
+    protected function prereadCancelApplyLockTarget($applyId)
+    {
+        $row = Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->field('id,order_id')
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * @return void
+     */
+    protected function beginCancelApplyTransaction()
+    {
+        $pdo = Db::connect()->getConnection()->getPdo();
+        if ($pdo && $pdo->inTransaction()) {
+            throw new \RuntimeException('cancel_nested_transaction');
+        }
+        Db::name('crm_shipping_apply')->getFieldsType();
+        Db::startTrans();
+    }
+
+    /**
+     * @return void
+     */
+    protected function commitCancelApplyTransaction()
+    {
+        Db::commit();
+    }
+
+    /**
+     * @return void
+     */
+    protected function rollbackCancelApplyTransaction()
+    {
+        Db::rollback();
+    }
+
+    /**
+     * @return void
+     */
+    protected function safeRollbackCancelApplyTransaction()
+    {
+        try {
+            $this->rollbackCancelApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeCancelAppLog('rollback', ['id' => 0]);
+        }
+    }
+
+    /**
+     * @param int $orderId
+     * @return array|null
+     */
+    protected function lockCancelOrderRow($orderId)
+    {
+        $row = Db::name('crm_client_order')
+            ->where('id', (int)$orderId)
+            ->lock(true)
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * @param int $applyId
+     * @return array|null
+     */
+    protected function findCancelApplyForUpdate($applyId)
+    {
+        $row = Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->lock(true)
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * @param int $applyId
+     * @return array
+     */
+    protected function lockCancelApplyItems($applyId)
+    {
+        $rows = Db::name('crm_shipping_apply_item')
+            ->where('shipping_apply_id', (int)$applyId)
+            ->order('id', 'asc')
+            ->lock(true)
+            ->select();
+        return (array)$rows;
+    }
+
+    /**
+     * @param int $applyId
+     * @param string $now
+     * @param int $currentSeq
+     * @param int $nextSeq
+     * @return int
+     */
+    protected function updateCancelApplyRow($applyId, $now, $currentSeq, $nextSeq)
+    {
+        return (int)Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->where('status', 50)
+            ->where('is_deleted', 0)
+            ->where('freeze_seq', (int)$currentSeq)
+            ->update([
+                'status' => 60,
+                'is_frozen' => 0,
+                'frozen_by' => null,
+                'frozen_at' => null,
+                'freeze_reason' => '',
+                'freeze_seq' => (int)$nextSeq,
+                'update_time' => $now,
+            ]);
+    }
+
+    /**
+     * @param array $row
+     * @return int
+     */
+    protected function insertCancelApplyAuditLog(array $row)
     {
         return (int)Db::name('crm_shipping_approval_log')->insertGetId($row);
     }
