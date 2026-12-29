@@ -91,12 +91,12 @@
                         <label class="layui-form-label" style="width: 70px;">审核状态</label>
                         <div class="layui-input-inline" style="width: 160px;">
                             <select id="status" name="status" lay-search="">
-                                <option value="all">全部正式申请</option>
+                                <option value="all" selected>全部正式申请</option>
                                 <option value="10">待产品经理审核</option>
                                 <option value="20">产品经理驳回</option>
                                 <option value="30">待产品总监审核</option>
                                 <option value="40">产品总监驳回</option>
-                                <option value="50" selected>审批通过</option>
+                                <option value="50">审批通过</option>
                                 <option value="60">已取消</option>
                             </select>
                         </div>
@@ -147,7 +147,7 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
 
     var listUrl = '{:url("Ship/allShip")}';
     var detailUrlBase = '{:url("Ship/applyDetail")}';
-    var DEFAULT_STATUS = '50';
+    var DEFAULT_STATUS = 'all';
 
     function escapeHtml(str) {
         return String(str == null ? '' : str)
@@ -181,6 +181,15 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         };
     }
 
+    function applyDefaultFilters() {
+        $('#keyword').val('');
+        $('#status').val(DEFAULT_STATUS);
+        $('#applicant_name').val('');
+        $('#start_time').val('');
+        $('#end_time').val('');
+        form.render('select');
+    }
+
     function openDetail(id) {
         id = parseInt(id, 10);
         if (!id || id <= 0) {
@@ -211,6 +220,8 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         type: 'date',
         format: 'yyyy-MM-dd'
     });
+
+    applyDefaultFilters();
 
     var tableIns = table.render({
         elem: '#all-ship-table',
@@ -359,12 +370,7 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
     });
 
     $('#btn-reset').on('click', function () {
-        $('#keyword').val('');
-        $('#status').val(DEFAULT_STATUS);
-        $('#applicant_name').val('');
-        $('#start_time').val('');
-        $('#end_time').val('');
-        form.render('select');
+        applyDefaultFilters();
         reloadTable(true);
     });
 
