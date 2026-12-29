@@ -120,6 +120,38 @@
         border: 1px solid #f5d48a;
         border-radius: 2px;
     }
+    .apply-detail-freeze-notice {
+        margin-bottom: 12px;
+        padding: 10px 14px;
+        line-height: 22px;
+        color: #9b1c1c;
+        background: #fff1f0;
+        border: 1px solid #f0b4b4;
+        border-radius: 2px;
+        white-space: pre-wrap;
+        word-break: break-all;
+    }
+    .apply-detail-freeze-actions {
+        margin-top: 8px;
+        padding: 12px 0 4px;
+        text-align: center;
+        border-top: 1px solid #e6e6e6;
+    }
+    .apply-detail-freeze-actions .layui-btn {
+        margin: 0 6px;
+        min-width: 110px;
+    }
+    .apply-detail-freeze-box {
+        padding: 12px 16px 4px;
+        line-height: 22px;
+    }
+    .apply-detail-freeze-box textarea {
+        width: 100%;
+        min-height: 90px;
+        box-sizing: border-box;
+        resize: vertical;
+        margin-top: 8px;
+    }
     .apply-detail-reject-hint {
         color: #999;
         font-size: 12px;
@@ -134,6 +166,7 @@
     </div>
 
     <div class="apply-detail-order-notice" id="sec-order-notice" style="display:none;"></div>
+    <div class="apply-detail-freeze-notice" id="sec-freeze-notice" style="display:none;"></div>
 
     <div class="layui-card">
         <div class="layui-card-header">基本信息</div>
@@ -204,6 +237,11 @@
         <button type="button" class="layui-btn layui-btn-normal" id="btn-approve-pass">审核通过</button>
         <button type="button" class="layui-btn layui-btn-danger" id="btn-approve-reject">审核驳回</button>
     </div>
+
+    <div class="apply-detail-freeze-actions" id="sec-freeze-actions" style="display:none;">
+        <button type="button" class="layui-btn layui-btn-warm" id="btn-freeze-apply">手动冻结</button>
+        <button type="button" class="layui-btn layui-btn-normal" id="btn-unfreeze-apply">解除冻结</button>
+    </div>
 </div>
 
 {include file="common/foot"/}
@@ -225,6 +263,9 @@ layui.use(['layer'], function () {
 
     var pageDecideCsrfToken = {$decideCsrfTokenJson|default='""'|raw};
     var pageDecideUrl = {$decideUrlJson|default='""'|raw};
+    var pageFreezeCsrfToken = {$freezeCsrfTokenJson|default='""'|raw};
+    var pageFreezeUrl = {$freezeUrlJson|default='""'|raw};
+    var pageUnfreezeUrl = {$unfreezeUrlJson|default='""'|raw};
     var pageApplyId = parseInt('{$applyId|default=0}', 10) || 0;
 
     function escapeHtml(str) {
@@ -282,7 +323,13 @@ layui.use(['layer'], function () {
     var isDraftView = detailPayload.is_draft_view === true || parseInt(detailPayload.apply.status, 10) === 0;
     var orderLinkState = String(detailPayload.order_link_state || 'unknown');
     var isRecycleView = detailPayload.is_recycle_view === true;
-    if (isDraftView || isRecycleView || orderLinkState !== 'normal') {
+    var isFrozen = detailPayload.is_frozen === true
+        || detailPayload.is_frozen === 1
+        || detailPayload.is_frozen === '1';
+    var freezeAbnormal = detailPayload.freeze_abnormal === true
+        || detailPayload.freeze_abnormal === 1
+        || detailPayload.freeze_abnormal === '1';
+    if (isDraftView || isRecycleView || orderLinkState !== 'normal' || isFrozen || freezeAbnormal) {
         canApprove = false;
     }
     var orderNotice = String(detailPayload.order_link_notice || '');
@@ -291,6 +338,10 @@ layui.use(['layer'], function () {
     }
     if (orderNotice) {
         $('#sec-order-notice').text(orderNotice).show();
+    }
+    var freezeNotice = String(detailPayload.freeze_notice || '');
+    if (freezeNotice) {
+        $('#sec-freeze-notice').text(freezeNotice).show();
     }
     // 订单不可办理时打开的详情，刷新后仍保持只读
     if (orderLinkState !== 'normal' && !isDraftView && !isRecycleView && window.history && window.history.replaceState) {
@@ -702,18 +753,193 @@ layui.use(['layer'], function () {
         if (approvalActionLabel) {
             // 可选：标题提示当前阶段（不改变按钮文案）
         }
-        $('#btn-approve-pass').on('click', function () {
-            if (decideLocked || decideSubmitting) {
+        if (!window._shipApproveClickBound) {
+            window._shipApproveClickBound = 1;
+            $('#btn-approve-pass').on('click', function () {
+                if (decideLocked || decideSubmitting) {
+                    return;
+                }
+                layer.confirm('确认审核通过？', { icon: 3, title: '审核通过' }, function (index) {
+                    layer.close(index);
+                    postDecide('approve', '');
+                });
+            });
+            $('#btn-approve-reject').on('click', function () {
+                openRejectDialog();
+            });
+        }
+    }
+
+    var canFreeze = !isRecycleView && (detailPayload.can_freeze === 1 || detailPayload.can_freeze === true || detailPayload.can_freeze === '1');
+    var canUnfreeze = !isRecycleView && (detailPayload.can_unfreeze === 1 || detailPayload.can_unfreeze === true || detailPayload.can_unfreeze === '1');
+    var freezeSeq = parseInt(detailPayload.freeze_seq, 10);
+    if (isNaN(freezeSeq) || freezeSeq < 0) {
+        freezeSeq = 0;
+    }
+    var freezeSubmitting = false;
+    var freezeLayerIndex = null;
+
+    function notifyRelatedListsRefresh() {
+        try {
+            if (parent && typeof parent.refreshPendingShipList === 'function') {
+                parent.refreshPendingShipList(false);
+            }
+        } catch (eP) {}
+        try {
+            if (parent && typeof parent.refreshMyShipList === 'function') {
+                parent.refreshMyShipList(false);
+            }
+        } catch (eM) {}
+        try {
+            if (parent && typeof parent.refreshAllShipList === 'function') {
+                parent.refreshAllShipList(false);
+            }
+        } catch (eA) {}
+    }
+
+    function reloadDetailAfterFreeze() {
+        notifyRelatedListsRefresh();
+        try {
+            window.location.reload();
+        } catch (eR) {}
+    }
+
+    function postFreezeAction(action) {
+        if (freezeSubmitting) {
+            return;
+        }
+        var url = action === 'unfreeze' ? pageUnfreezeUrl : pageFreezeUrl;
+        if (!url || !pageFreezeCsrfToken || pageApplyId <= 0) {
+            layer.msg('安全校验未就绪，请刷新页面后重试', { icon: 2 });
+            return;
+        }
+        var $input = $('#freeze-reason-input');
+        var reason = $.trim($input.val() || '');
+        if (!reason) {
+            layer.msg('请填写原因', { icon: 2 });
+            return;
+        }
+        if (reason.length > 200) {
+            layer.msg('原因不能超过200个字符', { icon: 2 });
+            return;
+        }
+        freezeSubmitting = true;
+        $('#btn-freeze-apply, #btn-unfreeze-apply').addClass('layui-btn-disabled').prop('disabled', true);
+        $.ajax({
+            url: url,
+            type: 'POST',
+            dataType: 'text',
+            timeout: 60000,
+            data: {
+                apply_id: pageApplyId,
+                freeze_reason: reason,
+                expected_freeze_seq: freezeSeq,
+                csrf_token: pageFreezeCsrfToken
+            }
+        }).done(function (raw) {
+            var parsed = parseDecideResponse(raw);
+            if (!parsed.ok) {
+                layer.msg('请求结果未能确认，请刷新核对', { icon: 0, time: 3500 });
+                reloadDetailAfterFreeze();
                 return;
             }
-            layer.confirm('确认审核通过？', { icon: 3, title: '审核通过' }, function (index) {
-                layer.close(index);
-                postDecide('approve', '');
-            });
+            var res = parsed.data || {};
+            var data = (res.data && typeof res.data === 'object') ? res.data : {};
+            var uncertain = data.result_uncertain === true || data.result_uncertain === 1 || data.result_uncertain === '1';
+            if (uncertain) {
+                layer.msg(safeErrorMsg(res.msg, '操作结果待确认，请刷新后核验'), { icon: 0, time: 3500 });
+                reloadDetailAfterFreeze();
+                return;
+            }
+            if (parseInt(res.code, 10) === 0) {
+                layer.msg(safeErrorMsg(res.msg, action === 'unfreeze' ? '已解除手动冻结' : '已手动冻结'), { icon: 1, time: 1800 }, function () {
+                    reloadDetailAfterFreeze();
+                });
+                return;
+            }
+            freezeSubmitting = false;
+            $('#btn-freeze-apply, #btn-unfreeze-apply').removeClass('layui-btn-disabled').prop('disabled', false);
+            layer.msg(safeErrorMsg(res.msg, '操作失败，请刷新后核对'), { icon: 2, time: 3200 });
+        }).fail(function () {
+            layer.msg('请求结果未能确认，请刷新核对', { icon: 0, time: 3500 });
+            reloadDetailAfterFreeze();
         });
-        $('#btn-approve-reject').on('click', function () {
-            openRejectDialog();
+    }
+
+    function openFreezeDialog(action) {
+        if (freezeSubmitting || freezeLayerIndex != null) {
+            return;
+        }
+        var applyNo = apply.apply_no || '';
+        var title = action === 'unfreeze' ? '解除手动冻结' : '手动冻结';
+        var consequence = action === 'unfreeze'
+            ? '解除后不会自动提交、审批或通知，仍须重新校验办理资格。'
+            : '冻结后保留原审批状态、轮次、记录和数量占用，审批将暂停。';
+        if (action === 'unfreeze' && orderLinkState !== 'normal') {
+            consequence += ' 解除手动冻结后仍不能办理。';
+        }
+        var formHtml = ''
+            + '<div class="apply-detail-freeze-box">'
+            + '<div>申请编号：' + escapeHtml(applyNo || '-') + '</div>'
+            + '<div>' + escapeHtml(consequence) + '</div>'
+            + '<textarea id="freeze-reason-input" class="layui-textarea" maxlength="200" placeholder="请填写原因（必填，1～200字）"></textarea>'
+            + '<div class="apply-detail-reject-hint">提交前将去除首尾空格；不会自动重试。</div>'
+            + '</div>';
+        freezeLayerIndex = layer.open({
+            type: 1,
+            title: title,
+            area: ['520px', '340px'],
+            shadeClose: false,
+            content: formHtml,
+            btn: ['确认', '取消'],
+            yes: function (index) {
+                if (freezeSubmitting) {
+                    return;
+                }
+                var reason = $.trim($('#freeze-reason-input').val() || '');
+                if (!reason) {
+                    layer.msg('请填写原因', { icon: 2 });
+                    return;
+                }
+                layer.confirm('确认对申请 ' + escapeHtml(applyNo || '') + ' 执行' + title + '？', {
+                    icon: 3,
+                    title: '二次确认'
+                }, function (cIndex) {
+                    layer.close(cIndex);
+                    postFreezeAction(action);
+                    try { layer.close(index); } catch (eC) {}
+                });
+            },
+            end: function () {
+                freezeLayerIndex = null;
+            }
         });
+    }
+
+    if ((canFreeze || canUnfreeze) && pageFreezeCsrfToken && pageApplyId > 0) {
+        $('#sec-freeze-actions').show();
+        if (canFreeze && pageFreezeUrl) {
+            $('#btn-freeze-apply').show();
+            if (!window._shipFreezeClickBound) {
+                window._shipFreezeClickBound = 1;
+                $('#btn-freeze-apply').on('click', function () {
+                    openFreezeDialog('freeze');
+                });
+            }
+        } else {
+            $('#btn-freeze-apply').hide();
+        }
+        if (canUnfreeze && pageUnfreezeUrl) {
+            $('#btn-unfreeze-apply').show();
+            if (!window._shipUnfreezeClickBound) {
+                window._shipUnfreezeClickBound = 1;
+                $('#btn-unfreeze-apply').on('click', function () {
+                    openFreezeDialog('unfreeze');
+                });
+            }
+        } else {
+            $('#btn-unfreeze-apply').hide();
+        }
     }
 });
 </script>

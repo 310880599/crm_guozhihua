@@ -265,6 +265,20 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
                 templet: function (d) { return escapeHtml(d.status_text || ''); }
             },
             {
+                field: 'freeze_text',
+                title: '手动冻结',
+                width: 120,
+                templet: function (d) {
+                    if (parseInt(d.freeze_abnormal, 10) === 1) {
+                        return '<span style="color:#FF5722;">冻结异常</span>';
+                    }
+                    if (parseInt(d.is_frozen, 10) === 1) {
+                        return '<span style="color:#FF5722;">已手动冻结</span>';
+                    }
+                    return '-';
+                }
+            },
+            {
                 field: 'current_approver_text',
                 title: '当前审批人',
                 minWidth: 120,
@@ -297,6 +311,16 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         }
         tableIns.reload(opts);
     }
+
+    window.refreshMyShipList = function (resetPage) {
+        try {
+            reloadTable(!!resetPage);
+        } catch (eReload) {
+            try {
+                table.reload('my-ship-table', { where: buildWhere() });
+            } catch (eReload2) {}
+        }
+    };
 
     $('#btn-search').on('click', function () {
         reloadTable(true);

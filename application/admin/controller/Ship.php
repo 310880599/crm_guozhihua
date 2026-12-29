@@ -60,6 +60,12 @@ class Ship extends Common
     /** 发货申请恢复 CSRF Token 长度 */
     const RESTORE_CSRF_TOKEN_HEX_LEN = 64;
 
+    /** 发货申请手动冻结／解冻 CSRF：Session 键（与恢复、删除、审批严格分离） */
+    const FREEZE_CSRF_SESSION_KEY = 'ship_freeze_csrf';
+
+    /** 发货申请手动冻结／解冻 CSRF Token 长度 */
+    const FREEZE_CSRF_TOKEN_HEX_LEN = 64;
+
     /**
      * @return ShippingConfigService
      */
@@ -561,11 +567,16 @@ class Ship extends Common
             $data['approval_round'] = 0;
         }
         $data['is_recycle_view'] = true;
+        $data['can_freeze'] = 0;
+        $data['can_unfreeze'] = 0;
 
         $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
         $this->assign('applyId', $applyId);
         $this->assign('decideCsrfTokenJson', json_encode(''));
         $this->assign('decideUrlJson', json_encode(''));
+        $this->assign('freezeCsrfTokenJson', json_encode(''));
+        $this->assign('freezeUrlJson', json_encode(''));
+        $this->assign('unfreezeUrlJson', json_encode(''));
 
         return $this->fetch('ship/apply_detail');
     }
@@ -1167,6 +1178,8 @@ class Ship extends Common
         $canApprove = !empty($data['can_approve'])
             && !$readonlyLink
             && empty($data['is_draft_view'])
+            && empty($data['is_frozen'])
+            && empty($data['freeze_abnormal'])
             && ($data['order_link_state'] ?? '') === ShippingApplyService::ORDER_LINK_NORMAL;
         $approvalTaskId = (int)($data['approval_task_id'] ?? 0);
         if (!$canApprove || $approvalTaskId <= 0) {
@@ -1202,12 +1215,122 @@ class Ship extends Common
             }
         }
 
+        $freezeCsrfToken = '';
+        $freezeUrl = '';
+        $unfreezeUrl = '';
+        $sessionAidForFreeze = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($sessionAidForFreeze > 0
+            && $this->getShippingApplyService()->isDesignatedFreezeApplyAdmin($sessionAidForFreeze)
+            && (int)($data['can_freeze'] ?? 0) + (int)($data['can_unfreeze'] ?? 0) > 0
+        ) {
+            try {
+                $freezeCsrfToken = $this->ensureFreezeCsrfToken($sessionAidForFreeze);
+                $freezeUrl = (string)url('Ship/freezeApply');
+                $unfreezeUrl = (string)url('Ship/unfreezeApply');
+            } catch (\Throwable $e) {
+                $freezeCsrfToken = '';
+                $freezeUrl = '';
+                $unfreezeUrl = '';
+                $data['can_freeze'] = 0;
+                $data['can_unfreeze'] = 0;
+            }
+        } else {
+            $data['can_freeze'] = 0;
+            $data['can_unfreeze'] = 0;
+        }
+
         $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
         $this->assign('applyId', $applyId);
         $this->assign('decideCsrfTokenJson', json_encode((string)$decideCsrfToken, JSON_UNESCAPED_SLASHES));
         $this->assign('decideUrlJson', json_encode((string)url('Ship/decideApply'), JSON_UNESCAPED_SLASHES));
+        $this->assign('freezeCsrfTokenJson', json_encode((string)$freezeCsrfToken, JSON_UNESCAPED_SLASHES));
+        $this->assign('freezeUrlJson', json_encode((string)$freezeUrl, JSON_UNESCAPED_SLASHES));
+        $this->assign('unfreezeUrlJson', json_encode((string)$unfreezeUrl, JSON_UNESCAPED_SLASHES));
 
         return $this->fetch('ship/apply_detail');
+    }
+
+    /**
+     * 管理员手动冻结（仅 POST；独立 CSRF；仅启用的 admin_id=1）
+     *
+     * @return \think\response\Json
+     */
+    public function freezeApply()
+    {
+        return $this->handleFreezeMutation('freeze');
+    }
+
+    /**
+     * 管理员解除手动冻结（仅 POST；独立 CSRF；仅启用的 admin_id=1）
+     *
+     * @return \think\response\Json
+     */
+    public function unfreezeApply()
+    {
+        return $this->handleFreezeMutation('unfreeze');
+    }
+
+    /**
+     * @param string $action freeze|unfreeze
+     * @return \think\response\Json
+     */
+    protected function handleFreezeMutation($action)
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'POST') {
+            return json(['code' => -200, 'msg' => '仅支持 POST 提交', 'data' => ['reason' => 'invalid_method']]);
+        }
+
+        $service = $this->getShippingApplyService();
+        $aidRaw = $this->getSubmitSessionAid();
+        $aid = $this->normalizeSubmitSessionAid($aidRaw);
+        if ($aid <= 0) {
+            return json([
+                'code' => -200,
+                'msg' => ($aidRaw === null || $aidRaw === '' || $aidRaw === false) ? '请先登录' : '登录状态无效',
+                'data' => ['reason' => 'forbidden'],
+            ]);
+        }
+        if (!$service->isDesignatedFreezeApplyAdmin($aid)) {
+            return json(['code' => -200, 'msg' => ShippingApplyService::FREEZE_DENY_MSG, 'data' => ['reason' => 'forbidden']]);
+        }
+
+        $params = $this->request->post(false);
+        $params = is_array($params) ? $params : [];
+        $csrfCheck = $this->validateFreezeCsrfToken(
+            array_key_exists('csrf_token', $params) ? $params['csrf_token'] : null,
+            $aid
+        );
+        if ($csrfCheck['ok'] !== true) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg'], 'data' => ['reason' => 'csrf']]);
+        }
+
+        $applyId = $this->parseDecidePositiveInt(array_key_exists('apply_id', $params) ? $params['apply_id'] : null);
+        if ($applyId <= 0) {
+            return json(['code' => -200, 'msg' => '申请ID无效', 'data' => ['reason' => 'invalid_param']]);
+        }
+        $reason = array_key_exists('freeze_reason', $params) ? $params['freeze_reason'] : '';
+        $expectedSeq = array_key_exists('expected_freeze_seq', $params) ? $params['expected_freeze_seq'] : null;
+
+        try {
+            $result = $action === 'unfreeze'
+                ? $service->unfreezeApply($applyId, $reason, $expectedSeq)
+                : $service->freezeApply($applyId, $reason, $expectedSeq);
+            if (is_array($result)) {
+                return json($result);
+            }
+        } catch (\Throwable $e) {
+            try {
+                if (class_exists('\\think\\facade\\Log')) {
+                    \think\facade\Log::write('[Ship::' . $action . 'Apply] apply_id=' . $applyId . ' ' . get_class($e), 'error');
+                }
+            } catch (\Throwable $ignore) {
+            }
+        }
+        return json([
+            'code' => -200,
+            'msg' => ($action === 'unfreeze' ? '解冻' : '冻结') . '结果待确认，请刷新后核验，勿重复操作',
+            'data' => ['apply_id' => $applyId, 'reason' => 'result_uncertain', 'result_uncertain' => true],
+        ]);
     }
 
     /**
@@ -2330,6 +2453,111 @@ class Ship extends Common
         if (!is_array($record)
             || !isset($record['aid'], $record['token'])
             || !$this->isValidRestoreCsrfTokenFormat($record['token'])
+        ) {
+            return $fail;
+        }
+
+        if ((int)$record['aid'] !== $aid) {
+            return ['ok' => false, 'msg' => '登录身份已变化，请刷新页面后重试'];
+        }
+
+        if (!hash_equals((string)$record['token'], $raw)) {
+            return $fail;
+        }
+
+        return ['ok' => true, 'msg' => ''];
+    }
+
+    // -------------------------------------------------------------------------
+    // 发货申请手动冻结独立 CSRF（Session 键 ship_freeze_csrf）
+    // -------------------------------------------------------------------------
+
+    /**
+     * @return mixed
+     */
+    protected function getFreezeCsrfSessionRecord()
+    {
+        return session(self::FREEZE_CSRF_SESSION_KEY);
+    }
+
+    /**
+     * @param array $record
+     * @return void
+     */
+    protected function setFreezeCsrfSessionRecord(array $record)
+    {
+        session(self::FREEZE_CSRF_SESSION_KEY, $record);
+    }
+
+    /**
+     * @param mixed $token
+     * @return bool
+     */
+    protected function isValidFreezeCsrfTokenFormat($token)
+    {
+        return is_string($token)
+            && strlen($token) === self::FREEZE_CSRF_TOKEN_HEX_LEN
+            && preg_match('/^[a-fA-F0-9]{' . self::FREEZE_CSRF_TOKEN_HEX_LEN . '}$/D', $token) === 1;
+    }
+
+    /**
+     * @param int $aid
+     * @return string
+     * @throws \RuntimeException
+     */
+    protected function ensureFreezeCsrfToken($aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            throw new \RuntimeException('登录状态无效');
+        }
+
+        $record = $this->getFreezeCsrfSessionRecord();
+        if (is_array($record)
+            && isset($record['aid'], $record['token'])
+            && (int)$record['aid'] === $aid
+            && $this->isValidFreezeCsrfTokenFormat($record['token'])
+        ) {
+            return (string)$record['token'];
+        }
+
+        try {
+            $token = bin2hex(random_bytes(32));
+        } catch (\Throwable $e) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+        if (!$this->isValidFreezeCsrfTokenFormat($token)) {
+            throw new \RuntimeException('无法生成安全 CSRF Token');
+        }
+
+        $this->setFreezeCsrfSessionRecord([
+            'aid'   => $aid,
+            'token' => $token,
+        ]);
+
+        return $token;
+    }
+
+    /**
+     * @param mixed $raw
+     * @param int   $aid
+     * @return array{ok:bool,msg:string}
+     */
+    protected function validateFreezeCsrfToken($raw, $aid)
+    {
+        $aid = (int)$aid;
+        if ($aid <= 0) {
+            return ['ok' => false, 'msg' => '登录状态无效'];
+        }
+        $fail = ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        if (!$this->isValidFreezeCsrfTokenFormat($raw)) {
+            return $fail;
+        }
+
+        $record = $this->getFreezeCsrfSessionRecord();
+        if (!is_array($record)
+            || !isset($record['aid'], $record['token'])
+            || !$this->isValidFreezeCsrfTokenFormat($record['token'])
         ) {
             return $fail;
         }

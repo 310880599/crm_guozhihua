@@ -280,6 +280,20 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
                 }
             },
             {
+                field: 'freeze_text',
+                title: '手动冻结',
+                width: 120,
+                templet: function (d) {
+                    if (parseInt(d.freeze_abnormal, 10) === 1) {
+                        return '<span style="color:#FF5722;">冻结异常</span>';
+                    }
+                    if (parseInt(d.is_frozen, 10) === 1) {
+                        return '<span style="color:#FF5722;">已手动冻结</span>';
+                    }
+                    return '-';
+                }
+            },
+            {
                 title: '操作',
                 width: 100,
                 fixed: 'right',
@@ -340,7 +354,7 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
             return;
         }
         if (obj.event === 'viewDetail') {
-            openDetail(id, isApprovalPaused(obj.data));
+            openDetail(id, isApprovalPaused(obj.data) || parseInt(obj.data && obj.data.is_frozen, 10) === 1);
         }
     });
 });

@@ -158,6 +158,19 @@ class ShippingApplyService
     }
 
     /**
+     * 发货申请手动冻结／解冻：仅当前启用的 admin_id=1。
+     * 复用失败列表指定管理员严格口径，不因 username=admin / group_id=1 / 订单白名单放行。
+     *
+     * @param int $adminId 0 时取 Session aid
+     * @param array|null $adminMeta 可选已查身份（含 is_open）
+     * @return bool
+     */
+    public function isDesignatedFreezeApplyAdmin($adminId = 0, $adminMeta = null)
+    {
+        return $this->isDesignatedFailedApplyAdmin($adminId, $adminMeta);
+    }
+
+    /**
      * 获取当前登录管理员信息
      *
      * @return array
@@ -387,6 +400,10 @@ class ShippingApplyService
         }
         // M3-2B：已软删除草稿禁止回填编辑
         if ((int)($apply['is_deleted'] ?? 0) !== 0) {
+            return null;
+        }
+        if ($this->hasAbnormalFreezeMark($apply)) {
+            $this->writeFreezeAppLog('abnormal_draft_edit', $apply);
             return null;
         }
 
@@ -714,6 +731,7 @@ class ShippingApplyService
                     if ((int)($existingApply['status'] ?? -1) !== 0) {
                         throw new Exception('只能编辑草稿状态的发货申请。');
                     }
+                    $this->assertNoAbnormalFreezeMark($existingApply, 'saveDraft');
                     if ((int)($existingApply['applicant_id'] ?? 0) !== $adminId && !$this->isShippingApplySuperAdmin($adminId)) {
                         throw new Exception('您无权编辑该草稿。');
                     }
@@ -1131,7 +1149,7 @@ class ShippingApplyService
         }
 
         $rows = (clone $query)
-            ->field('id,order_id,apply_no,order_no,customer_name,applicant_name,order_amount,create_time,update_time,status')
+            ->field('id,order_id,apply_no,order_no,customer_name,applicant_name,order_amount,create_time,update_time,status,is_frozen,frozen_by,frozen_at,freeze_reason,freeze_seq')
             ->order('update_time', 'desc')
             ->order('id', 'desc')
             ->page($page, $limit)
@@ -1154,7 +1172,11 @@ class ShippingApplyService
         foreach ($rows as $row) {
             $id = (int)($row['id'] ?? 0);
             $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
-            $canEditDraft = $orderLink['state'] === self::ORDER_LINK_NORMAL;
+            $abnormalFreeze = $this->hasAbnormalFreezeMark($row);
+            if ($abnormalFreeze) {
+                $this->writeFreezeAppLog('abnormal_draft_list', $row);
+            }
+            $canEditDraft = !$abnormalFreeze && $orderLink['state'] === self::ORDER_LINK_NORMAL;
             $data[] = [
                 'id' => $id,
                 '_mask_order_id' => (int)($row['order_id'] ?? 0),
@@ -1171,6 +1193,9 @@ class ShippingApplyService
                 'order_link_state_text' => $orderLink['text'],
                 'can_edit_draft' => $canEditDraft ? 1 : 0,
                 'can_view_draft_detail' => (!$canEditDraft && $canViewDraftDetail) ? 1 : 0,
+                'is_frozen' => $this->parseFreezeFlag($row['is_frozen'] ?? 0),
+                'freeze_seq' => $this->parseFreezeSeqValue($row['freeze_seq'] ?? 0),
+                'freeze_abnormal' => $abnormalFreeze ? 1 : 0,
             ];
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
@@ -2984,6 +3009,7 @@ class ShippingApplyService
         if ((int)($apply['status'] ?? -1) !== 0) {
             throw new Exception('仅草稿状态可管理替代授权');
         }
+        $this->assertNoAbnormalFreezeMark($apply, 'pm_substitute');
         if ((int)($apply['order_id'] ?? 0) !== $orderId) {
             throw new Exception('发货申请关联订单异常');
         }
@@ -5988,6 +6014,7 @@ class ShippingApplyService
             if ((int)($existingApply['status'] ?? -1) !== 0) {
                 throw new Exception('该发货申请已提交，不能重复提交。');
             }
+            $this->assertNoAbnormalFreezeMark($existingApply, 'submitApply');
             // 正式提交：即使超管也不得代他人提交
             if ((int)($existingApply['applicant_id'] ?? 0) !== $applicantId) {
                 throw new Exception('您无权提交该发货申请。');
@@ -6868,6 +6895,24 @@ class ShippingApplyService
     /** 删除原因最大字符数（服务端严格校验，不静默截断） */
     const DELETE_REJECTED_REASON_MAX = 200;
 
+    /** 首期允许手动冻结／解冻的未删除申请状态 */
+    const FREEZE_APPLY_STATUSES = [10, 30, 50];
+
+    /** 冻结／解冻原因最大字符数（去除首尾空白后） */
+    const FREEZE_REASON_MAX = 200;
+
+    /** freeze_seq 为 INT 有符号上限，禁止溢出后静默归零 */
+    const FREEZE_SEQ_MAX = 2147483647;
+
+    const FREEZE_APPLY_AUDIT_ACTION = 'freeze_apply';
+    const UNFREEZE_APPLY_AUDIT_ACTION = 'unfreeze_apply';
+
+    const FREEZE_DENY_MSG = '无权操作或记录不存在';
+    const FREEZE_FAIL_MSG = '操作失败，请稍后重试';
+    const FREEZE_STALE_MSG = '冻结状态已变化，请刷新后重试';
+    const ABNORMAL_FREEZE_HANDLE_MSG = '该申请存在异常冻结标记，暂不能办理，请联系管理员核对';
+    const APPLY_FROZEN_APPROVE_MSG = '该申请已被管理员手动冻结，暂不可审批';
+
     /** 统一详情拒绝文案（无权限 / 不存在 / 已删 / 非正式申请统一） */
     const APPLY_VIEW_DENY_MSG = '无权查看或记录不存在';
 
@@ -6996,7 +7041,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_name,is_frozen,frozen_by,frozen_at,freeze_reason,freeze_seq')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -7050,6 +7095,7 @@ class ShippingApplyService
                 'current_approver_text' => (string)($approverInfo['current_approver_text'] ?? ''),
                 'next_stage_text' => (string)($approverInfo['next_stage_text'] ?? ''),
             ];
+            $data[count($data) - 1] = $this->attachApplyFreezeListFields($data[count($data) - 1], $row);
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
 
@@ -7194,7 +7240,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name,is_frozen,frozen_by,frozen_at,freeze_reason,freeze_seq')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -7227,8 +7273,14 @@ class ShippingApplyService
             $orderLink = $this->pickLinkedOrderState($orderLinkMap, $row['order_id'] ?? 0);
             $orderOperable = $orderLink['state'] === self::ORDER_LINK_NORMAL;
             // 编辑：本轮 submit 快照 + 必须本人（admin 看他人不可代编）+ 关联订单可办理
-            $canEdit = ($orderOperable && !empty($snapshotEditMap[$id]) && $rowApplicantId === $adminId) ? 1 : 0;
-            $editBlockReason = $orderOperable ? '' : ($orderLink['text'] . '，暂时不能编辑');
+            $abnormalFreeze = $this->hasAbnormalFreezeMark($row);
+            if ($abnormalFreeze) {
+                $this->writeFreezeAppLog('abnormal_failed_list', $row);
+            }
+            $canEdit = (!$abnormalFreeze && $orderOperable && !empty($snapshotEditMap[$id]) && $rowApplicantId === $adminId) ? 1 : 0;
+            $editBlockReason = $abnormalFreeze
+                ? self::ABNORMAL_FREEZE_HANDLE_MSG
+                : ($orderOperable ? '' : ($orderLink['text'] . '，暂时不能编辑'));
             // 删除按钮：仅指定 admin + 当前失败未删（列表已过滤）；非授权依据
             $canDelete = ($isDesignatedAdmin
                 && in_array($status, self::FAILED_APPLY_LIST_STATUSES, true)) ? 1 : 0;
@@ -7255,6 +7307,7 @@ class ShippingApplyService
                 'order_link_state_text' => $orderLink['text'],
                 'edit_block_reason' => $editBlockReason,
             ];
+            $data[count($data) - 1] = $this->attachApplyFreezeListFields($data[count($data) - 1], $row);
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
 
@@ -7495,7 +7548,7 @@ class ShippingApplyService
             }
 
             $rows = (clone $query)
-                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,approved_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name,team_name')
+                ->field('id,order_id,apply_no,order_no,customer_name,order_amount,shipping_date,submit_time,approved_time,status,approval_round,approval_route,approval_threshold,applicant_id,applicant_name,team_name,is_frozen,frozen_by,frozen_at,freeze_reason,freeze_seq')
                 ->order('submit_time', 'desc')
                 ->order('id', 'desc')
                 ->page($page, $limit)
@@ -7559,6 +7612,7 @@ class ShippingApplyService
                     'current_approver_text' => (string)($approverInfo['current_approver_text'] ?? ''),
                     'next_stage_text' => (string)($approverInfo['next_stage_text'] ?? ''),
                 ];
+                $data[count($data) - 1] = $this->attachApplyFreezeListFields($data[count($data) - 1], $row);
             }
             $data = PhonePrivacyService::maskShippingApplyList($data);
 
@@ -9037,6 +9091,13 @@ class ShippingApplyService
 
             $lifecycle = null;
             if ($reject === null) {
+                if ($this->hasAbnormalFreezeMark($apply)) {
+                    $this->writeFreezeAppLog('abnormal_restore', $apply);
+                    $reject = [self::ABNORMAL_FREEZE_HANDLE_MSG, 'abnormal_freeze'];
+                }
+            }
+
+            if ($reject === null) {
                 $lifecycle = $this->findLatestRecycleLifecycleLog($applyId);
                 $currentVersion = $this->computeRecycleVersion($apply, $lifecycle ? (int)$lifecycle['id'] : 0);
                 if (!hash_equals($currentVersion, $recycleVersion)) {
@@ -9354,6 +9415,7 @@ class ShippingApplyService
                 return ['code' => -200, 'msg' => self::REJECTED_EDIT_DENY_MSG, 'data' => []];
             }
             $this->assertRejectedApplyEditableIdentity($apply, $adminId);
+            $this->assertNoAbnormalFreezeMark($apply, 'getRejectedApplyForEdit');
 
             $round = (int)($apply['approval_round'] ?? 0);
             $this->assertRejectedEditSubmitSnapshotGate($applyId, $round, $apply);
@@ -9526,6 +9588,7 @@ class ShippingApplyService
                 throw new Exception(self::REJECTED_EDIT_DENY_MSG);
             }
             $this->assertRejectedApplyEditableIdentity($apply, $adminId);
+            $this->assertNoAbnormalFreezeMark($apply, 'saveRejectedApply');
             $headerInput['receiver_phone'] = $this->resolveProtectedReceiverPhone($headerInput['receiver_phone'], $order, $apply);
 
             // 持锁后二次校验：无锁预读不得作为最终授权；关联变化则拒绝（禁止改锁续跑）
@@ -10054,6 +10117,7 @@ class ShippingApplyService
         }
 
         $this->assertResubmitIdentityAndState($apply, $applicantId, $expectedRound);
+        $this->assertNoAbnormalFreezeMark($apply, 'resubmitRejectedApply');
 
         if ((int)($apply['order_id'] ?? 0) !== $orderId) {
             throw new Exception('禁止切换关联订单。');
@@ -13189,6 +13253,7 @@ class ShippingApplyService
                 ->field(
                     'a.id,a.order_id,a.apply_no,a.order_no,a.customer_name,a.applicant_id,a.applicant_name,'
                     . 'a.order_amount,a.shipping_date,a.submit_time,a.status,a.approval_round,a.approval_route,'
+                    . 'a.is_frozen,a.frozen_by,a.frozen_at,a.freeze_reason,a.freeze_seq,'
                     . 'MIN(t.id) AS pending_task_id,COUNT(t.id) AS matched_task_cnt,'
                     . 'MAX(t.approval_type) AS matched_approval_type'
                 )
@@ -13258,6 +13323,7 @@ class ShippingApplyService
                 'order_link_state_text' => $orderLink['text'],
                 'approval_paused' => $orderLink['state'] === self::ORDER_LINK_NORMAL ? 0 : 1,
             ];
+            $data[count($data) - 1] = $this->attachApplyFreezeListFields($data[count($data) - 1], $row);
         }
         $data = PhonePrivacyService::maskShippingApplyList($data);
 
@@ -13406,7 +13472,13 @@ class ShippingApplyService
             ? $this->resolveViewerApprovalActionContext($apply, $viewerId, $tasks)
             : [];
         $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
-        if ($enableApproval !== true || $readonlyLink || $orderLink['state'] !== self::ORDER_LINK_NORMAL) {
+        $freezeView = $this->buildApplyFreezeViewFields($apply, $viewerId, false);
+        if ($enableApproval !== true
+            || $readonlyLink
+            || $orderLink['state'] !== self::ORDER_LINK_NORMAL
+            || !empty($freezeView['is_frozen'])
+            || !empty($freezeView['freeze_abnormal'])
+        ) {
             $approvalAction = [
                 'can_approve' => false,
                 'approval_task_id' => 0,
@@ -13460,7 +13532,7 @@ class ShippingApplyService
                 'order_link_state' => $orderLink['state'],
                 'order_link_state_text' => $orderLink['text'],
                 'order_link_notice' => $orderLinkNotice,
-            ],
+            ] + $freezeView,
         ];
     }
 
@@ -13587,7 +13659,7 @@ class ShippingApplyService
                 'order_link_state' => $orderLink['state'],
                 'order_link_state_text' => $orderLink['text'],
                 'order_link_notice' => $this->buildApplyDetailOrderLinkNotice(0, $orderLink, true),
-            ],
+            ] + $this->buildApplyFreezeViewFields($apply, $viewerId, true),
         ];
     }
 
@@ -13659,7 +13731,7 @@ class ShippingApplyService
 
             $apply = Db::name('crm_shipping_apply')
                 ->where('id', $applyId)
-                ->field('id,order_id,applicant_id,status,is_deleted,approval_round')
+                ->field('id,order_id,applicant_id,status,is_deleted,approval_round,is_frozen,frozen_by,frozen_at,freeze_reason,freeze_seq')
                 ->find();
             if (empty($apply) || !is_array($apply) || (int)($apply['is_deleted'] ?? 0) !== 0) {
                 return false;
@@ -13683,6 +13755,11 @@ class ShippingApplyService
                 }
             } else {
                 return false;
+            }
+
+            if ($this->hasAbnormalFreezeMark($apply)) {
+                $this->writeFreezeAppLog('abnormal_edit_redirect', $apply);
+                return true;
             }
 
             $orderLink = $this->loadLinkedOrderState($apply['order_id'] ?? 0);
@@ -14324,7 +14401,8 @@ class ShippingApplyService
         }
 
         // M4-2C-6-2：指定 admin 可只读查看全公司有效正式申请（含原失败 20/40）
-        // 不获编辑 / 再提 / 审批 / 冻结 / 取消权；审批按钮仍由 resolveViewerApprovalActionContext 独立判定
+        // 查看权限本身不授予编辑 / 再提 / 审批 / 取消权；冻结／解冻由独立入口按指定管理员校验
+        // 审批按钮仍由 resolveViewerApprovalActionContext 独立判定
         if (in_array($status, self::ALL_FORMAL_APPLY_LIST_STATUSES, true)
             && (int)($apply['is_deleted'] ?? 0) === 0
             && $this->isDesignatedAllApplyAdmin($viewerId)
@@ -14382,6 +14460,18 @@ class ShippingApplyService
             return [
                 'action_text' => '审核驳回',
                 'opinion_text' => $text,
+            ];
+        }
+        if ($action === self::FREEZE_APPLY_AUDIT_ACTION) {
+            return [
+                'action_text' => '管理员已手动冻结',
+                'opinion_text' => $this->extractFreezeLogReasonText($opinionRaw, false),
+            ];
+        }
+        if ($action === self::UNFREEZE_APPLY_AUDIT_ACTION) {
+            return [
+                'action_text' => '管理员已解除手动冻结',
+                'opinion_text' => $this->extractFreezeLogReasonText($opinionRaw, true),
             ];
         }
         if ($action === self::REJECTED_EDIT_AUDIT_ACTION || $action === 'edit_rejected') {
@@ -14682,6 +14772,8 @@ class ShippingApplyService
             }
             throw new Exception($this->describeApprovalConflictMessage($taskStatus, $decision));
         }
+
+        $this->assertApplyNotFrozenForApproval($apply);
 
         $expectedPmIds = $this->buildExpectedPmApproverIdsFromItemSnapshots($items);
         $this->assertPmApprovalTaskSetIntegrity($expectedPmIds, $tasks, $apply);
@@ -16346,5 +16438,714 @@ class ShippingApplyService
             return $orderPhone;
         }
         return $submitted;
+    }
+
+    // -------------------------------------------------------------------------
+    // M4-2C-6-3：管理员手动冻结／解冻
+    // -------------------------------------------------------------------------
+
+    /**
+     * @param mixed $raw
+     * @return int 0|1
+     */
+    public function parseFreezeFlag($raw)
+    {
+        return ((int)$raw === 1) ? 1 : 0;
+    }
+
+    /**
+     * @param mixed $raw
+     * @return int
+     */
+    public function parseFreezeSeqValue($raw)
+    {
+        if (is_int($raw)) {
+            return $raw < 0 ? 0 : $raw;
+        }
+        if (is_string($raw) && preg_match('/^(0|[1-9]\d*)$/', trim($raw))) {
+            $n = (int)$raw;
+            return $n < 0 ? 0 : $n;
+        }
+        return 0;
+    }
+
+    /**
+     * 冻结／解冻请求版本：允许 0，拒绝负数、非法值和溢出。
+     *
+     * @param mixed $raw
+     * @return int
+     * @throws Exception
+     */
+    public function parseExpectedFreezeSeq($raw)
+    {
+        if (is_int($raw)) {
+            if ($raw < 0 || $raw > self::FREEZE_SEQ_MAX) {
+                throw new Exception('冻结版本无效，请刷新后重试');
+            }
+            return $raw;
+        }
+        if (!is_string($raw)) {
+            throw new Exception('冻结版本无效，请刷新后重试');
+        }
+        $text = trim($raw);
+        if ($text === '' || !preg_match('/^(0|[1-9]\d*)$/', $text)) {
+            throw new Exception('冻结版本无效，请刷新后重试');
+        }
+        if (function_exists('bccomp') && bccomp($text, (string)self::FREEZE_SEQ_MAX, 0) > 0) {
+            throw new Exception('冻结版本无效，请刷新后重试');
+        }
+        $val = (int)$text;
+        if ($val < 0 || $val > self::FREEZE_SEQ_MAX || (string)$val !== $text) {
+            throw new Exception('冻结版本无效，请刷新后重试');
+        }
+        return $val;
+    }
+
+    /**
+     * 原因：必填字符串，去首尾空白后 1～200 字。保留换行与引号；去掉 HTML 标签。
+     *
+     * @param mixed $raw
+     * @return string
+     * @throws Exception
+     */
+    public function normalizeFreezeReason($raw)
+    {
+        if ($raw === null || is_array($raw) || is_object($raw) || is_bool($raw)
+            || is_int($raw) || is_float($raw)
+        ) {
+            throw new Exception('冻结原因无效');
+        }
+        if (!is_string($raw)) {
+            throw new Exception('冻结原因无效');
+        }
+        $text = strip_tags($raw);
+        $text = preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $text);
+        if (!is_string($text)) {
+            throw new Exception('冻结原因无效');
+        }
+        $text = trim($text);
+        $len = mb_strlen($text, 'UTF-8');
+        if ($len < 1) {
+            throw new Exception('请填写原因');
+        }
+        if ($len > self::FREEZE_REASON_MAX) {
+            throw new Exception('原因不能超过' . self::FREEZE_REASON_MAX . '个字符');
+        }
+        return $text;
+    }
+
+    /**
+     * 不应冻结的记录若仍有当前冻结标记或不一致冻结信息，视为异常；不自动清标记。
+     * freeze_seq 仅为历史并发版本号，解冻后保留正值不构成异常。
+     *
+     * @param array $apply
+     * @return bool
+     */
+    public function hasAbnormalFreezeMark(array $apply)
+    {
+        $deleted = $this->parseLinkedOrderFlag($apply['is_deleted'] ?? null);
+        $status = $this->parseLinkedOrderFlag($apply['status'] ?? null);
+        $eligible = ($deleted === 0 && in_array($status, self::FREEZE_APPLY_STATUSES, true));
+        if ($eligible) {
+            return false;
+        }
+        return $this->hasAnyFreezeResidue($apply);
+    }
+
+    /**
+     * 当前冻结残留：is_frozen=1，或残留冻结人、冻结时间、冻结原因。
+     * 正常解冻后 is_frozen=0 且人/时间/原因为空，即使 freeze_seq>0 也不视为残留。
+     *
+     * @param array $apply
+     * @return bool
+     */
+    protected function hasAnyFreezeResidue(array $apply)
+    {
+        if ($this->parseFreezeFlag($apply['is_frozen'] ?? 0) === 1) {
+            return true;
+        }
+        if (trim((string)($apply['freeze_reason'] ?? '')) !== '') {
+            return true;
+        }
+        if (isset($apply['frozen_by']) && $apply['frozen_by'] !== null && $apply['frozen_by'] !== '' && (int)$apply['frozen_by'] > 0) {
+            return true;
+        }
+        if (isset($apply['frozen_at']) && trim((string)$apply['frozen_at']) !== '') {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * @param array $apply
+     * @param string $scene
+     * @return void
+     * @throws Exception
+     */
+    protected function assertNoAbnormalFreezeMark(array $apply, $scene)
+    {
+        if (!$this->hasAbnormalFreezeMark($apply)) {
+            return;
+        }
+        $this->writeFreezeAppLog('abnormal_' . $scene, $apply);
+        throw new Exception(self::ABNORMAL_FREEZE_HANDLE_MSG);
+    }
+
+    /**
+     * 审批锁内冻结检查。已完成任务的幂等分支必须先于此检查返回。
+     *
+     * @param array $apply
+     * @return void
+     * @throws Exception
+     */
+    protected function assertApplyNotFrozenForApproval(array $apply)
+    {
+        if ($this->parseFreezeFlag($apply['is_frozen'] ?? 0) === 1) {
+            throw new Exception(self::APPLY_FROZEN_APPROVE_MSG);
+        }
+    }
+
+    /**
+     * @param array $row
+     * @param array $src
+     * @return array
+     */
+    protected function attachApplyFreezeListFields(array $row, array $src)
+    {
+        $frozen = $this->parseFreezeFlag($src['is_frozen'] ?? 0);
+        $abnormal = $this->hasAbnormalFreezeMark($src);
+        if ($abnormal) {
+            $this->writeFreezeAppLog('abnormal_list', $src);
+        }
+        $row['is_frozen'] = $frozen;
+        $row['freeze_seq'] = $this->parseFreezeSeqValue($src['freeze_seq'] ?? 0);
+        $row['freeze_text'] = $frozen === 1 ? '已手动冻结' : ($abnormal ? '冻结异常' : '');
+        $row['freeze_abnormal'] = $abnormal ? 1 : 0;
+        return $row;
+    }
+
+    /**
+     * 详情冻结展示。只在已通过查看鉴权后调用，不扩大可见范围。
+     *
+     * @param array $apply
+     * @param int $viewerId
+     * @param bool $draftView
+     * @return array
+     */
+    protected function buildApplyFreezeViewFields(array $apply, $viewerId, $draftView = false)
+    {
+        $frozen = $this->parseFreezeFlag($apply['is_frozen'] ?? 0);
+        $abnormal = $this->hasAbnormalFreezeMark($apply);
+        if ($abnormal) {
+            $this->writeFreezeAppLog('abnormal_detail', $apply);
+        }
+        $reason = trim((string)($apply['freeze_reason'] ?? ''));
+        $frozenAt = trim((string)($apply['frozen_at'] ?? ''));
+        $notice = '';
+        if ($abnormal) {
+            $notice = self::ABNORMAL_FREEZE_HANDLE_MSG;
+            if ($reason !== '') {
+                $notice .= '。记录原因：' . $reason;
+            }
+        } elseif ($frozen === 1) {
+            $notice = '该申请已被管理员手动冻结';
+            if ($reason !== '') {
+                $notice .= '：' . $reason;
+            }
+            if ($frozenAt !== '') {
+                $notice .= '（' . $frozenAt . '）';
+            }
+            $notice .= '。冻结期间不能审批或推进办理；原状态、轮次、记录和数量占用保持不变。';
+        }
+
+        $canManage = !$draftView
+            && (int)($apply['is_deleted'] ?? 0) === 0
+            && in_array((int)($apply['status'] ?? -1), self::FREEZE_APPLY_STATUSES, true)
+            && $this->isDesignatedFreezeApplyAdmin((int)$viewerId);
+
+        return [
+            'is_frozen' => $frozen,
+            'freeze_seq' => $this->parseFreezeSeqValue($apply['freeze_seq'] ?? 0),
+            'freeze_reason' => ($frozen === 1 || $abnormal) ? $reason : '',
+            'frozen_at' => ($frozen === 1 || $abnormal) ? $frozenAt : '',
+            'freeze_abnormal' => $abnormal ? 1 : 0,
+            'freeze_notice' => $notice,
+            'can_freeze' => ($canManage && $frozen !== 1) ? 1 : 0,
+            'can_unfreeze' => ($canManage && $frozen === 1) ? 1 : 0,
+        ];
+    }
+
+    /**
+     * @param string $opinionRaw
+     * @param bool $unfreeze
+     * @return string
+     */
+    protected function extractFreezeLogReasonText($opinionRaw, $unfreeze)
+    {
+        $opinionRaw = trim((string)$opinionRaw);
+        $fallback = $unfreeze ? '已解除手动冻结' : '已手动冻结';
+        if ($opinionRaw === '' || $opinionRaw[0] !== '{') {
+            return $fallback;
+        }
+        $decoded = json_decode($opinionRaw, true);
+        if (!is_array($decoded)) {
+            return $fallback;
+        }
+        $reason = '';
+        if (isset($decoded['reason']) && is_string($decoded['reason'])) {
+            $reason = trim($decoded['reason']);
+        }
+        if ($unfreeze) {
+            $prev = '';
+            if (isset($decoded['prev_freeze_reason']) && is_string($decoded['prev_freeze_reason'])) {
+                $prev = trim($decoded['prev_freeze_reason']);
+            }
+            $text = $fallback;
+            if ($prev !== '') {
+                $text .= '。原冻结原因：' . $prev;
+            }
+            if ($reason !== '') {
+                $text .= '。解冻原因：' . $reason;
+            }
+            return $text;
+        }
+        return $reason !== '' ? $reason : $fallback;
+    }
+
+    /**
+     * @param string $event
+     * @param array $apply
+     * @return void
+     */
+    protected function writeFreezeAppLog($event, array $apply)
+    {
+        try {
+            if (class_exists('\\think\\facade\\Log')) {
+                \think\facade\Log::write(
+                    '[ShippingApplyService::freeze] ' . $event
+                    . ' apply_id=' . (int)($apply['id'] ?? 0)
+                    . ' status=' . (string)($apply['status'] ?? '')
+                    . ' is_deleted=' . (string)($apply['is_deleted'] ?? '')
+                    . ' is_frozen=' . (string)($apply['is_frozen'] ?? '')
+                    . ' freeze_seq=' . (string)($apply['freeze_seq'] ?? ''),
+                    'error'
+                );
+            }
+        } catch (\Throwable $e) {
+            // 诊断日志失败不得覆盖业务结果
+        }
+    }
+
+    /**
+     * @return array|null
+     */
+    protected function resolveFreezeApplyAdmin()
+    {
+        try {
+            $aid = $this->parseStrictPositiveInt(session('aid'), self::FREEZE_DENY_MSG);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        if ($aid !== self::DESIGNATED_FAILED_APPLY_ADMIN_ID) {
+            return null;
+        }
+        try {
+            $row = Db::name('admin')
+                ->where('admin_id', $aid)
+                ->field('admin_id,username,is_open')
+                ->find();
+        } catch (\Throwable $e) {
+            $this->writeFreezeAppLog('auth', ['id' => 0]);
+            return null;
+        }
+        if (empty($row) || !is_array($row)
+            || (int)($row['admin_id'] ?? 0) !== $aid
+            || (int)($row['is_open'] ?? 0) !== 1
+        ) {
+            return null;
+        }
+        $admin = [
+            'admin_id' => $aid,
+            'username' => trim((string)($row['username'] ?? '')),
+            'is_open' => 1,
+        ];
+        return $this->isDesignatedFreezeApplyAdmin($aid, $admin) ? $admin : null;
+    }
+
+    /**
+     * 冻结申请。事务内只锁申请主表行。
+     *
+     * @param mixed $applyId
+     * @param mixed $reason
+     * @param mixed $expectedSeq
+     * @return array
+     */
+    public function freezeApply($applyId, $reason, $expectedSeq)
+    {
+        return $this->executeFreezeMutation('freeze', $applyId, $reason, $expectedSeq);
+    }
+
+    /**
+     * 解除手动冻结。不恢复订单，不自动办理。
+     *
+     * @param mixed $applyId
+     * @param mixed $reason
+     * @param mixed $expectedSeq
+     * @return array
+     */
+    public function unfreezeApply($applyId, $reason, $expectedSeq)
+    {
+        return $this->executeFreezeMutation('unfreeze', $applyId, $reason, $expectedSeq);
+    }
+
+    /**
+     * @param string $action freeze|unfreeze
+     * @param mixed $applyId
+     * @param mixed $reason
+     * @param mixed $expectedSeq
+     * @return array
+     */
+    protected function executeFreezeMutation($action, $applyId, $reason, $expectedSeq)
+    {
+        $admin = $this->resolveFreezeApplyAdmin();
+        if ($admin === null) {
+            return $this->buildFreezeFailResult(self::FREEZE_DENY_MSG, 'forbidden');
+        }
+        $adminId = (int)$admin['admin_id'];
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, '申请ID无效');
+            $reason = $this->normalizeFreezeReason($reason);
+            $expectedSeq = $this->parseExpectedFreezeSeq($expectedSeq);
+        } catch (Exception $e) {
+            return $this->buildFreezeFailResult($e->getMessage(), 'invalid_param');
+        }
+
+        try {
+            $this->beginFreezeApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeFreezeAppLog('begin', ['id' => $applyId]);
+            return $this->buildFreezeFailResult(self::FREEZE_FAIL_MSG, 'failed');
+        }
+
+        $applyNo = '';
+        $status = 0;
+        $round = 0;
+        $orderId = 0;
+        $nextSeq = 0;
+        $now = '';
+        try {
+            $apply = $this->findFreezeApplyForUpdate($applyId);
+            $lockedAdmin = $this->resolveFreezeApplyAdmin();
+            if ($lockedAdmin === null || (int)$lockedAdmin['admin_id'] !== $adminId) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult(self::FREEZE_DENY_MSG, 'forbidden');
+            }
+            if (empty($apply) || !is_array($apply)) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult(self::FREEZE_DENY_MSG, 'not_found');
+            }
+
+            $deleted = $this->parseLinkedOrderFlag($apply['is_deleted'] ?? null);
+            $status = (int)($apply['status'] ?? -1);
+            $currentFrozen = $this->parseFreezeFlag($apply['is_frozen'] ?? 0);
+            $currentSeq = $this->parseFreezeSeqValue($apply['freeze_seq'] ?? 0);
+            if ($deleted !== 0 || !in_array($status, self::FREEZE_APPLY_STATUSES, true)) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult('当前申请状态不允许冻结或解冻', 'not_eligible');
+            }
+            if ($currentSeq !== $expectedSeq) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult(self::FREEZE_STALE_MSG, 'stale_version');
+            }
+            if ($action === 'freeze' && $currentFrozen === 1) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult('该申请已处于手动冻结状态', 'already_frozen');
+            }
+            if ($action === 'unfreeze' && $currentFrozen !== 1) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult('该申请当前未处于手动冻结状态', 'not_frozen');
+            }
+            if ($currentSeq >= self::FREEZE_SEQ_MAX) {
+                $this->safeRollbackFreezeApplyTransaction();
+                return $this->buildFreezeFailResult('冻结版本已达上限，请联系管理员核对', 'seq_overflow');
+            }
+
+            $applyNo = trim((string)($apply['apply_no'] ?? ''));
+            $round = (int)($apply['approval_round'] ?? 0);
+            $orderId = (int)($apply['order_id'] ?? 0);
+            $nextSeq = $currentSeq + 1;
+            $now = $this->currentFreezeApplyTime();
+            $prevReason = trim((string)($apply['freeze_reason'] ?? ''));
+            $prevBy = isset($apply['frozen_by']) && $apply['frozen_by'] !== '' && $apply['frozen_by'] !== null
+                ? (int)$apply['frozen_by'] : null;
+            $prevAt = isset($apply['frozen_at']) && $apply['frozen_at'] !== '' ? (string)$apply['frozen_at'] : null;
+
+            $opinionPayload = [
+                'apply_no' => $applyNo,
+                'apply_id' => $applyId,
+                'operator_admin_id' => $adminId,
+                'before_status' => $status,
+                'after_status' => $status,
+                'approval_round' => $round,
+                'current_stage' => (int)($apply['current_stage'] ?? 0),
+                'reason' => $reason,
+                'freeze_seq_before' => $currentSeq,
+                'freeze_seq_after' => $nextSeq,
+                'is_frozen_before' => $currentFrozen,
+                'is_frozen_after' => $action === 'freeze' ? 1 : 0,
+            ];
+            if ($action === 'unfreeze') {
+                $opinionPayload['prev_frozen_by'] = $prevBy;
+                $opinionPayload['prev_frozen_at'] = $prevAt;
+                $opinionPayload['prev_freeze_reason'] = $prevReason;
+            }
+            $opinionJson = $this->encodeFreezeApplyOpinion($opinionPayload);
+
+            $affected = $action === 'freeze'
+                ? $this->updateFreezeApplyRow($applyId, $adminId, $now, $reason, $currentSeq, $nextSeq)
+                : $this->updateUnfreezeApplyRow($applyId, $now, $currentSeq, $nextSeq);
+            if ($affected !== 1) {
+                throw new \RuntimeException('freeze_update_affected');
+            }
+
+            $operatorName = trim((string)$lockedAdmin['username']);
+            if ($operatorName === '') {
+                $operatorName = 'admin#' . $adminId;
+            }
+            $logId = $this->insertFreezeApplyAuditLog([
+                'shipping_apply_id' => $applyId,
+                'task_id' => null,
+                'operator_id' => $adminId,
+                'operator_name' => mb_substr($operatorName, 0, 100, 'UTF-8'),
+                'operator_role' => 'system_admin',
+                'action' => $action === 'freeze' ? self::FREEZE_APPLY_AUDIT_ACTION : self::UNFREEZE_APPLY_AUDIT_ACTION,
+                'before_status' => $status,
+                'after_status' => $status,
+                'opinion' => $opinionJson,
+                'create_time' => $now,
+            ]);
+            if ($logId <= 0) {
+                throw new \RuntimeException('freeze_audit_insert');
+            }
+        } catch (\Throwable $e) {
+            $this->safeRollbackFreezeApplyTransaction();
+            $this->writeFreezeAppLog($action, ['id' => $applyId]);
+            $msg = self::FREEZE_FAIL_MSG;
+            if ($e instanceof Exception && !($e instanceof \RuntimeException)) {
+                $biz = trim((string)$e->getMessage());
+                if ($biz !== '') {
+                    $msg = $biz;
+                }
+            }
+            return $this->buildFreezeFailResult($msg, 'failed');
+        }
+
+        try {
+            $this->commitFreezeApplyTransaction();
+        } catch (\Throwable $commitErr) {
+            $this->writeFreezeAppLog($action . '.commit_uncertain', ['id' => $applyId]);
+            return [
+                'code' => -200,
+                'msg' => ($action === 'freeze' ? '冻结' : '解冻') . '结果待确认，请刷新后核验，勿重复操作',
+                'data' => [
+                    'apply_id' => $applyId,
+                    'reason' => 'result_uncertain',
+                    'result_uncertain' => true,
+                ],
+            ];
+        }
+
+        $orderLink = ['state' => self::ORDER_LINK_UNKNOWN, 'text' => '暂时无法确认关联订单状态'];
+        try {
+            $orderLink = $this->loadLinkedOrderState($orderId);
+        } catch (\Throwable $e) {
+            $orderLink = $this->buildLinkedOrderState(self::ORDER_LINK_UNKNOWN);
+        }
+        $msg = $action === 'freeze' ? '发货申请已手动冻结' : '已解除手动冻结';
+        $limitText = '';
+        if ($action === 'unfreeze' && ($orderLink['state'] ?? '') !== self::ORDER_LINK_NORMAL) {
+            $limitText = '解除手动冻结后仍不能办理。' . (string)($orderLink['text'] ?? '');
+            $msg .= '。' . $limitText;
+        }
+        return [
+            'code' => 0,
+            'msg' => $msg,
+            'data' => [
+                'apply_id' => $applyId,
+                'apply_no' => $applyNo,
+                'status' => $status,
+                'approval_round' => $round,
+                'is_frozen' => $action === 'freeze' ? 1 : 0,
+                'freeze_seq' => $nextSeq,
+                'order_link_state' => $orderLink['state'] ?? self::ORDER_LINK_UNKNOWN,
+                'order_link_state_text' => $orderLink['text'] ?? '',
+                'unfreeze_limit_text' => $limitText,
+                'result_uncertain' => false,
+            ],
+        ];
+    }
+
+    /**
+     * @param array $payload
+     * @return string
+     * @throws \RuntimeException
+     */
+    protected function encodeFreezeApplyOpinion(array $payload)
+    {
+        $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
+        if ($json === false || !is_string($json) || $json === '') {
+            throw new Exception('冻结审计信息编码失败');
+        }
+        if (!mb_check_encoding($json, 'UTF-8')) {
+            throw new Exception('冻结审计信息编码失败');
+        }
+        $charLen = mb_strlen($json, 'UTF-8');
+        if ($charLen === false) {
+            throw new Exception('冻结审计信息编码失败');
+        }
+        // opinion 为 utf8mb4 VARCHAR(1000)，按最终 JSON 字符数校验；utf8mb4 单字符最多 4 字节
+        if ($charLen > self::APPROVAL_LOG_OPINION_MAX
+            || strlen($json) > (self::APPROVAL_LOG_OPINION_MAX * 4)
+        ) {
+            throw new Exception('冻结审计信息过长');
+        }
+        return $json;
+    }
+
+    /**
+     * @param string $msg
+     * @param string $reason
+     * @return array
+     */
+    protected function buildFreezeFailResult($msg, $reason)
+    {
+        return [
+            'code' => -200,
+            'msg' => (string)$msg,
+            'data' => ['reason' => (string)$reason, 'result_uncertain' => false],
+        ];
+    }
+
+    /**
+     * @return string
+     */
+    protected function currentFreezeApplyTime()
+    {
+        return date('Y-m-d H:i:s');
+    }
+
+    /**
+     * @return void
+     */
+    protected function beginFreezeApplyTransaction()
+    {
+        $pdo = Db::connect()->getConnection()->getPdo();
+        if ($pdo && $pdo->inTransaction()) {
+            throw new \RuntimeException('freeze_nested_transaction');
+        }
+        Db::name('crm_shipping_apply')->getFieldsType();
+        Db::startTrans();
+    }
+
+    /**
+     * @return void
+     */
+    protected function commitFreezeApplyTransaction()
+    {
+        Db::commit();
+    }
+
+    /**
+     * @return void
+     */
+    protected function rollbackFreezeApplyTransaction()
+    {
+        Db::rollback();
+    }
+
+    /**
+     * @return void
+     */
+    protected function safeRollbackFreezeApplyTransaction()
+    {
+        try {
+            $this->rollbackFreezeApplyTransaction();
+        } catch (\Throwable $e) {
+            $this->writeFreezeAppLog('rollback', ['id' => 0]);
+        }
+    }
+
+    /**
+     * @param int $applyId
+     * @return array|null
+     */
+    protected function findFreezeApplyForUpdate($applyId)
+    {
+        $row = Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->lock(true)
+            ->find();
+        return (empty($row) || !is_array($row)) ? null : $row;
+    }
+
+    /**
+     * @param int $applyId
+     * @param int $adminId
+     * @param string $now
+     * @param string $reason
+     * @param int $currentSeq
+     * @param int $nextSeq
+     * @return int
+     */
+    protected function updateFreezeApplyRow($applyId, $adminId, $now, $reason, $currentSeq, $nextSeq)
+    {
+        return (int)Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->where('is_deleted', 0)
+            ->where('is_frozen', 0)
+            ->where('freeze_seq', (int)$currentSeq)
+            ->whereIn('status', self::FREEZE_APPLY_STATUSES)
+            ->update([
+                'is_frozen' => 1,
+                'frozen_by' => (int)$adminId,
+                'frozen_at' => $now,
+                'freeze_reason' => $reason,
+                'freeze_seq' => (int)$nextSeq,
+                'update_time' => $now,
+            ]);
+    }
+
+    /**
+     * @param int $applyId
+     * @param string $now
+     * @param int $currentSeq
+     * @param int $nextSeq
+     * @return int
+     */
+    protected function updateUnfreezeApplyRow($applyId, $now, $currentSeq, $nextSeq)
+    {
+        return (int)Db::name('crm_shipping_apply')
+            ->where('id', (int)$applyId)
+            ->where('is_deleted', 0)
+            ->where('is_frozen', 1)
+            ->where('freeze_seq', (int)$currentSeq)
+            ->whereIn('status', self::FREEZE_APPLY_STATUSES)
+            ->update([
+                'is_frozen' => 0,
+                'frozen_by' => null,
+                'frozen_at' => null,
+                'freeze_reason' => '',
+                'freeze_seq' => (int)$nextSeq,
+                'update_time' => $now,
+            ]);
+    }
+
+    /**
+     * @param array $row
+     * @return int
+     */
+    protected function insertFreezeApplyAuditLog(array $row)
+    {
+        return (int)Db::name('crm_shipping_approval_log')->insertGetId($row);
     }
 }

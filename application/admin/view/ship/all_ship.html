@@ -297,6 +297,20 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
                 templet: function (d) { return escapeHtml(d.status_text || ''); }
             },
             {
+                field: 'freeze_text',
+                title: '手动冻结',
+                width: 120,
+                templet: function (d) {
+                    if (parseInt(d.freeze_abnormal, 10) === 1) {
+                        return '<span style="color:#FF5722;">冻结异常</span>';
+                    }
+                    if (parseInt(d.is_frozen, 10) === 1) {
+                        return '<span style="color:#FF5722;">已手动冻结</span>';
+                    }
+                    return '-';
+                }
+            },
+            {
                 field: 'approval_round',
                 title: '审批轮次',
                 width: 90,
@@ -329,6 +343,16 @@ layui.use(['table', 'form', 'layer', 'laydate'], function () {
         }
         tableIns.reload(opts);
     }
+
+    window.refreshAllShipList = function (resetPage) {
+        try {
+            reloadTable(!!resetPage);
+        } catch (eReload) {
+            try {
+                table.reload('all-ship-table', { where: buildWhere() });
+            } catch (eReload2) {}
+        }
+    };
 
     $('#btn-search').on('click', function () {
         reloadTable(true);
