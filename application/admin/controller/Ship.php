@@ -72,6 +72,14 @@ class Ship extends Common
     /** 发货申请受控取消 CSRF Token 长度 */
     const CANCEL_CSRF_TOKEN_HEX_LEN = 64;
 
+    /** 抄送已读 CSRF */
+    const CC_READ_CSRF_SESSION_KEY = 'ship_cc_read_csrf';
+    const CC_READ_CSRF_TOKEN_HEX_LEN = 64;
+
+    /** 抄送补充确认／历史补齐 CSRF */
+    const CC_ADMIN_CSRF_SESSION_KEY = 'ship_cc_admin_csrf';
+    const CC_ADMIN_CSRF_TOKEN_HEX_LEN = 64;
+
     /**
      * @return ShippingConfigService
      */
@@ -1279,7 +1287,244 @@ class Ship extends Common
         $this->assign('cancelCsrfTokenJson', json_encode((string)$cancelCsrfToken, JSON_UNESCAPED_SLASHES));
         $this->assign('cancelUrlJson', json_encode((string)$cancelUrl, JSON_UNESCAPED_SLASHES));
 
+        $ccAdminCsrf = '';
+        $sessionAidForCc = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($sessionAidForCc > 0 && $this->getShippingApplyService()->isDesignatedFailedApplyAdmin($sessionAidForCc)) {
+            try {
+                $ccAdminCsrf = $this->ensureNamedCsrfToken(self::CC_ADMIN_CSRF_SESSION_KEY, $sessionAidForCc);
+            } catch (\Throwable $e) {
+                $ccAdminCsrf = '';
+            }
+        }
+        $this->assign('ccAdminCsrfTokenJson', json_encode((string)$ccAdminCsrf, JSON_UNESCAPED_SLASHES));
+        $this->assign('ccSwitchConfirmUrlJson', json_encode((string)url('Ship/confirmCcSwitch'), JSON_UNESCAPED_SLASHES));
+        $this->assign('ccRecipientConfirmUrlJson', json_encode((string)url('Ship/confirmCcRecipient'), JSON_UNESCAPED_SLASHES));
+        $this->assign('ccBackfillUrlJson', json_encode((string)url('Ship/backfillCcBill'), JSON_UNESCAPED_SLASHES));
+        $this->assign('ccSwitchPreviewUrlJson', json_encode((string)url('Ship/previewCcSwitch'), JSON_UNESCAPED_SLASHES));
+        $this->assign('ccRecipientPreviewUrlJson', json_encode((string)url('Ship/previewCcRecipient'), JSON_UNESCAPED_SLASHES));
+        $this->assign('ccBackfillPreviewUrlJson', json_encode((string)url('Ship/previewBackfillCcBill'), JSON_UNESCAPED_SLASHES));
+
         return $this->fetch('ship/apply_detail');
+    }
+
+    public function myCc()
+    {
+        $serviceCc = new \app\admin\service\ShippingCcService();
+        if (request()->isPost()) {
+            $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+            $list = $serviceCc->listMyCc($aid, Request::param());
+            if (is_array($list) && isset($list['data']) && is_array($list['data'])) {
+                foreach ($list['data'] as $idx => $row) {
+                    if (is_array($row)) {
+                        $list['data'][$idx] = $this->maskShippingOutput($row);
+                    }
+                }
+            }
+            return json($list);
+        }
+        return $this->fetch('ship/my_cc');
+    }
+
+    public function ccDetail()
+    {
+        if (request()->isPost()) {
+            return json(['code' => -200, 'msg' => '详情接口仅支持查看', 'data' => []]);
+        }
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        $applyId = $this->parseDecidePositiveInt(Request::param('apply_id', 0));
+        $round = (int)Request::param('round', 0);
+        $ccId = $this->parseDecidePositiveInt(Request::param('cc_id', 0));
+        $result = (new \app\admin\service\ShippingCcService())->getCcDetailForViewer($aid, $applyId, $round, $ccId);
+        if (!is_array($result) || (int)($result['code'] ?? -1) !== 0) {
+            return $this->error(is_array($result) ? (string)($result['msg'] ?? '无权查看或记录不存在') : '无权查看或记录不存在');
+        }
+        $data = $this->maskShippingOutput($result['data']);
+        $csrf = '';
+        if ($aid > 0 && !empty($data['can_mark_read'])) {
+            try {
+                $csrf = $this->ensureNamedCsrfToken(self::CC_READ_CSRF_SESSION_KEY, $aid);
+            } catch (\Throwable $e) {
+                $csrf = '';
+            }
+        }
+        $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
+        $this->assign('ccReadCsrfTokenJson', json_encode((string)$csrf, JSON_UNESCAPED_SLASHES));
+        $this->assign('ccReadUrlJson', json_encode((string)url('Ship/markCcRead'), JSON_UNESCAPED_SLASHES));
+        return $this->fetch('ship/cc_detail');
+    }
+
+    public function markCcRead()
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'POST') {
+            return json(['code' => -200, 'msg' => '仅支持 POST 提交', 'data' => []]);
+        }
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($aid <= 0) {
+            return json(['code' => -200, 'msg' => '请先登录', 'data' => []]);
+        }
+        $params = $this->request->post(false);
+        $params = is_array($params) ? $params : [];
+        $csrfCheck = $this->validateNamedCsrfToken(
+            self::CC_READ_CSRF_SESSION_KEY,
+            array_key_exists('csrf_token', $params) ? $params['csrf_token'] : null,
+            $aid
+        );
+        if ($csrfCheck['ok'] !== true) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg'], 'data' => []]);
+        }
+        $applyId = $this->parseDecidePositiveInt(array_key_exists('apply_id', $params) ? $params['apply_id'] : null);
+        $round = $this->parseDecidePositiveInt(array_key_exists('approval_round', $params) ? $params['approval_round'] : null);
+        return json((new \app\admin\service\ShippingCcService())->markMyCcRead($aid, $applyId, $round));
+    }
+
+    public function factoryBillList()
+    {
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        $svc = new \app\admin\service\ShippingFactoryBillService();
+        if (request()->isPost()) {
+            return json($svc->listAllBillsForAdmin($aid, Request::param()));
+        }
+        if (!$this->getShippingApplyService()->isDesignatedFailedApplyAdmin($aid)) {
+            return $this->error('无权查看或记录不存在');
+        }
+        return $this->fetch('ship/factory_bill_list');
+    }
+
+    public function factoryBillDetail()
+    {
+        if (request()->isPost()) {
+            return json(['code' => -200, 'msg' => '详情接口仅支持查看', 'data' => []]);
+        }
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        $billId = $this->parseDecidePositiveInt(Request::param('id', 0));
+        $result = (new \app\admin\service\ShippingFactoryBillService())->getBillDetailForViewer($aid, $billId);
+        if (!is_array($result) || (int)($result['code'] ?? -1) !== 0) {
+            return $this->error(is_array($result) ? (string)($result['msg'] ?? '无权查看或记录不存在') : '无权查看或记录不存在');
+        }
+        $data = $this->maskShippingOutput($result['data']);
+        $this->assign('detailJson', json_encode($data, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP));
+        return $this->fetch('ship/factory_bill_detail');
+    }
+
+    public function previewCcSwitch()
+    {
+        return $this->handleCcAdminPreview('switch');
+    }
+
+    public function previewCcRecipient()
+    {
+        return $this->handleCcAdminPreview('recipient');
+    }
+
+    public function previewBackfillCcBill()
+    {
+        return $this->handleCcAdminPreview('backfill');
+    }
+
+    public function confirmCcSwitch()
+    {
+        return $this->handleCcAdminWrite('switch');
+    }
+
+    public function confirmCcRecipient()
+    {
+        return $this->handleCcAdminWrite('recipient');
+    }
+
+    public function backfillCcBill()
+    {
+        return $this->handleCcAdminWrite('backfill');
+    }
+
+    protected function handleCcAdminPreview($kind)
+    {
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($aid <= 0 || !$this->getShippingApplyService()->isDesignatedFailedApplyAdmin($aid)) {
+            return json(['code' => -200, 'msg' => '无权操作或记录不存在', 'data' => []]);
+        }
+        $applyId = $this->parseDecidePositiveInt(Request::param('apply_id', 0));
+        $cc = new \app\admin\service\ShippingCcService();
+        if ($kind === 'switch') {
+            return json($cc->previewSwitchConfirm($applyId));
+        }
+        if ($kind === 'recipient') {
+            return json($cc->previewRecipientConfirm($applyId));
+        }
+        return json($this->getShippingApplyService()->previewBackfillCcBill($applyId));
+    }
+
+    protected function handleCcAdminWrite($kind)
+    {
+        if ($this->resolveRecycleRequestMethod() !== 'POST') {
+            return json(['code' => -200, 'msg' => '仅支持 POST 提交', 'data' => []]);
+        }
+        $aid = $this->normalizeSubmitSessionAid($this->getSubmitSessionAid());
+        if ($aid <= 0 || !$this->getShippingApplyService()->isDesignatedFailedApplyAdmin($aid)) {
+            return json(['code' => -200, 'msg' => '无权操作或记录不存在', 'data' => []]);
+        }
+        $params = $this->request->post(false);
+        $params = is_array($params) ? $params : [];
+        $csrfCheck = $this->validateNamedCsrfToken(
+            self::CC_ADMIN_CSRF_SESSION_KEY,
+            array_key_exists('csrf_token', $params) ? $params['csrf_token'] : null,
+            $aid
+        );
+        if ($csrfCheck['ok'] !== true) {
+            return json(['code' => -200, 'msg' => $csrfCheck['msg'], 'data' => []]);
+        }
+        $applyId = $this->parseDecidePositiveInt(array_key_exists('apply_id', $params) ? $params['apply_id'] : null);
+        $reason = array_key_exists('reason', $params) ? $params['reason'] : '';
+        $second = array_key_exists('second_confirm', $params) ? $params['second_confirm'] : null;
+        $cc = new \app\admin\service\ShippingCcService();
+        if ($kind === 'switch') {
+            return json($cc->saveSwitchConfirm(
+                $applyId,
+                array_key_exists('cc_super_admin', $params) ? $params['cc_super_admin'] : null,
+                array_key_exists('cc_team_leader', $params) ? $params['cc_team_leader'] : null,
+                $reason,
+                $second
+            ));
+        }
+        if ($kind === 'recipient') {
+            $recipients = [];
+            foreach (['product_director', 'super_admin', 'finance'] as $role) {
+                if (array_key_exists($role, $params) && $params[$role] !== '' && $params[$role] !== null) {
+                    $recipients[$role] = $params[$role];
+                }
+            }
+            return json($cc->saveRecipientConfirm($applyId, $recipients, $reason, $second));
+        }
+        return json($this->getShippingApplyService()->backfillCcBill($applyId, $reason, $second));
+    }
+
+    protected function ensureNamedCsrfToken($sessionKey, $aid)
+    {
+        $aid = (int)$aid;
+        $record = session($sessionKey);
+        if (is_array($record)
+            && isset($record['aid'], $record['token'])
+            && (int)$record['aid'] === $aid
+            && is_string($record['token'])
+            && preg_match('/^[a-fA-F0-9]{64}$/D', $record['token'])
+        ) {
+            return (string)$record['token'];
+        }
+        $token = bin2hex(random_bytes(32));
+        session($sessionKey, ['aid' => $aid, 'token' => $token]);
+        return $token;
+    }
+
+    protected function validateNamedCsrfToken($sessionKey, $raw, $aid)
+    {
+        $fail = ['ok' => false, 'msg' => '安全校验失败，请刷新页面后重试'];
+        if (!is_string($raw) || !preg_match('/^[a-fA-F0-9]{64}$/D', $raw)) {
+            return $fail;
+        }
+        $record = session($sessionKey);
+        if (!is_array($record) || (int)($record['aid'] ?? 0) !== (int)$aid || !hash_equals((string)($record['token'] ?? ''), $raw)) {
+            return $fail;
+        }
+        return ['ok' => true, 'msg' => ''];
     }
 
     /**

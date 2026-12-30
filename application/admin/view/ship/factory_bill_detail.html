@@ -1,0 +1,100 @@
+{include file="common/head"/}
+<style>
+    .bill-detail-wrap { padding: 12px 16px 24px; }
+    .bill-notice { padding: 10px 12px; background: #fff8e6; border: 1px solid #f5d48a; margin-bottom: 12px; }
+</style>
+</head>
+<body class="skin-<?php if(!empty($_COOKIE['skin'])){echo $_COOKIE['skin'];}else{echo '0';setcookie('skin','0');}?>">
+<div class="admin-main bill-detail-wrap">
+    <div class="bill-notice" id="bill-notice"></div>
+    <div class="layui-card">
+        <div class="layui-card-header">厂家清单（内部只读）</div>
+        <div class="layui-card-body" id="bill-header"></div>
+    </div>
+    <div class="layui-card">
+        <div class="layui-card-header">清单明细</div>
+        <div class="layui-card-body" id="bill-items"></div>
+    </div>
+</div>
+{include file="common/foot"/}
+<script>
+layui.use(['layer'], function () {
+    var payload = {$detailJson|default='null'|raw};
+    var $ = layui.$;
+    if (!payload || !payload.bill_no) {
+        $('#bill-notice').text('无权查看或记录不存在');
+        return;
+    }
+    function asText(v) {
+        if (v === null || typeof v === 'undefined') {
+            return '';
+        }
+        return String(v);
+    }
+    function appendTextP(box, parts) {
+        var p = document.createElement('p');
+        var i;
+        for (i = 0; i < parts.length; i++) {
+            p.appendChild(document.createTextNode(asText(parts[i])));
+        }
+        box.appendChild(p);
+    }
+    function appendCell(tr, tagName, value) {
+        var cell = document.createElement(tagName);
+        cell.textContent = asText(value);
+        tr.appendChild(cell);
+        return cell;
+    }
+    var notice = payload.bill_status_notice || '已生成，未下发。本页不代表已接单或已实发。';
+    if (payload.factory_master_invalid == 1) {
+        notice += ' 厂家主档已失效，请人工核查，系统未自动改派。';
+    }
+    $('#bill-notice').text(notice);
+    var headerBox = document.getElementById('bill-header');
+    headerBox.textContent = '';
+    appendTextP(headerBox, ['清单编号：', payload.bill_no]);
+    appendTextP(headerBox, ['申请编号：', (payload.apply_no || ''), '　轮次：', (payload.approval_round || '')]);
+    appendTextP(headerBox, ['厂家：', (payload.factory_name || '')]);
+    appendTextP(headerBox, ['状态：', (payload.bill_status_text || '')]);
+    appendTextP(headerBox, ['收货人：', (payload.receiver_name || ''), '　电话：', (payload.receiver_phone || '')]);
+    appendTextP(headerBox, ['地址：', (payload.receiver_address || '')]);
+    if (payload.purchase_amount_total != null) {
+        appendTextP(headerBox, ['采购合计：', payload.purchase_amount_total]);
+    }
+    var items = payload.items || [];
+    var itemsBox = document.getElementById('bill-items');
+    itemsBox.textContent = '';
+    var table = document.createElement('table');
+    table.className = 'layui-table';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    appendCell(headRow, 'th', '行号');
+    appendCell(headRow, 'th', '产品');
+    appendCell(headRow, 'th', '规格');
+    appendCell(headRow, 'th', '数量');
+    if (items[0] && items[0].purchase_unit_price != null) {
+        appendCell(headRow, 'th', '采购单价');
+        appendCell(headRow, 'th', '采购金额');
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    for (var i = 0; i < items.length; i++) {
+        var it = items[i] || {};
+        var tr = document.createElement('tr');
+        appendCell(tr, 'td', (it.apply_line_no || ''));
+        appendCell(tr, 'td', (it.product_name || ''));
+        appendCell(tr, 'td', (it.spec_model || ''));
+        appendCell(tr, 'td', (it.apply_qty || ''));
+        if (it.purchase_unit_price != null) {
+            appendCell(tr, 'td', it.purchase_unit_price);
+            appendCell(tr, 'td', it.purchase_amount);
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    itemsBox.appendChild(table);
+});
+</script>
+</body>
+</html>

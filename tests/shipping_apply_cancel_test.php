@@ -679,7 +679,10 @@ ok(empty($elig['ok']) && $elig['state'] === 'missing', 'L 订单缺失拒绝');
 $elig = $enc->call('classifyCancelOrderEligibility', [9, ['id' => 9, 'check_status' => 'x', 'is_deleted' => 0]]);
 ok(empty($elig['ok']) && $elig['state'] === 'unknown', 'L 状态无法确认拒绝');
 $probe = $logic->probeCancelFulfillmentStructure();
-ok(empty($probe['ok']) || empty($probe['phase1_allowed']) || $probe['scope'] === ShippingApplyService::CANCEL_SCOPE_PHASE1, 'L 无隔离库时探测失败或结构未建设', $probe);
+ok(empty($probe['ok']) || empty($probe['phase1_allowed'])
+    || $probe['scope'] === ShippingApplyService::CANCEL_SCOPE_PHASE1
+    || $probe['scope'] === ShippingApplyService::CANCEL_SCOPE_M43,
+    'L 探测失败、首期范围或已接入的M4-3清单作废范围', $probe);
 
 // ---------------------------------------------------------------- 路径探测
 $kind = 'P';
@@ -721,7 +724,10 @@ function pathProbeDeniedInspect(CancelPathProbeService $svc): bool
 $childAbsent = spawnPathProbe('--path-probe');
 $cj = is_array($childAbsent['json']) ? $childAbsent['json'] : [];
 ok($childAbsent['code'] === 0 && empty($cj['app_path_defined']) && !empty($cj['think_app_path_set'])
-    && !empty($cj['resolve']['ok']) && !empty($cj['inspect_ok']) && $cj['inspect_found'] === [],
+    && !empty($cj['resolve']['ok']) && !empty($cj['inspect_ok'])
+    && is_array($cj['inspect_found'])
+    && in_array('admin/service/ShippingFactoryBillService.php', $cj['inspect_found'], true)
+    && !in_array('admin/controller/ShippingDelivery.php', $cj['inspect_found'], true),
     'P1 APP_PATH未定义时可靠来源可解析并检查实际目录', $childAbsent);
 if (($cj['probe_db'] ?? '') === 'iso') {
     ok(!empty($cj['probe']['ok']) && array_key_exists('phase1_allowed', (array)$cj['probe'])
@@ -1011,7 +1017,10 @@ $super2 = mkAdmin('sup2', 1);
 $acc393 = mkAdmin('a393', 15);
 $factory = (int)Db::name('crm_product_category')->insertGetId(['category_name' => $tag . '厂家', 'add_time' => time(), 'edit_time' => time(), 'is_deleted' => 0]);
 Db::name('crm_shipping_config')->where('config_key', 'product_director_id')->update(['config_value' => (string)$dir]);
+Db::name('crm_shipping_config')->where('config_key', 'finance_cc_user_id')->update(['config_value' => (string)$acc393]);
 Db::name('crm_shipping_config')->where('config_key', 'approval_threshold')->update(['config_value' => '10000']);
+Db::name('crm_shipping_config')->where('config_key', 'cc_super_admin')->update(['config_value' => '1']);
+Db::name('crm_shipping_config')->where('config_key', 'cc_team_leader')->update(['config_value' => '1']);
 $origAdminOpen = (int)Db::name('admin')->where('admin_id', 1)->value('is_open');
 Db::name('admin')->where('admin_id', 1)->update(['is_open' => 1]);
 $svc = new CancelTestService();
@@ -1187,7 +1196,7 @@ function http($svc, string $action, string $method = 'GET', array $get = [], arr
 try {
     same('REPEATABLE-READ', Db::query('SELECT @@tx_isolation AS i')[0]['i'], 'DB 隔离库为REPEATABLE-READ');
     $probe = $svc->probeCancelFulfillmentStructure();
-    ok(!empty($probe['ok']) && !empty($probe['phase1_allowed']) && $probe['scope'] === ShippingApplyService::CANCEL_SCOPE_PHASE1, 'D 当前履约结构未建设允许首期范围', $probe);
+    ok(!empty($probe['ok']) && !empty($probe['phase1_allowed']) && $probe['scope'] === ShippingApplyService::CANCEL_SCOPE_M43, 'D 厂家清单表与作废服务已接入允许M4-3取消范围', $probe);
 
     $o50 = mkOrder([$pm, $pm]);
     $a50 = toApproved($o50);
@@ -1218,7 +1227,7 @@ try {
     $cop = json_decode((string)$clog[0]['opinion'], true);
     ok(count($clog) === 1 && $clog[0]['task_id'] === null && (int)$clog[0]['before_status'] === 50 && (int)$clog[0]['after_status'] === 60
         && ($cop['reason'] ?? '') === "中文\"原因\"\n第二行"
-        && ($cop['fulfillment_scope'] ?? '') === ShippingApplyService::CANCEL_SCOPE_PHASE1
+        && ($cop['fulfillment_scope'] ?? '') === ShippingApplyService::CANCEL_SCOPE_M43
         && (int)($cop['item_count'] ?? 0) === 2
         && !isset($cop['items']), 'C01/C08 取消审计完整且不多产品膨胀', $cop);
     ok(denied(cancelNow($a50, '重复取消'), '不允许') && count(logsOf($a50, 'cancel_apply')) === 1, 'C11 重复取消拒绝且不重复审计');
@@ -1356,13 +1365,13 @@ try {
     $probeA = toApproved(mkOrder());
     ok(denied(cancelNow($probeA, '探测失败'), '无法确认') && (int)applyRow($probeA)['status'] === 50, 'C10 结构探测失败拒绝');
     $svc->fail['probe'] = 0;
-    Db::execute('CREATE TABLE IF NOT EXISTS crm_shipping_factory_bill (id INT PRIMARY KEY)');
+    Db::execute('CREATE TABLE IF NOT EXISTS crm_shipping_delivery (id INT PRIMARY KEY)');
     $tblA = toApproved(mkOrder());
     $probeTbl = $svc->probeCancelFulfillmentStructure();
-    ok(empty($probeTbl['phase1_allowed']), 'C10 履约表出现后首期范围关闭', $probeTbl);
-    ok(denied(cancelNow($tblA, '表已出现'), '尚未接入') && (int)applyRow($tblA)['status'] === 50, 'C10 履约结构出现但未接入拒绝');
-    Db::execute('DROP TABLE IF EXISTS crm_shipping_factory_bill');
-    ok(!empty($svc->probeCancelFulfillmentStructure()['phase1_allowed']), 'C10 履约表移除后恢复首期探测');
+    ok(empty($probeTbl['phase1_allowed']), 'C10 未来接单表出现后范围关闭', $probeTbl);
+    ok(denied(cancelNow($tblA, '表已出现'), '尚未接入') && (int)applyRow($tblA)['status'] === 50, 'C10 未来履约结构出现但未接入拒绝');
+    Db::execute('DROP TABLE IF EXISTS crm_shipping_delivery');
+    ok(!empty($svc->probeCancelFulfillmentStructure()['phase1_allowed']), 'C10 未来履约表移除后恢复M4-3探测');
 
     $svc->fail['path'] = 1;
     $pathOrder = mkOrder();
@@ -1528,6 +1537,6 @@ try {
     ok(false, '隔离库用例异常中断', $e->getMessage() . ' @' . $e->getFile() . ':' . $e->getLine());
 }
 
-try { Db::execute('DROP TABLE IF EXISTS crm_shipping_factory_bill'); } catch (Throwable $e) {}
+try { Db::execute('DROP TABLE IF EXISTS crm_shipping_delivery'); } catch (Throwable $e) {}
 Db::name('admin')->where('admin_id', 1)->update(['is_open' => $origAdminOpen]);
 finish();

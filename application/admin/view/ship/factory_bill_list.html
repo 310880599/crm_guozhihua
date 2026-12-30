@@ -1,0 +1,51 @@
+{include file="common/head"/}
+<style>.bill-list-wrap { padding: 12px 16px 20px; }</style>
+</head>
+<body class="skin-<?php if(!empty($_COOKIE['skin'])){echo $_COOKIE['skin'];}else{echo '0';setcookie('skin','0');}?>">
+<div class="admin-main bill-list-wrap">
+    <fieldset class="layui-elem-field">
+        <legend>厂家清单（内部只读）</legend>
+        <div class="layui-card">
+            <div class="layui-card-body">
+                <p>当前清单均为已生成未下发或已作废，不代表厂家已接单或已实发。</p>
+                <input type="text" id="keyword" class="layui-input" style="width:280px;display:inline-block;" placeholder="清单编号 / 申请编号 / 厂家">
+                <button type="button" class="layui-btn" id="btn-search">搜索</button>
+                <table class="layui-hide" id="bill-table" lay-filter="bill-table"></table>
+            </div>
+        </div>
+    </fieldset>
+</div>
+{include file="common/foot"/}
+<script>
+layui.use(['table'], function () {
+    var table = layui.table;
+    var $ = layui.$;
+    var listUrl = '{:url("Ship/factoryBillList")}';
+    var detailUrl = '{:url("Ship/factoryBillDetail")}';
+    function load() {
+        table.render({
+            elem: '#bill-table',
+            url: listUrl,
+            method: 'post',
+            where: {keyword: $('#keyword').val() || ''},
+            page: true,
+            cols: [[
+                {field: 'bill_no', title: '清单编号', minWidth: 180},
+                {field: 'apply_no', title: '申请编号', minWidth: 150},
+                {field: 'factory_name', title: '厂家', minWidth: 120},
+                {field: 'item_count', title: '行数', width: 70},
+                {field: 'purchase_amount_total', title: '采购合计', width: 110},
+                {field: 'bill_status_text', title: '状态', minWidth: 120},
+                {field: 'generated_at', title: '生成时间', minWidth: 160},
+                {title: '操作', width: 90, templet: function (d) {
+                    return '<a class="layui-btn layui-btn-xs" href="' + detailUrl + '?id=' + d.id + '">查看</a>';
+                }}
+            ]]
+        });
+    }
+    $('#btn-search').on('click', load);
+    load();
+});
+</script>
+</body>
+</html>

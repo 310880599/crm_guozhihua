@@ -245,6 +245,20 @@
         </div>
     </div>
 
+    <div class="layui-card" id="card-cc-bill" style="display:none;">
+        <div class="layui-card-header">抄送与厂家清单</div>
+        <div class="layui-card-body">
+            <div id="sec-cc-bill-notice" class="apply-detail-empty" style="text-align:left;color:#a66b00;margin-bottom:8px;"></div>
+            <div id="sec-cc-records"></div>
+            <div id="sec-factory-bills"></div>
+            <div id="sec-cc-admin-actions" style="display:none;margin-top:10px;">
+                <button type="button" class="layui-btn layui-btn-sm" id="btn-cc-switch-confirm">抄送开关补充确认</button>
+                <button type="button" class="layui-btn layui-btn-sm" id="btn-cc-recipient-confirm">抄送对象补充确认</button>
+                <button type="button" class="layui-btn layui-btn-sm layui-btn-normal" id="btn-cc-backfill">单笔补齐抄送与清单</button>
+            </div>
+        </div>
+    </div>
+
     <div class="layui-card" id="card-progress">
         <div class="layui-card-header">审批进度</div>
         <div class="layui-card-body">
@@ -309,6 +323,13 @@ layui.use(['layer'], function () {
     var pageUnfreezeUrl = {$unfreezeUrlJson|default='""'|raw};
     var pageCancelCsrfToken = {$cancelCsrfTokenJson|default='""'|raw};
     var pageCancelUrl = {$cancelUrlJson|default='""'|raw};
+    var pageCcAdminCsrfToken = {$ccAdminCsrfTokenJson|default='""'|raw};
+    var pageCcSwitchConfirmUrl = {$ccSwitchConfirmUrlJson|default='""'|raw};
+    var pageCcRecipientConfirmUrl = {$ccRecipientConfirmUrlJson|default='""'|raw};
+    var pageCcBackfillUrl = {$ccBackfillUrlJson|default='""'|raw};
+    var pageCcSwitchPreviewUrl = {$ccSwitchPreviewUrlJson|default='""'|raw};
+    var pageCcRecipientPreviewUrl = {$ccRecipientPreviewUrlJson|default='""'|raw};
+    var pageCcBackfillPreviewUrl = {$ccBackfillPreviewUrlJson|default='""'|raw};
     var pageApplyId = parseInt('{$applyId|default=0}', 10) || 0;
 
     function escapeHtml(str) {
@@ -486,6 +507,48 @@ layui.use(['layer'], function () {
         }
     }
     $('#sec-items').html(itemHtml);
+
+    var ccNotice = String(detailPayload.cc_bill_notice || '');
+    var ccRecords = detailPayload.cc_records || [];
+    var factoryBills = detailPayload.factory_bills || [];
+    if (ccNotice || ccRecords.length || factoryBills.length
+        || detailPayload.can_confirm_cc_switch == 1
+        || detailPayload.can_backfill_cc_bill == 1) {
+        $('#card-cc-bill').show();
+        $('#sec-cc-bill-notice').text(ccNotice || '抄送记录仅表示系统内知会，不代表短信、微信或邮件已送达。');
+        var ccHtml = '';
+        if (ccRecords.length) {
+            ccHtml += '<table class="layui-table" lay-size="sm"><thead><tr><th>抄送人</th><th>角色</th><th>已读</th></tr></thead><tbody>';
+            for (var ci = 0; ci < ccRecords.length; ci++) {
+                var cr = ccRecords[ci] || {};
+                ccHtml += '<tr><td>' + escapeHtml(cr.user_name || '-') + '</td><td>' + escapeHtml(cr.cc_type || '-') + '</td><td>' + (parseInt(cr.is_read, 10) === 1 ? '已读' : '未读') + '</td></tr>';
+            }
+            ccHtml += '</tbody></table>';
+        }
+        $('#sec-cc-records').html(ccHtml);
+        var billHtml = '';
+        if (factoryBills.length) {
+            billHtml += '<table class="layui-table" lay-size="sm"><thead><tr><th>清单编号</th><th>厂家</th><th>状态</th></tr></thead><tbody>';
+            for (var bi = 0; bi < factoryBills.length; bi++) {
+                var br = factoryBills[bi] || {};
+                billHtml += '<tr><td><a href="{:url(\'Ship/factoryBillDetail\')}?id=' + encodeURIComponent(br.id || '') + '">' + escapeHtml(br.bill_no || '-') + '</a></td><td>' + escapeHtml(br.factory_name || '-') + '</td><td>' + escapeHtml(br.bill_status_text || '-') + '</td></tr>';
+            }
+            billHtml += '</tbody></table>';
+        }
+        $('#sec-factory-bills').html(billHtml);
+        if (pageCcAdminCsrfToken && (detailPayload.can_confirm_cc_switch == 1 || detailPayload.can_confirm_cc_recipient == 1 || detailPayload.can_backfill_cc_bill == 1)) {
+            $('#sec-cc-admin-actions').show();
+            if (detailPayload.can_confirm_cc_switch != 1) {
+                $('#btn-cc-switch-confirm').hide();
+            }
+            if (detailPayload.can_confirm_cc_recipient != 1) {
+                $('#btn-cc-recipient-confirm').hide();
+            }
+            if (detailPayload.can_backfill_cc_bill != 1) {
+                $('#btn-cc-backfill').hide();
+            }
+        }
+    }
 
     var stages = (progress && progress.stages) ? progress.stages : [];
     var progressHtml = '';
@@ -1121,6 +1184,96 @@ layui.use(['layer'], function () {
             }
         });
     }
+
+    var ccAdminSubmitting = false;
+    function isCcAdminUncertain(res) {
+        var data = (res && res.data && typeof res.data === 'object') ? res.data : {};
+        return data.result_uncertain === true || data.result_uncertain === 1 || data.result_uncertain === '1' || data.reason === 'result_uncertain';
+    }
+    function postCcAdmin(url, extra, title) {
+        if (!pageCcAdminCsrfToken || !url || pageApplyId <= 0) {
+            layer.msg('当前无法办理该操作', { icon: 2 });
+            return;
+        }
+        if (ccAdminSubmitting) {
+            layer.msg('正在提交，请勿重复操作', { icon: 0 });
+            return;
+        }
+        layer.prompt({ title: title + '（请填写原因）', formType: 2 }, function (reason, idx) {
+            reason = $.trim(reason || '');
+            if (!reason) {
+                layer.msg('请填写原因', { icon: 2 });
+                return;
+            }
+            layer.close(idx);
+            layer.confirm('确认执行「' + title + '」？该操作不会改写原提交快照，也不会下发厂家清单。', { icon: 3, title: '二次确认' }, function (cIndex) {
+                layer.close(cIndex);
+                if (ccAdminSubmitting) {
+                    return;
+                }
+                ccAdminSubmitting = true;
+                var data = $.extend({ csrf_token: pageCcAdminCsrfToken, apply_id: pageApplyId, reason: reason, second_confirm: 1 }, extra || {});
+                $.post(url, data, function (res) {
+                    if (isCcAdminUncertain(res)) {
+                        layer.msg((res && res.msg) ? res.msg : '操作结果待确认，请刷新后核验，勿重复操作', { icon: 0, time: 3500 }, function () {
+                            location.reload();
+                        });
+                        return;
+                    }
+                    layer.msg((res && res.msg) ? res.msg : '完成', { icon: (res && res.code == 0) ? 1 : 2 });
+                    if (res && res.code == 0) {
+                        location.reload();
+                        return;
+                    }
+                    ccAdminSubmitting = false;
+                }, 'json').fail(function () {
+                    layer.msg('请求结果未能确认，请刷新核对，勿重复提交', { icon: 0, time: 3500 }, function () {
+                        location.reload();
+                    });
+                });
+            });
+        });
+    }
+    $('#btn-cc-switch-confirm').on('click', function () {
+        $.get(pageCcSwitchPreviewUrl, { apply_id: pageApplyId }, function (res) {
+            if (!res || res.code != 0) {
+                layer.msg((res && res.msg) ? res.msg : '预览失败', { icon: 2 });
+                return;
+            }
+            var d = res.data || {};
+            var superVal = window.prompt('确认抄送超级管理员：填 1 开启或 0 关闭。当前配置仅供对照：' + d.current_config_cc_super_admin, d.current_config_cc_super_admin);
+            var leaderVal = window.prompt('确认抄送销售主管：填 1 开启或 0 关闭。当前配置仅供对照：' + d.current_config_cc_team_leader, d.current_config_cc_team_leader);
+            if (superVal === null || leaderVal === null) {
+                return;
+            }
+            postCcAdmin(pageCcSwitchConfirmUrl, { cc_super_admin: superVal, cc_team_leader: leaderVal }, '抄送开关补充确认');
+        }, 'json');
+    });
+    $('#btn-cc-recipient-confirm').on('click', function () {
+        $.get(pageCcRecipientPreviewUrl, { apply_id: pageApplyId }, function (res) {
+            if (!res || res.code != 0) {
+                layer.msg((res && res.msg) ? res.msg : '预览失败', { icon: 2 });
+                return;
+            }
+            var orig = (res.data && res.data.original) ? res.data.original : {};
+            var director = window.prompt('产品总监抄送 admin_id（可留空表示本次不改该项）', orig.product_director_id || '');
+            var finance = window.prompt('财务抄送 admin_id（可留空表示本次不改该项）', orig.finance_cc_user_id || '');
+            var extra = {};
+            if (director) { extra.product_director = director; }
+            if (finance) { extra.finance = finance; }
+            extra.super_admin = 1;
+            postCcAdmin(pageCcRecipientConfirmUrl, extra, '抄送对象补充确认');
+        }, 'json');
+    });
+    $('#btn-cc-backfill').on('click', function () {
+        $.get(pageCcBackfillPreviewUrl, { apply_id: pageApplyId }, function (res) {
+            if (!res || res.code != 0) {
+                layer.msg((res && res.msg) ? res.msg : '预览失败', { icon: 2 });
+                return;
+            }
+            postCcAdmin(pageCcBackfillUrl, {}, '单笔补齐抄送与厂家清单');
+        }, 'json');
+    });
 
     if (canCancel && pageCancelCsrfToken && pageCancelUrl && pageApplyId > 0) {
         $('#sec-cancel-actions').show();

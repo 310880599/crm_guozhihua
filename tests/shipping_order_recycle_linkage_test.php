@@ -625,10 +625,14 @@ $pm1 = mkAdmin('pm1', 14);
 $pm2 = mkAdmin('pm2', 14);
 $dir = mkAdmin('dir', 13);
 $super2 = mkAdmin('sup2', 1);
+$fin = mkAdmin('fin', 15);
 $factory = (int)Db::name('crm_product_category')->insertGetId(['category_name' => $tag . '厂家', 'add_time' => time(), 'edit_time' => time(), 'is_deleted' => 0]);
 $origCfg = Db::name('crm_shipping_config')->column('config_value', 'config_key');
 Db::name('crm_shipping_config')->where('config_key', 'product_director_id')->update(['config_value' => (string)$dir]);
+Db::name('crm_shipping_config')->where('config_key', 'finance_cc_user_id')->update(['config_value' => (string)$fin]);
 Db::name('crm_shipping_config')->where('config_key', 'approval_threshold')->update(['config_value' => '10000']);
+Db::name('crm_shipping_config')->where('config_key', 'cc_super_admin')->update(['config_value' => '1']);
+Db::name('crm_shipping_config')->where('config_key', 'cc_team_leader')->update(['config_value' => '1']);
 Db::name('admin')->where('admin_id', 1)->update(['is_open' => 1]);
 
 $svc = new LinkTestService();

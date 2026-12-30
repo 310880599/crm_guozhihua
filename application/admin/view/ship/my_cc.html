@@ -1,0 +1,59 @@
+{include file="common/head"/}
+<style>
+    .my-cc-wrap { padding: 12px 16px 20px; }
+    .my-cc-notice { color: #888; margin: 8px 0 12px; }
+</style>
+</head>
+<body class="skin-<?php if(!empty($_COOKIE['skin'])){echo $_COOKIE['skin'];}else{echo '0';setcookie('skin','0');}?>">
+<div class="admin-main layui-anim layui-anim-upbit my-cc-wrap">
+    <fieldset class="layui-elem-field">
+        <legend>我的抄送</legend>
+        <div class="layui-card">
+            <div class="layui-card-body">
+                <div class="my-cc-notice">仅显示抄送给当前登录人的记录。抄送落库不代表短信、微信或邮件已送达。打开详情不会自动标记已读。</div>
+                <div class="layui-form" style="margin-bottom:8px;">
+                    <input type="text" id="keyword" placeholder="申请编号 / 订单编号 / 客户名称" class="layui-input" style="width:280px;display:inline-block;">
+                    <button type="button" class="layui-btn" id="btn-search">搜索</button>
+                    <button type="button" class="layui-btn layui-btn-primary" id="btn-reset">重置</button>
+                </div>
+                <table class="layui-hide" id="my-cc-table" lay-filter="my-cc-table"></table>
+            </div>
+        </div>
+    </fieldset>
+</div>
+{include file="common/foot"/}
+<script>
+layui.use(['table'], function () {
+    var table = layui.table;
+    var $ = layui.$;
+    var listUrl = '{:url("Ship/myCc")}';
+    var detailUrl = '{:url("Ship/ccDetail")}';
+    function load() {
+        table.render({
+            elem: '#my-cc-table',
+            url: listUrl,
+            method: 'post',
+            where: {keyword: $('#keyword').val() || ''},
+            page: true,
+            cols: [[
+                {field: 'apply_no', title: '申请编号', minWidth: 150},
+                {field: 'order_no', title: '订单编号', minWidth: 140},
+                {field: 'customer_name', title: '客户', minWidth: 120},
+                {field: 'approval_round', title: '轮次', width: 70},
+                {field: 'cc_type_text', title: '抄送角色', minWidth: 140},
+                {field: 'status_text', title: '申请状态', width: 120},
+                {field: 'is_read', title: '已读', width: 70, templet: function (d) { return d.is_read == 1 ? '已读' : '未读'; }},
+                {field: 'cc_time', title: '抄送时间', minWidth: 160},
+                {title: '操作', width: 100, templet: function (d) {
+                    return '<a class="layui-btn layui-btn-xs" href="' + detailUrl + '?apply_id=' + d.apply_id + '&round=' + d.approval_round + '">查看</a>';
+                }}
+            ]]
+        });
+    }
+    $('#btn-search').on('click', load);
+    $('#btn-reset').on('click', function () { $('#keyword').val(''); load(); });
+    load();
+});
+</script>
+</body>
+</html>

@@ -4928,6 +4928,25 @@ class ShippingApplyService
     }
 
     /**
+     * 正式提交读取抄送开关。只接受 0/1，不把缺失解释为当前默认值。
+     *
+     * @param mixed $raw
+     * @param string $label
+     * @return int
+     * @throws Exception
+     */
+    public function parseRequiredCcSwitch($raw, $label)
+    {
+        if ($raw === 0 || $raw === '0') {
+            return 0;
+        }
+        if ($raw === 1 || $raw === '1') {
+            return 1;
+        }
+        throw new Exception($label . '配置无效，拒绝继续正式提交准备。');
+    }
+
+    /**
      * 单行原产品经理正式审批资格分类（仅依据 crm_order_item.manager_id）
      *
      * @param mixed $managerIdRaw
@@ -5366,6 +5385,8 @@ class ShippingApplyService
         }
 
         $threshold = $this->parseApprovalThresholdMoney($configMap['approval_threshold'] ?? null);
+        $ccSuperAdmin = $this->parseRequiredCcSwitch($configMap['cc_super_admin'] ?? null, '抄送超级管理员');
+        $ccTeamLeader = $this->parseRequiredCcSwitch($configMap['cc_team_leader'] ?? null, '抄送销售主管');
         // 原订单总金额 vs 阈值：< → route1；>= → route2（等于也走总监）
         $cmp = bccomp($orderAmount, $threshold, 2);
         $approvalRoute = ($cmp < 0) ? 1 : 2;
@@ -5550,6 +5571,8 @@ class ShippingApplyService
             'finance_cc_user_name' => $financeCcUserName,
             'finance_cc_valid' => $financeCcValid,
             'finance_cc_anomaly' => $financeAnomaly,
+            'cc_super_admin' => $ccSuperAdmin,
+            'cc_team_leader' => $ccTeamLeader,
             'writes_executed' => false,
             'consistency_note' => 'config/admin 普通 SELECT；MySQL5.7 RR 下与行锁数据非同一锁集合，残留并发 TOCTOU 风险由 M4-1B-2B/联调覆盖',
         ];
@@ -6201,6 +6224,8 @@ class ShippingApplyService
             'product_director_name' => (string)($configSnap['product_director_name'] ?? ''),
             'finance_cc_user_id' => $configSnap['finance_cc_user_id'],
             'finance_cc_user_name' => (string)($configSnap['finance_cc_user_name'] ?? ''),
+            'cc_super_admin' => (int)$configSnap['cc_super_admin'],
+            'cc_team_leader' => (int)$configSnap['cc_team_leader'],
             'submit_token' => $submitToken,
             'submit_payload_hash' => $payloadHash,
             'status' => 10,
@@ -6948,12 +6973,22 @@ class ShippingApplyService
      * 不等于已经核验现实中没有线下履约。
      */
     const CANCEL_SCOPE_PHASE1 = 'phase1_internal_approved_pre_fulfillment';
+    const CANCEL_SCOPE_M43 = 'm43_generated_unissued_bills';
 
     /**
-     * 未来完整履约资格检查是否已接入。
-     * 本轮必须保持 false；不得改成 true 假装完成检查。
+     * M5／M6 完整履约资格检查是否已接入。
+     * 必须保持 false。M4-3 仅接入厂家清单作废，不得假装已完成接单／实发核验。
      */
     const CANCEL_FULFILLMENT_FULL_CHECK_CONNECTED = false;
+
+    /** 隔离测试可注入：指定厂家清单写入失败。生产路径保持 0。 */
+    public $m43FailOnFactoryId = 0;
+
+    /** 测试可注入：第 N 条清单明细写入后失败 */
+    public $m43FailAfterItemInserts = 0;
+
+    /** 测试可注入：补齐在 COMMIT 前失败（Mock，非真实断线） */
+    public $m43FailBeforeBackfillCommit = false;
 
     /** 统一详情拒绝文案（无权限 / 不存在 / 已删 / 非正式申请统一） */
     const APPLY_VIEW_DENY_MSG = '无权查看或记录不存在';
@@ -10346,6 +10381,8 @@ class ShippingApplyService
             'product_director_name' => (string)($configSnap['product_director_name'] ?? ''),
             'finance_cc_user_id' => $configSnap['finance_cc_user_id'],
             'finance_cc_user_name' => (string)($configSnap['finance_cc_user_name'] ?? ''),
+            'cc_super_admin' => (int)$configSnap['cc_super_admin'],
+            'cc_team_leader' => (int)$configSnap['cc_team_leader'],
             'submit_token' => $resubmitToken,
             'submit_payload_hash' => $payloadHash,
             'status' => 10,
@@ -13574,8 +13611,86 @@ class ShippingApplyService
                 'order_link_state' => $orderLink['state'],
                 'order_link_state_text' => $orderLink['text'],
                 'order_link_notice' => $orderLinkNotice,
-            ] + $freezeView + $this->buildApplyCancelViewFields($apply, $viewerId, $logs, $orderLink, false),
+            ] + $freezeView + $this->buildApplyCancelViewFields($apply, $viewerId, $logs, $orderLink, false)
+              + $this->buildApplyCcBillViewFields($apply, $viewerId, $access),
         ];
+    }
+
+    /**
+     * 统一详情中的抄送／清单只读摘要。不扩大原详情权限。
+     *
+     * @param array $apply
+     * @param int $viewerId
+     * @param array $access
+     * @return array
+     */
+    protected function buildApplyCcBillViewFields(array $apply, $viewerId, array $access)
+    {
+        $out = [
+            'cc_bill_notice' => '',
+            'cc_records' => [],
+            'factory_bills' => [],
+            'm43_complete' => 0,
+            'm43_needs_backfill' => 0,
+            'can_backfill_cc_bill' => 0,
+            'can_confirm_cc_switch' => 0,
+            'can_confirm_cc_recipient' => 0,
+        ];
+        $status = (int)($apply['status'] ?? 0);
+        if (!in_array($status, [10, 30, 50, 60], true)) {
+            return $out;
+        }
+        $applyId = (int)$apply['id'];
+        $round = (int)$apply['approval_round'];
+        try {
+            if (in_array($status, [50, 60], true)) {
+                $ccRows = (array)Db::name('crm_shipping_cc')
+                    ->where('shipping_apply_id', $applyId)
+                    ->where('approval_round', $round)
+                    ->order('id', 'asc')
+                    ->select();
+                foreach ($ccRows as $row) {
+                    $out['cc_records'][] = [
+                        'user_name' => (string)$row['user_name'],
+                        'cc_type' => (string)$row['cc_type'],
+                        'is_read' => (int)$row['is_read'],
+                    ];
+                }
+                $perm = [
+                    'can_view_purchase' => !empty($access['can_view_all_purchase']),
+                    'can_view_sales' => in_array((string)($access['role'] ?? ''), ['applicant', 'designated_all_apply_admin'], true),
+                ];
+                $out['factory_bills'] = (new ShippingFactoryBillService())->listBillsForApplyInternal($applyId, $round, $perm);
+                $complete = $this->verifyM43CompletenessReadonly($apply, $status === 60);
+                $out['m43_complete'] = !empty($complete['ok']) ? 1 : 0;
+                $out['m43_needs_backfill'] = ($status === 50 && empty($complete['ok'])) ? 1 : 0;
+                if ($status === 60) {
+                    $out['cc_bill_notice'] = '申请已取消。已有抄送与清单仅供追溯；清单如已作废会标明。';
+                } elseif (!empty($complete['ok'])) {
+                    $out['cc_bill_notice'] = '抄送与厂家清单已生成，未下发。不代表已接单或已实发，也不代表短信、微信或邮件已送达。';
+                } else {
+                    $out['cc_bill_notice'] = '内部审批已完成，但抄送与厂家清单尚未按本阶段完整生成，需指定管理员受控补齐。';
+                }
+            } elseif ($this->isDesignatedFailedApplyAdmin((int)$viewerId)) {
+                $out['cc_bill_notice'] = '该轮若缺少抄送开关或必要收件人快照，须先由指定管理员补充确认，最终通过时才会同事务落库抄送与厂家清单。';
+            }
+            if ($this->isDesignatedFailedApplyAdmin((int)$viewerId) && in_array($status, [10, 30, 50], true)) {
+                $out['can_backfill_cc_bill'] = ($status === 50 && empty($out['m43_complete'])) ? 1 : 0;
+                $hasArtifacts = false;
+                try {
+                    $ccN = (int)Db::name('crm_shipping_cc')->where('shipping_apply_id', $applyId)->where('approval_round', $round)->count();
+                    $billN = (int)Db::name('crm_shipping_factory_bill')->where('shipping_apply_id', $applyId)->where('approval_round', $round)->count();
+                    $hasArtifacts = ($ccN > 0 || $billN > 0);
+                } catch (\Throwable $e) {
+                    $hasArtifacts = true;
+                }
+                $out['can_confirm_cc_switch'] = $hasArtifacts ? 0 : 1;
+                $out['can_confirm_cc_recipient'] = $hasArtifacts ? 0 : 1;
+            }
+        } catch (\Throwable $e) {
+            $out['cc_bill_notice'] = '抄送与厂家清单信息暂时无法加载';
+        }
+        return $out;
     }
 
     /**
@@ -14298,6 +14413,10 @@ class ShippingApplyService
                 || $action === 'delete_draft'
                 || $action === self::DELETE_REJECTED_AUDIT_ACTION
                 || $action === self::RESTORE_APPLY_AUDIT_ACTION
+                || $action === 'cc_switch_confirm'
+                || $action === 'cc_recipient_confirm'
+                || $action === 'generate_cc_bill'
+                || $action === 'backfill_cc_bill'
             ) {
                 continue;
             }
@@ -14364,6 +14483,11 @@ class ShippingApplyService
      * @param int $viewerId
      * @return array{ok:bool,role:string,can_view_all_purchase:bool,viewer_manager_id:int}
      */
+    public function resolveApplyViewAccessPublic(array $apply, $viewerId)
+    {
+        return $this->resolveApplyViewAccess($apply, $viewerId);
+    }
+
     protected function resolveApplyViewAccess(array $apply, $viewerId)
     {
         $deny = [
@@ -14735,12 +14859,13 @@ class ShippingApplyService
         $operatorId = (int)$operator['admin_id'];
         $operatorName = (string)$operator['username'];
 
-        // 锁序：关联订单 → 申请 → 本轮任务。此处只加锁，校验放到权限检查之后
+        // 锁序：订单 → 订单产品行 → 申请 → 本轮任务 → 申请明细 → 抄送/清单
         $lockOrderId = $this->normalizeLinkedOrderId($ctx['lock_order_id'] ?? 0);
         $lockedOrder = null;
         if ($lockOrderId > 0) {
             try {
                 $lockedOrder = $this->lockOrderForApproval($lockOrderId);
+                $this->lockOrderItemsForShippingSubmit($lockOrderId);
             } catch (\Throwable $e) {
                 throw new \RuntimeException('lockOrderForApproval: ' . $e->getMessage(), 0, $e);
             }
@@ -14760,7 +14885,8 @@ class ShippingApplyService
         }
 
         $tasks = $this->lockApprovalTasksForRound($applyId, $round);
-        $items = $this->loadApplyItemsForApprovalManagerSet($applyId);
+        $items = $this->lockApplyItemsForApproval($applyId);
+        $this->lockM43CcAndBillRows($applyId, $round);
 
         $this->assertApprovalRouteSnapshotConsistent($apply);
 
@@ -14816,7 +14942,7 @@ class ShippingApplyService
                 'operator_id' => $operatorId,
             ]);
             if ($replay !== null) {
-                return $replay;
+                return $this->attachM43ReplayState($replay, $apply);
             }
             throw new Exception($this->describeApprovalConflictMessage($taskStatus, $decision));
         }
@@ -14860,6 +14986,12 @@ class ShippingApplyService
         ]);
 
         $this->applyApprovalDecisionMutations($plan);
+
+        if ($decision === self::APPROVAL_ACTION_APPROVE && (int)($plan['after_status'] ?? 0) === 50) {
+            $freshApply = $this->lockShippingApplyForApproval($applyId);
+            $this->persistM43ArtifactsInCurrentTx($freshApply, $operatorId, $now, 'final_approve');
+            $plan['m43_status'] = 'complete';
+        }
 
         $plan['idempotent_replay'] = false;
         return $plan;
@@ -15867,8 +15999,8 @@ class ShippingApplyService
         }
 
         if ($approvalType === 2) {
-            // 总监通过后应为 50；若被取消则不兼容
-            return $logAfterStatus === 50 && $currentApplyStatus === 50;
+            // 总监通过后应为 50；后来取消仍返回当前 60，不能把取消当成审批失败或复活
+            return $logAfterStatus === 50 && in_array($currentApplyStatus, [50, 60], true);
         }
         if ($approvalType !== 1) {
             return false;
@@ -15876,14 +16008,14 @@ class ShippingApplyService
 
         // 经理通过：日志 after 可能是 10（非最后）、30（进总监）、50（低金额完成）
         if ($logAfterStatus === 10) {
-            // 之后其他经理可能推进到 30/50，或驳回到 20
-            return in_array($currentApplyStatus, [10, 20, 30, 50], true);
+            // 之后其他经理可能推进到 30/50，或驳回到 20；最终通过后也可能被取消为 60
+            return in_array($currentApplyStatus, [10, 20, 30, 50, 60], true);
         }
         if ($logAfterStatus === 30) {
-            return in_array($currentApplyStatus, [30, 40, 50], true);
+            return in_array($currentApplyStatus, [30, 40, 50, 60], true);
         }
         if ($logAfterStatus === 50) {
-            return $currentApplyStatus === 50;
+            return in_array($currentApplyStatus, [50, 60], true);
         }
         return false;
     }
@@ -16086,6 +16218,22 @@ class ShippingApplyService
     }
 
     /**
+     * 审批事务内按稳定 ID 升序锁定申请明细。
+     *
+     * @param int $applyId
+     * @return array
+     */
+    protected function lockApplyItemsForApproval($applyId)
+    {
+        $rows = Db::name('crm_shipping_apply_item')
+            ->where('shipping_apply_id', (int)$applyId)
+            ->order('id', 'asc')
+            ->lock(true)
+            ->select();
+        return empty($rows) ? [] : (array)$rows;
+    }
+
+    /**
      * @param int $taskId
      * @param int $applyId
      * @param int $fromStatus
@@ -16265,6 +16413,10 @@ class ShippingApplyService
         if ($replay === null) {
             return null;
         }
+        $replay = $this->attachM43ReplayState($replay, $apply);
+        if (!empty($replay['m43_uncertain'])) {
+            return null;
+        }
         return $this->buildApprovalSuccessResult($replay, true);
     }
 
@@ -16326,6 +16478,13 @@ class ShippingApplyService
             $msg = ((string)($plan['decision'] ?? '') === self::APPROVAL_ACTION_REJECT)
                 ? '该审批任务此前已驳回'
                 : '该审批任务此前已通过';
+            if (!empty($plan['m43_needs_backfill'])) {
+                $msg = '该审批任务此前已通过，但抄送与厂家清单尚未完成，需指定管理员受控补齐';
+            } elseif ((int)($plan['apply_status'] ?? 0) === 60) {
+                $msg = '该审批任务此前已通过，申请当前已取消';
+            }
+        } elseif ((int)($plan['after_status'] ?? 0) === 50) {
+            $msg = '审批已通过，抄送与厂家清单已生成（未下发）';
         }
         return [
             'code' => 0,
@@ -16342,6 +16501,8 @@ class ShippingApplyService
                 'idempotent_replay' => $idempotentReplay ? true : false,
                 'result_uncertain' => false,
                 'idempotency_note' => 'limited_to_task_and_audit_evidence_not_request_token',
+                'm43_status' => (string)($plan['m43_status'] ?? ''),
+                'm43_needs_backfill' => !empty($plan['m43_needs_backfill']),
             ],
         ];
     }
@@ -17563,8 +17724,26 @@ class ShippingApplyService
             ];
         }
 
-        $structurePresent = !empty($foundTables) || !empty($foundModules);
-        if ($structurePresent && self::CANCEL_FULFILLMENT_FULL_CHECK_CONNECTED !== true) {
+        $futureTables = [];
+        $m43Tables = [];
+        foreach ($foundTables as $table) {
+            if (in_array($table, $this->m43SupportedFulfillmentTableNames(), true)) {
+                $m43Tables[] = $table;
+            } else {
+                $futureTables[] = $table;
+            }
+        }
+        $futureModules = [];
+        $m43Modules = [];
+        foreach ($foundModules as $mod) {
+            if (in_array($mod, $this->m43SupportedFulfillmentModuleRelativeFiles(), true)) {
+                $m43Modules[] = $mod;
+            } else {
+                $futureModules[] = $mod;
+            }
+        }
+
+        if (!empty($futureTables) || !empty($futureModules)) {
             return [
                 'ok' => true,
                 'phase1_allowed' => false,
@@ -17574,13 +17753,25 @@ class ShippingApplyService
                 'found_modules' => $foundModules,
             ];
         }
-        if ($structurePresent) {
-            // 完整检查尚未实现；即使常量被误改，也不得放行或写假成功。
+
+        $m43TableReady = count(array_unique($m43Tables)) === 2;
+        $m43ModuleReady = in_array('admin/service/ShippingFactoryBillService.php', $m43Modules, true);
+        if ($m43TableReady && $m43ModuleReady) {
+            return [
+                'ok' => true,
+                'phase1_allowed' => true,
+                'scope' => self::CANCEL_SCOPE_M43,
+                'reason' => 'm43_bill_void_connected',
+                'found_tables' => $foundTables,
+                'found_modules' => $foundModules,
+            ];
+        }
+        if (!empty($m43Tables) || !empty($m43Modules)) {
             return [
                 'ok' => true,
                 'phase1_allowed' => false,
                 'scope' => '',
-                'reason' => 'fulfillment_check_unimplemented',
+                'reason' => 'fulfillment_not_connected',
                 'found_tables' => $foundTables,
                 'found_modules' => $foundModules,
             ];
@@ -17593,6 +17784,27 @@ class ShippingApplyService
             'reason' => 'phase1_modules_absent',
             'found_tables' => [],
             'found_modules' => [],
+        ];
+    }
+
+    /**
+     * @return string[]
+     */
+    protected function m43SupportedFulfillmentTableNames()
+    {
+        return [
+            'crm_shipping_factory_bill',
+            'crm_shipping_factory_bill_item',
+        ];
+    }
+
+    /**
+     * @return string[]
+     */
+    protected function m43SupportedFulfillmentModuleRelativeFiles()
+    {
+        return [
+            'admin/service/ShippingFactoryBillService.php',
         ];
     }
 
@@ -18078,6 +18290,12 @@ class ShippingApplyService
                 $this->safeRollbackCancelApplyTransaction();
                 return $this->buildCancelFailResult('申请明细异常，不能取消', 'items_invalid');
             }
+            $lockedBills = $this->lockCancelFactoryBills($applyId);
+            $billElig = $this->classifyCancelFactoryBills($lockedBills);
+            if (empty($billElig['ok'])) {
+                $this->safeRollbackCancelApplyTransaction();
+                return $this->buildCancelFailResult('厂家清单状态无法确认，不能取消', (string)($billElig['reason'] ?? 'bill_unknown'));
+            }
             $releasedQty = 0;
             foreach ($lockedItems as $item) {
                 if (!is_array($item)
@@ -18137,11 +18355,13 @@ class ShippingApplyService
                 'freeze_reason_before' => $prevReason,
                 'order_id' => $lockOrderId,
                 'order_link_state' => (string)$orderElig['state'],
-                'fulfillment_scope' => self::CANCEL_SCOPE_PHASE1,
+                'fulfillment_scope' => (string)($lockedProbe['scope'] ?? self::CANCEL_SCOPE_M43),
                 'offline_unfulfilled_confirmed' => 1,
                 'qty_release_mode' => 'status_50_to_60_dynamic',
                 'item_count' => count($lockedItems),
                 'released_qty_sum' => $releasedQty,
+                'active_bill_count' => (int)($billElig['active_count'] ?? 0),
+                'already_voided_bill_count' => (int)($billElig['voided_count'] ?? 0),
             ];
             $opinionJson = $this->encodeCancelApplyOpinion($opinionPayload);
 
@@ -18149,6 +18369,9 @@ class ShippingApplyService
             if ($affected !== 1) {
                 throw new \RuntimeException('cancel_update_affected');
             }
+            $voidedNow = $this->voidCancelFactoryBills($lockedBills, $adminId, $now, $reason);
+            $opinionPayload['voided_bill_count'] = (int)$voidedNow;
+            $opinionJson = $this->encodeCancelApplyOpinion($opinionPayload);
 
             $operatorName = trim((string)$lockedAdmin['username']);
             if ($operatorName === '') {
@@ -18386,5 +18609,482 @@ class ShippingApplyService
     protected function insertCancelApplyAuditLog(array $row)
     {
         return (int)Db::name('crm_shipping_approval_log')->insertGetId($row);
+    }
+
+    /**
+     * @param int $applyId
+     * @return array
+     */
+    protected function lockCancelFactoryBills($applyId)
+    {
+        $billService = new ShippingFactoryBillService();
+        if (!$billService->m43TablesReady()) {
+            return [];
+        }
+        return $billService->lockBillsForApply($applyId);
+    }
+
+    /**
+     * @param array $bills
+     * @return array
+     */
+    protected function classifyCancelFactoryBills(array $bills)
+    {
+        return (new ShippingFactoryBillService())->classifyCancelBillEligibility($bills);
+    }
+
+    /**
+     * @param array $bills
+     * @param int $operatorId
+     * @param string $now
+     * @param string $reason
+     * @return int
+     * @throws Exception
+     */
+    protected function voidCancelFactoryBills(array $bills, $operatorId, $now, $reason)
+    {
+        if (empty($bills)) {
+            return 0;
+        }
+        return (new ShippingFactoryBillService())->voidActiveBillsInCurrentTx($bills, $operatorId, $now, $reason);
+    }
+
+    /**
+     * @param int $applyId
+     * @param int $round
+     * @return void
+     */
+    protected function lockM43CcAndBillRows($applyId, $round)
+    {
+        try {
+            (new ShippingCcService())->lockCcRows($applyId, $round);
+            $billService = new ShippingFactoryBillService();
+            if ($billService->m43TablesReady()) {
+                $billService->lockBillsForApply($applyId);
+            }
+        } catch (\Throwable $e) {
+            throw new Exception('锁定抄送或厂家清单失败，请稍后重试');
+        }
+    }
+
+    /**
+     * 最终审批同事务落库抄送与全部厂家清单。子服务不得提交外层事务。
+     *
+     * @param array $apply
+     * @param int $operatorId
+     * @param string $now
+     * @param string $mode
+     * @param string $reason
+     * @return array
+     * @throws Exception
+     */
+    public function persistM43ArtifactsInCurrentTx(array $apply, $operatorId, $now, $mode, $reason = '')
+    {
+        $applyId = (int)($apply['id'] ?? 0);
+        $round = (int)($apply['approval_round'] ?? 0);
+        if ($applyId <= 0 || $round < 1) {
+            throw new Exception('生成抄送与厂家清单失败：申请无效');
+        }
+        if ((int)($apply['is_deleted'] ?? 1) !== 0) {
+            throw new Exception('申请已删除，不能生成抄送或厂家清单');
+        }
+        if ((int)($apply['status'] ?? 0) === 60) {
+            throw new Exception('申请已取消，不能生成或补齐抄送与厂家清单');
+        }
+        if ((int)($apply['status'] ?? 0) !== 50 || (int)($apply['current_stage'] ?? -1) !== 0) {
+            throw new Exception('仅内部审批完成的申请可以生成抄送与厂家清单');
+        }
+        $freezeFlag = (int)($apply['is_frozen'] ?? 0);
+        if ($freezeFlag === 1) {
+            throw new Exception('申请已冻结，不能生成或补齐抄送与厂家清单');
+        }
+        if ($freezeFlag !== 0 || $this->hasAbnormalFreezeMark($apply)) {
+            throw new Exception('冻结标记异常，不能生成或补齐抄送与厂家清单');
+        }
+
+        $orderId = $this->normalizeLinkedOrderId($apply['order_id'] ?? 0);
+        $order = $orderId > 0 ? Db::name('crm_client_order')->where('id', $orderId)->field('id,check_status,is_deleted')->find() : null;
+        $orderLink = $this->classifyLinkedOrderState($orderId, $order);
+        if (($orderLink['state'] ?? '') !== self::ORDER_LINK_NORMAL) {
+            throw new Exception('关联订单不可用，不能生成或补齐抄送与厂家清单');
+        }
+
+        $billService = new ShippingFactoryBillService();
+        if ((int)$this->m43FailOnFactoryId > 0) {
+            $billService->failOnFactoryId = (int)$this->m43FailOnFactoryId;
+        }
+        if ((int)$this->m43FailAfterItemInserts > 0) {
+            $billService->failAfterItemInserts = (int)$this->m43FailAfterItemInserts;
+        }
+        if (!$billService->m43TablesReady()) {
+            throw new Exception('厂家清单结构尚未就绪，不能完成审批生成');
+        }
+
+        $snapService = $this->getRoundSnapshotService();
+        $snapshot = $snapService->findSubmitRoundSnapshot($applyId, $round);
+        if ($snapshot === null) {
+            throw new Exception('缺少该轮提交快照，不能生成抄送与厂家清单');
+        }
+        $verify = $snapService->verifyStoredSnapshotIntegrity($snapshot);
+        if (empty($verify['ok']) || !is_array($verify['header']) || !is_array($verify['items'])) {
+            throw new Exception('该轮提交快照无法核验，不能生成抄送与厂家清单');
+        }
+        $header = $verify['header'];
+        $snapItems = $verify['items'];
+        if ((int)($header['approval_round'] ?? 0) !== $round) {
+            throw new Exception('快照轮次与当前申请不一致');
+        }
+
+        $lockedItems = $this->lockApplyItemsForApproval($applyId);
+        $this->lockM43CcAndBillRows($applyId, $round);
+
+        $ccService = new ShippingCcService();
+        $switches = $ccService->resolveRoundSwitches($apply, $header, $snapshot, true);
+        $ccPack = $ccService->resolveExpectedCcRows($apply, $header, $snapshot, $switches, true);
+        $expectedBills = $billService->buildExpectedBills($apply, $header, $snapItems, $lockedItems);
+
+        $ccService->persistExpectedRowsInCurrentTx($applyId, $round, $ccPack['rows']);
+        $billService->persistExpectedBillsInCurrentTx($expectedBills, (int)$operatorId, (string)$now);
+        $ccService->assertPersistedCcComplete($applyId, $round, $ccPack['rows']);
+        $billService->assertPersistedBillsComplete($applyId, $round, $expectedBills, false);
+
+        $payload = [
+            'apply_id' => $applyId,
+            'apply_no' => trim((string)($apply['apply_no'] ?? '')),
+            'approval_round' => $round,
+            'mode' => (string)$mode,
+            'cc_count' => count($ccPack['rows']),
+            'bill_count' => count($expectedBills),
+            'switch_source' => (string)$switches['source'],
+            'operator_id' => (int)$operatorId,
+            'reason' => $mode === 'backfill' ? (string)$reason : '',
+        ];
+        $opinion = $ccService->encodeOpinion($payload);
+        $operatorName = '';
+        try {
+            $opRow = Db::name('admin')->where('admin_id', (int)$operatorId)->field('username')->find();
+            $operatorName = trim((string)($opRow['username'] ?? ''));
+        } catch (\Throwable $e) {
+            $operatorName = '';
+        }
+        $logId = (int)Db::name('crm_shipping_approval_log')->insertGetId([
+            'shipping_apply_id' => $applyId,
+            'task_id' => null,
+            'operator_id' => (int)$operatorId,
+            'operator_name' => mb_substr($operatorName, 0, 100, 'UTF-8'),
+            'operator_role' => $mode === 'backfill' ? 'system_admin' : 'approver',
+            'action' => $mode === 'backfill' ? 'backfill_cc_bill' : 'generate_cc_bill',
+            'before_status' => 50,
+            'after_status' => 50,
+            'opinion' => $opinion,
+            'create_time' => (string)$now,
+        ]);
+        if ($logId <= 0) {
+            throw new Exception('生成审计写入失败');
+        }
+
+        return [
+            'cc_count' => count($ccPack['rows']),
+            'bill_count' => count($expectedBills),
+            'expected_cc' => $ccPack['rows'],
+            'expected_bills' => $expectedBills,
+        ];
+    }
+
+    /**
+     * 幂等重放：不生成、不补齐；按当前业务状态与完整性标记。
+     *
+     * @param array $replay
+     * @param array $apply
+     * @return array
+     */
+    protected function attachM43ReplayState(array $replay, array $apply)
+    {
+        $decision = (string)($replay['decision'] ?? '');
+        $replay['m43_status'] = '';
+        $replay['m43_needs_backfill'] = false;
+        $replay['m43_uncertain'] = false;
+        if ($decision !== self::APPROVAL_ACTION_APPROVE) {
+            return $replay;
+        }
+        $status = (int)($apply['status'] ?? 0);
+        $replay['apply_status'] = $status;
+        if ($status === 60) {
+            $replay['m43_status'] = 'cancelled';
+            return $replay;
+        }
+        if ($status !== 50) {
+            return $replay;
+        }
+        try {
+            $complete = $this->verifyM43CompletenessReadonly($apply, false);
+            if (!empty($complete['ok'])) {
+                $replay['m43_status'] = 'complete';
+            } elseif (!empty($complete['legacy_incomplete'])) {
+                $replay['m43_status'] = 'needs_backfill';
+                $replay['m43_needs_backfill'] = true;
+            } else {
+                $replay['m43_uncertain'] = true;
+            }
+        } catch (\Throwable $e) {
+            $replay['m43_uncertain'] = true;
+        }
+        if ((int)($apply['is_frozen'] ?? 0) === 1) {
+            $replay['m43_status'] = ($replay['m43_status'] !== '' ? $replay['m43_status'] . ',' : '') . 'frozen';
+        }
+        return $replay;
+    }
+
+    /**
+     * @param array $apply
+     * @param bool $allowVoided
+     * @param bool $currentRead 写事务锁后核验时读取最新确认依据
+     * @return array{ok:bool,legacy_incomplete:bool,reason:string}
+     */
+    public function verifyM43CompletenessReadonly(array $apply, $allowVoided = false, $currentRead = false)
+    {
+        $applyId = (int)($apply['id'] ?? 0);
+        $round = (int)($apply['approval_round'] ?? 0);
+        $ccCount = (int)Db::name('crm_shipping_cc')->where('shipping_apply_id', $applyId)->where('approval_round', $round)->count();
+        $billCount = 0;
+        try {
+            $billCount = (int)Db::name('crm_shipping_factory_bill')->where('shipping_apply_id', $applyId)->where('approval_round', $round)->count();
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'legacy_incomplete' => false, 'reason' => 'bill_table_unreadable'];
+        }
+        if ($ccCount === 0 && $billCount === 0) {
+            return ['ok' => false, 'legacy_incomplete' => true, 'reason' => 'not_generated'];
+        }
+        try {
+            $snapService = $this->getRoundSnapshotService();
+            $snapshot = $snapService->findSubmitRoundSnapshot($applyId, $round);
+            if ($snapshot === null) {
+                return ['ok' => false, 'legacy_incomplete' => false, 'reason' => 'snapshot_missing'];
+            }
+            $verify = $snapService->verifyStoredSnapshotIntegrity($snapshot);
+            if (empty($verify['ok'])) {
+                return ['ok' => false, 'legacy_incomplete' => false, 'reason' => 'snapshot_invalid'];
+            }
+            $ccService = new ShippingCcService();
+            $switches = $ccService->resolveRoundSwitches($apply, $verify['header'], $snapshot, $currentRead);
+            $ccPack = $ccService->resolveExpectedCcRows($apply, $verify['header'], $snapshot, $switches, $currentRead);
+            $items = (array)Db::name('crm_shipping_apply_item')->where('shipping_apply_id', $applyId)->order('id', 'asc')->select();
+            $billService = new ShippingFactoryBillService();
+            $expectedBills = $billService->buildExpectedBills($apply, $verify['header'], $verify['items'], $items);
+            $ccService->assertPersistedCcComplete($applyId, $round, $ccPack['rows']);
+            $billService->assertPersistedBillsComplete($applyId, $round, $expectedBills, $allowVoided);
+            return ['ok' => true, 'legacy_incomplete' => false, 'reason' => ''];
+        } catch (\Throwable $e) {
+            if ($ccCount === 0 || $billCount === 0) {
+                return ['ok' => false, 'legacy_incomplete' => true, 'reason' => 'partial_or_legacy'];
+            }
+            return ['ok' => false, 'legacy_incomplete' => false, 'reason' => $e->getMessage()];
+        }
+    }
+
+    /**
+     * 历史 50 单笔补齐预览
+     *
+     * @param mixed $applyId
+     * @return array
+     */
+    public function previewBackfillCcBill($applyId)
+    {
+        if (!$this->isDesignatedFailedApplyAdmin()) {
+            return ['code' => -200, 'msg' => '无权操作或记录不存在', 'data' => []];
+        }
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, '申请ID无效');
+            $apply = Db::name('crm_shipping_apply')->where('id', $applyId)->find();
+            if (empty($apply) || (int)$apply['is_deleted'] !== 0) {
+                throw new Exception('无权操作或记录不存在');
+            }
+            $prep = $this->prepareM43ExpectedSets($apply);
+            return [
+                'code' => 0,
+                'msg' => '预览成功',
+                'data' => [
+                    'apply_id' => $applyId,
+                    'apply_no' => (string)$apply['apply_no'],
+                    'approval_round' => (int)$apply['approval_round'],
+                    'status' => (int)$apply['status'],
+                    'cc_rows' => $prep['cc_rows'],
+                    'bills' => array_map(function ($bill) {
+                        return [
+                            'bill_no' => $bill['bill_no'],
+                            'factory_id' => $bill['factory_id'],
+                            'factory_name' => $bill['factory_name'],
+                            'item_count' => $bill['item_count'],
+                            'purchase_amount_total' => $bill['purchase_amount_total'],
+                        ];
+                    }, $prep['bills']),
+                    'switches' => $prep['switches'],
+                ],
+            ];
+        } catch (Exception $e) {
+            return ['code' => -200, 'msg' => $e->getMessage(), 'data' => []];
+        }
+    }
+
+    /**
+     * @param mixed $applyId
+     * @param mixed $reason
+     * @param mixed $secondConfirm
+     * @return array
+     */
+    public function backfillCcBill($applyId, $reason, $secondConfirm)
+    {
+        if (!$this->isDesignatedFailedApplyAdmin()) {
+            return ['code' => -200, 'msg' => '无权操作或记录不存在', 'data' => []];
+        }
+        if ($secondConfirm !== 1 && $secondConfirm !== '1') {
+            return ['code' => -200, 'msg' => '请完成二次确认', 'data' => []];
+        }
+        try {
+            $applyId = $this->parseStrictPositiveInt($applyId, '申请ID无效');
+            $reason = (new ShippingCcService())->normalizeReason($reason);
+        } catch (Exception $e) {
+            return ['code' => -200, 'msg' => $e->getMessage(), 'data' => []];
+        }
+
+        $pre = Db::name('crm_shipping_apply')->where('id', $applyId)->field('id,order_id')->find();
+        if (empty($pre)) {
+            return ['code' => -200, 'msg' => '无权操作或记录不存在', 'data' => []];
+        }
+        $lockOrderId = $this->normalizeLinkedOrderId($pre['order_id'] ?? 0);
+        try {
+            $this->beginBackfillCcBillTransaction();
+        } catch (\Throwable $e) {
+            return ['code' => -200, 'msg' => '补齐失败，请稍后重试', 'data' => ['result_uncertain' => false]];
+        }
+        $result = null;
+        $idempotent = false;
+        try {
+            if ($lockOrderId > 0) {
+                $this->lockOrderForApproval($lockOrderId);
+                $this->lockOrderItemsForShippingSubmit($lockOrderId);
+            }
+            $apply = $this->lockShippingApplyForApproval($applyId);
+            if (empty($apply) || (int)$apply['is_deleted'] !== 0) {
+                throw new Exception('无权操作或记录不存在');
+            }
+            if (!$this->isDesignatedFailedApplyAdmin()) {
+                throw new Exception('无权操作或记录不存在');
+            }
+            $lockedOrderId = $this->normalizeLinkedOrderId($apply['order_id'] ?? 0);
+            if ($lockedOrderId !== $lockOrderId) {
+                throw new Exception('发货申请关联订单已变化，请刷新后重试');
+            }
+            if ((int)$apply['status'] === 60) {
+                throw new Exception('申请已取消，不能补齐');
+            }
+            $complete = $this->verifyM43CompletenessReadonly($apply, false, true);
+            if (!empty($complete['ok'])) {
+                $idempotent = true;
+            } else {
+                $now = date('Y-m-d H:i:s');
+                $result = $this->persistM43ArtifactsInCurrentTx($apply, (int)session('aid'), $now, 'backfill', $reason);
+            }
+        } catch (\Throwable $e) {
+            $this->safeRollbackBackfillCcBillTransaction();
+            $msg = $e instanceof Exception ? $e->getMessage() : '补齐失败，请稍后重试';
+            return ['code' => -200, 'msg' => $msg, 'data' => ['result_uncertain' => false]];
+        }
+        if (!empty($this->m43FailBeforeBackfillCommit)) {
+            $this->safeRollbackBackfillCcBillTransaction();
+            return ['code' => -200, 'msg' => '补齐失败，请稍后重试', 'data' => ['result_uncertain' => false]];
+        }
+        try {
+            $this->commitBackfillCcBillTransaction();
+        } catch (\Throwable $commitErr) {
+            $this->writeBackfillCcBillAppLog('commit_uncertain', $applyId);
+            return [
+                'code' => -200,
+                'msg' => '补齐结果待确认，请刷新后核验，勿重复操作',
+                'data' => [
+                    'apply_id' => $applyId,
+                    'reason' => 'result_uncertain',
+                    'result_uncertain' => true,
+                ],
+            ];
+        }
+        if ($idempotent) {
+            return ['code' => 0, 'msg' => '抄送与厂家清单已完整，无需重复生成', 'data' => ['idempotent' => true, 'apply_id' => $applyId, 'result_uncertain' => false]];
+        }
+        return [
+            'code' => 0,
+            'msg' => '已补齐抄送与厂家清单（未下发）',
+            'data' => [
+                'apply_id' => $applyId,
+                'cc_count' => $result['cc_count'],
+                'bill_count' => $result['bill_count'],
+                'reason' => $reason,
+                'result_uncertain' => false,
+            ],
+        ];
+    }
+
+    protected function beginBackfillCcBillTransaction()
+    {
+        $pdo = Db::connect()->getConnection()->getPdo();
+        if ($pdo && $pdo->inTransaction()) {
+            throw new \RuntimeException('backfill_nested_transaction');
+        }
+        Db::name('crm_shipping_apply')->getFieldsType();
+        Db::startTrans();
+    }
+
+    protected function commitBackfillCcBillTransaction()
+    {
+        Db::commit();
+    }
+
+    protected function safeRollbackBackfillCcBillTransaction()
+    {
+        try {
+            Db::rollback();
+        } catch (\Throwable $e) {
+            $this->writeBackfillCcBillAppLog('rollback', 0);
+        }
+    }
+
+    protected function writeBackfillCcBillAppLog($event, $applyId)
+    {
+        try {
+            if (class_exists('\\think\\facade\\Log')) {
+                \think\facade\Log::write(
+                    '[ShippingApplyService::backfillCcBill] ' . $event . ' apply_id=' . (int)$applyId,
+                    'error'
+                );
+            }
+        } catch (\Throwable $e) {
+            // 诊断日志失败不得覆盖原业务结果
+        }
+    }
+
+    /**
+     * @param array $apply
+     * @return array
+     * @throws Exception
+     */
+    protected function prepareM43ExpectedSets(array $apply)
+    {
+        $applyId = (int)$apply['id'];
+        $round = (int)$apply['approval_round'];
+        $snapService = $this->getRoundSnapshotService();
+        $snapshot = $snapService->findSubmitRoundSnapshot($applyId, $round);
+        if ($snapshot === null) {
+            throw new Exception('缺少该轮提交快照');
+        }
+        $verify = $snapService->verifyStoredSnapshotIntegrity($snapshot);
+        if (empty($verify['ok'])) {
+            throw new Exception('该轮提交快照无法核验');
+        }
+        $ccService = new ShippingCcService();
+        $switches = $ccService->resolveRoundSwitches($apply, $verify['header'], $snapshot);
+        $ccPack = $ccService->resolveExpectedCcRows($apply, $verify['header'], $snapshot, $switches);
+        $items = (array)Db::name('crm_shipping_apply_item')->where('shipping_apply_id', $applyId)->order('id', 'asc')->select();
+        $bills = (new ShippingFactoryBillService())->buildExpectedBills($apply, $verify['header'], $verify['items'], $items);
+        return ['switches' => $switches, 'cc_rows' => $ccPack['rows'], 'bills' => $bills];
     }
 }

@@ -21,7 +21,10 @@ use think\Exception;
 class ShippingApplyRoundSnapshotService
 {
     const SNAPSHOT_STAGE_SUBMIT = 'submit';
-    const SNAPSHOT_SCHEMA_VERSION = 1;
+    /** 当前写入版本：含抄送开关快照 */
+    const SNAPSHOT_SCHEMA_VERSION = 2;
+    /** 历史写入版本：不含 cc_super_admin / cc_team_leader */
+    const SNAPSHOT_SCHEMA_VERSION_V1 = 1;
 
     /**
      * 本地已知基线参考时刻（Asia/Shanghai）。
@@ -60,7 +63,40 @@ class ShippingApplyRoundSnapshotService
     /** @var string 最近一次 resolve 的边界来源（审计/测试用） */
     protected $lastBoundarySource = self::BOUNDARY_SOURCE_NONE;
 
-    /** @var string[] header_json 固定键序 */
+    /** @var string[] schema v1 header_json 固定键序（历史快照核验专用，禁止改写） */
+    const HEADER_KEYS_V1 = [
+        'shipping_apply_id',
+        'apply_no',
+        'order_id',
+        'order_no',
+        'applicant_id',
+        'applicant_name',
+        'team_name',
+        'team_leader_id',
+        'team_leader_name',
+        'customer_name',
+        'customer_phone',
+        'order_amount',
+        'approval_threshold',
+        'approval_route',
+        'product_director_id',
+        'product_director_name',
+        'finance_cc_user_id',
+        'finance_cc_user_name',
+        'receiver_name',
+        'receiver_phone',
+        'receiver_address',
+        'shipping_date',
+        'shipping_method',
+        'shipping_remark',
+        'approval_round',
+        'submit_time',
+        'status_at_submit',
+        'current_stage_at_submit',
+        'submit_payload_hash',
+    ];
+
+    /** @var string[] 当前写入 header_json 固定键序（schema v2） */
     const HEADER_KEYS = [
         'shipping_apply_id',
         'apply_no',
@@ -80,6 +116,8 @@ class ShippingApplyRoundSnapshotService
         'product_director_name',
         'finance_cc_user_id',
         'finance_cc_user_name',
+        'cc_super_admin',
+        'cc_team_leader',
         'receiver_name',
         'receiver_phone',
         'receiver_address',
@@ -140,7 +178,7 @@ class ShippingApplyRoundSnapshotService
      */
     public function buildHeaderFromApplyRow(array $applyRow, $statusAtSubmit, $currentStageAtSubmit)
     {
-        return $this->buildHeaderInternal($applyRow, $statusAtSubmit, $currentStageAtSubmit, true);
+        return $this->buildHeaderInternal($applyRow, $statusAtSubmit, $currentStageAtSubmit, true, self::SNAPSHOT_SCHEMA_VERSION);
     }
 
     /**
@@ -158,7 +196,14 @@ class ShippingApplyRoundSnapshotService
      */
     public function buildHeaderFromHistoricalSubmitEvidence(array $applyRow, $statusAtSubmit, $currentStageAtSubmit)
     {
-        return $this->buildHeaderInternal($applyRow, $statusAtSubmit, $currentStageAtSubmit, false);
+        // 历史补存写能力关闭。若被误调用，仍按该主表现有开关决定 schema，不得把 NULL 解释为当前配置。
+        $schema = self::SNAPSHOT_SCHEMA_VERSION_V1;
+        if ($this->parseHeaderCcSwitchOrNull($applyRow['cc_super_admin'] ?? null) !== null
+            && $this->parseHeaderCcSwitchOrNull($applyRow['cc_team_leader'] ?? null) !== null
+        ) {
+            $schema = self::SNAPSHOT_SCHEMA_VERSION;
+        }
+        return $this->buildHeaderInternal($applyRow, $statusAtSubmit, $currentStageAtSubmit, false, $schema);
     }
 
     /**
@@ -211,13 +256,16 @@ class ShippingApplyRoundSnapshotService
             throw new Exception('历史补存快照提交态必须为 10/1');
         }
 
+        $schemaVersion = array_key_exists('cc_super_admin', $header) && array_key_exists('cc_team_leader', $header)
+            ? self::SNAPSHOT_SCHEMA_VERSION
+            : self::SNAPSHOT_SCHEMA_VERSION_V1;
         $hashPack = $this->computeSubmitSnapshotHash(
             $header,
             $items,
             $applyId,
             $round,
             self::SNAPSHOT_STAGE_SUBMIT,
-            self::SNAPSHOT_SCHEMA_VERSION
+            $schemaVersion
         );
         $headerJson = $this->encodeCanonicalJson($header);
         $itemsJson = $this->encodeCanonicalJson($items);
@@ -227,7 +275,7 @@ class ShippingApplyRoundSnapshotService
             'shipping_apply_id' => $applyId,
             'approval_round' => $round,
             'snapshot_stage' => self::SNAPSHOT_STAGE_SUBMIT,
-            'snapshot_schema_version' => self::SNAPSHOT_SCHEMA_VERSION,
+            'snapshot_schema_version' => $schemaVersion,
             'header_json' => $headerJson,
             'items_json' => $itemsJson,
             'payload_hash' => $hashPack['hash'],
@@ -280,8 +328,13 @@ class ShippingApplyRoundSnapshotService
         array $applyRow,
         $statusAtSubmit,
         $currentStageAtSubmit,
-        $requireCurrentSubmitState
+        $requireCurrentSubmitState,
+        $schemaVersion = null
     ) {
+        if ($schemaVersion === null) {
+            $schemaVersion = self::SNAPSHOT_SCHEMA_VERSION;
+        }
+        $schemaVersion = (int)$schemaVersion;
         $applyId = (int)($applyRow['id'] ?? 0);
         if ($applyId <= 0) {
             throw new Exception('快照主表申请 ID 无效');
@@ -355,8 +408,27 @@ class ShippingApplyRoundSnapshotService
             'current_stage_at_submit' => $currentStageAtSubmit,
             'submit_payload_hash' => $payloadHash,
         ];
+        if ($schemaVersion === self::SNAPSHOT_SCHEMA_VERSION) {
+            $header['cc_super_admin'] = $this->normalizeRequiredCcSwitch($applyRow['cc_super_admin'] ?? null, 'cc_super_admin');
+            $header['cc_team_leader'] = $this->normalizeRequiredCcSwitch($applyRow['cc_team_leader'] ?? null, 'cc_team_leader');
+        }
 
-        return $this->orderAssocByKeys($header, self::HEADER_KEYS);
+        return $this->orderAssocByKeys($header, $this->headerKeysForSchema($schemaVersion));
+    }
+
+    /**
+     * @param mixed $raw
+     * @return int|null
+     */
+    protected function parseHeaderCcSwitchOrNull($raw)
+    {
+        if ($raw === 0 || $raw === '0') {
+            return 0;
+        }
+        if ($raw === 1 || $raw === '1') {
+            return 1;
+        }
+        return null;
     }
 
     /**
@@ -726,7 +798,7 @@ class ShippingApplyRoundSnapshotService
             throw new Exception('快照阶段不是 submit');
         }
         $schemaVersion = (int)($snapshotRow['snapshot_schema_version'] ?? 0);
-        if ($schemaVersion !== self::SNAPSHOT_SCHEMA_VERSION) {
+        if (!$this->isSupportedSnapshotSchemaVersion($schemaVersion)) {
             throw new Exception('快照结构版本不受支持');
         }
         $applyId = (int)($snapshotRow['shipping_apply_id'] ?? 0);
@@ -745,8 +817,9 @@ class ShippingApplyRoundSnapshotService
             throw new Exception('快照明细 JSON 为空');
         }
 
-        // schema v1 必要结构：先校验键集合与身份，禁止缺键后重排仍能“hash 自洽”
-        $this->assertSchemaV1HeaderStructure($header, $applyId, $round);
+        $headerKeys = $this->headerKeysForSchema($schemaVersion);
+        // 必要结构：先校验键集合与身份，禁止缺键后重排仍能“hash 自洽”
+        $this->assertSchemaHeaderStructure($header, $applyId, $round, $schemaVersion);
         $itemsOrdered = [];
         foreach ($items as $idx => $item) {
             if (!is_array($item)) {
@@ -757,7 +830,7 @@ class ShippingApplyRoundSnapshotService
         }
 
         // 回读核验只依赖已保存 JSON，不回查当前业务表；不修补、不补零、不重写
-        $headerOrdered = $this->orderAssocByKeys($header, self::HEADER_KEYS);
+        $headerOrdered = $this->orderAssocByKeys($header, $headerKeys);
         // 稳定排序后再哈希，防止历史写入时顺序异常
         usort($itemsOrdered, function ($a, $b) {
             $la = (int)($a['apply_line_no'] ?? 0);
@@ -1249,9 +1322,95 @@ class ShippingApplyRoundSnapshotService
      * @param int $round
      * @throws Exception
      */
+    /**
+     * @param int $schemaVersion
+     * @return bool
+     */
+    public function isSupportedSnapshotSchemaVersion($schemaVersion)
+    {
+        $schemaVersion = (int)$schemaVersion;
+        return $schemaVersion === self::SNAPSHOT_SCHEMA_VERSION_V1
+            || $schemaVersion === self::SNAPSHOT_SCHEMA_VERSION;
+    }
+
+    /**
+     * @param int $schemaVersion
+     * @return string[]
+     * @throws Exception
+     */
+    public function headerKeysForSchema($schemaVersion)
+    {
+        $schemaVersion = (int)$schemaVersion;
+        if ($schemaVersion === self::SNAPSHOT_SCHEMA_VERSION_V1) {
+            return self::HEADER_KEYS_V1;
+        }
+        if ($schemaVersion === self::SNAPSHOT_SCHEMA_VERSION) {
+            return self::HEADER_KEYS;
+        }
+        throw new Exception('快照结构版本不受支持');
+    }
+
+    /**
+     * @param mixed $raw
+     * @param string $field
+     * @return int
+     * @throws Exception
+     */
+    protected function normalizeRequiredCcSwitch($raw, $field)
+    {
+        if ($raw === 0 || $raw === '0') {
+            return 0;
+        }
+        if ($raw === 1 || $raw === '1') {
+            return 1;
+        }
+        throw new Exception('快照缺少有效抄送开关：' . $field);
+    }
+
+    /**
+     * @param array $header
+     * @param int $applyId
+     * @param int $round
+     * @param int $schemaVersion
+     * @throws Exception
+     */
+    protected function assertSchemaHeaderStructure(array $header, $applyId, $round, $schemaVersion)
+    {
+        $this->assertExactKeySet($header, $this->headerKeysForSchema($schemaVersion), 'header');
+        $this->assertSchemaV1HeaderIdentity($header, $applyId, $round);
+        if ((int)$schemaVersion === self::SNAPSHOT_SCHEMA_VERSION) {
+            $this->assertStoredCcSwitch($header['cc_super_admin'] ?? null, 'cc_super_admin');
+            $this->assertStoredCcSwitch($header['cc_team_leader'] ?? null, 'cc_team_leader');
+        }
+    }
+
+    /**
+     * @param mixed $raw
+     * @param string $field
+     * @throws Exception
+     */
+    protected function assertStoredCcSwitch($raw, $field)
+    {
+        if ($raw === 0 || $raw === 1) {
+            return;
+        }
+        throw new Exception('快照 header.' . $field . ' 必须为 0 或 1');
+    }
+
     protected function assertSchemaV1HeaderStructure(array $header, $applyId, $round)
     {
-        $this->assertExactKeySet($header, self::HEADER_KEYS, 'header');
+        $this->assertExactKeySet($header, self::HEADER_KEYS_V1, 'header');
+        $this->assertSchemaV1HeaderIdentity($header, $applyId, $round);
+    }
+
+    /**
+     * @param array $header
+     * @param int $applyId
+     * @param int $round
+     * @throws Exception
+     */
+    protected function assertSchemaV1HeaderIdentity(array $header, $applyId, $round)
+    {
 
         if ((int)($header['shipping_apply_id'] ?? 0) !== (int)$applyId) {
             throw new Exception('快照 header.shipping_apply_id 与表关联不一致');

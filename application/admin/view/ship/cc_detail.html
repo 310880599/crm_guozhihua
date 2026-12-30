@@ -1,0 +1,180 @@
+{include file="common/head"/}
+<style>
+    .cc-detail-wrap { padding: 12px 16px 24px; }
+    .cc-detail-notice { padding: 10px 12px; background: #fff8e6; border: 1px solid #f5d48a; margin-bottom: 12px; }
+</style>
+</head>
+<body class="skin-<?php if(!empty($_COOKIE['skin'])){echo $_COOKIE['skin'];}else{echo '0';setcookie('skin','0');}?>">
+<div class="admin-main cc-detail-wrap">
+    <div class="cc-detail-notice" id="cc-notice"></div>
+    <div class="layui-card">
+        <div class="layui-card-header">抄送详情（只读）</div>
+        <div class="layui-card-body" id="cc-header"></div>
+    </div>
+    <div class="layui-card">
+        <div class="layui-card-header">产品明细</div>
+        <div class="layui-card-body" id="cc-items"></div>
+    </div>
+    <div class="layui-card">
+        <div class="layui-card-header">厂家清单</div>
+        <div class="layui-card-body" id="cc-bills"></div>
+    </div>
+    <div style="text-align:center;margin-top:12px;">
+        <button type="button" class="layui-btn" id="btn-mark-read" style="display:none;">标记已读</button>
+    </div>
+</div>
+{include file="common/foot"/}
+<script>
+layui.use(['layer'], function () {
+    var $ = layui.$;
+    var layer = layui.layer;
+    var payload = {$detailJson|default='null'|raw};
+    var csrf = {$ccReadCsrfTokenJson|default='""'|raw};
+    var readUrl = {$ccReadUrlJson|default='""'|raw};
+    var billDetailBase = '{:url(\'Ship/factoryBillDetail\')}';
+    if (!payload || !payload.apply) {
+        $('#cc-notice').text('无权查看或记录不存在');
+        return;
+    }
+    function asText(v) {
+        if (v === null || typeof v === 'undefined') {
+            return '';
+        }
+        return String(v);
+    }
+    function parsePositiveIntId(v) {
+        if (typeof v === 'number') {
+            if (!isFinite(v) || Math.floor(v) !== v || v <= 0) {
+                return 0;
+            }
+            return v;
+        }
+        var s = asText(v).replace(/^\s+|\s+$/g, '');
+        if (!/^[1-9]\d*$/.test(s)) {
+            return 0;
+        }
+        var n = parseInt(s, 10);
+        return (n > 0) ? n : 0;
+    }
+    function appendTextP(box, parts) {
+        var p = document.createElement('p');
+        var i;
+        for (i = 0; i < parts.length; i++) {
+            p.appendChild(document.createTextNode(asText(parts[i])));
+        }
+        box.appendChild(p);
+    }
+    function appendCell(tr, tagName, value) {
+        var cell = document.createElement(tagName);
+        cell.textContent = asText(value);
+        tr.appendChild(cell);
+        return cell;
+    }
+    var apply = payload.apply;
+    $('#cc-notice').text((payload.cc_notice || '') + ' ' + (payload.bill_status_notice || ''));
+    var headerBox = document.getElementById('cc-header');
+    headerBox.textContent = '';
+    appendTextP(headerBox, ['申请编号：', (apply.apply_no || ''), '　轮次：', (apply.view_round || apply.approval_round || '')]);
+    appendTextP(headerBox, ['状态：', (apply.status_text || ''), (apply.is_frozen == 1 ? '（已冻结）' : '')]);
+    appendTextP(headerBox, ['客户：', (apply.customer_name || '')]);
+    appendTextP(headerBox, ['收货人：', (apply.receiver_name || ''), '　电话：', (apply.receiver_phone || '')]);
+    appendTextP(headerBox, ['地址：', (apply.receiver_address || '')]);
+    appendTextP(headerBox, ['我的抄送角色：', (payload.my_cc_type_text || ''), '　已读：', (payload.is_read == 1 ? '是' : '否')]);
+
+    var items = payload.items || [];
+    var itemsBox = document.getElementById('cc-items');
+    itemsBox.textContent = '';
+    var table = document.createElement('table');
+    table.className = 'layui-table';
+    var thead = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    appendCell(headRow, 'th', '行号');
+    appendCell(headRow, 'th', '产品');
+    appendCell(headRow, 'th', '规格');
+    appendCell(headRow, 'th', '数量');
+    appendCell(headRow, 'th', '厂家');
+    if (payload.can_view_purchase == 1) {
+        appendCell(headRow, 'th', '采购单价');
+        appendCell(headRow, 'th', '采购金额');
+    }
+    if (payload.can_view_sales == 1) {
+        appendCell(headRow, 'th', '销售单价');
+        appendCell(headRow, 'th', '销售金额');
+    }
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    var tbody = document.createElement('tbody');
+    for (var i = 0; i < items.length; i++) {
+        var it = items[i] || {};
+        var tr = document.createElement('tr');
+        appendCell(tr, 'td', (it.apply_line_no || ''));
+        appendCell(tr, 'td', (it.apply_product_name || ''));
+        appendCell(tr, 'td', (it.apply_spec_model || ''));
+        appendCell(tr, 'td', (it.apply_qty || ''));
+        appendCell(tr, 'td', (it.factory_name || ''));
+        if (payload.can_view_purchase == 1) {
+            appendCell(tr, 'td', (it.apply_purchase_unit_price == null ? '-' : it.apply_purchase_unit_price));
+            appendCell(tr, 'td', (it.apply_purchase_amount == null ? '-' : it.apply_purchase_amount));
+        }
+        if (payload.can_view_sales == 1) {
+            appendCell(tr, 'td', (it.apply_unit_price == null ? '-' : it.apply_unit_price));
+            appendCell(tr, 'td', (it.apply_sales_amount == null ? '-' : it.apply_sales_amount));
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    itemsBox.appendChild(table);
+
+    var bills = payload.bills || [];
+    var billsBox = document.getElementById('cc-bills');
+    billsBox.textContent = '';
+    if (!bills.length) {
+        appendTextP(billsBox, ['暂无厂家清单']);
+    } else {
+        for (var j = 0; j < bills.length; j++) {
+            var b = bills[j] || {};
+            var p = document.createElement('p');
+            var billId = parsePositiveIntId(b.id);
+            if (billId > 0) {
+                var a = document.createElement('a');
+                a.setAttribute('href', billDetailBase + '?id=' + encodeURIComponent(String(billId)));
+                a.textContent = asText(b.bill_no || '');
+                p.appendChild(a);
+            } else {
+                p.appendChild(document.createTextNode(asText(b.bill_no || '')));
+            }
+            p.appendChild(document.createTextNode('　' + asText(b.factory_name || '') + '　' + asText(b.bill_status_text || '')));
+            billsBox.appendChild(p);
+        }
+    }
+
+    if (payload.can_mark_read == 1 && payload.is_read != 1 && csrf && readUrl) {
+        var readSubmitting = false;
+        $('#btn-mark-read').show().on('click', function () {
+            if (readSubmitting) {
+                return;
+            }
+            readSubmitting = true;
+            $.post(readUrl, {csrf_token: csrf, apply_id: apply.id, approval_round: apply.view_round || apply.approval_round}, function (res) {
+                var data = (res && res.data && typeof res.data === 'object') ? res.data : {};
+                var uncertain = data.result_uncertain === true || data.result_uncertain === 1 || data.result_uncertain === '1' || data.reason === 'result_uncertain';
+                if (uncertain) {
+                    layer.msg((res && res.msg) ? res.msg : '已读结果待确认，请刷新后核验，勿重复操作', { icon: 0, time: 3500 }, function () {
+                        location.reload();
+                    });
+                    return;
+                }
+                layer.msg((res && res.msg) ? res.msg : '完成');
+                if (res && res.code == 0) { location.reload(); return; }
+                readSubmitting = false;
+            }, 'json').fail(function () {
+                layer.msg('请求结果未能确认，请刷新核对，勿重复提交', { icon: 0, time: 3500 }, function () {
+                    location.reload();
+                });
+            });
+        });
+    }
+});
+</script>
+</body>
+</html>
